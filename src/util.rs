@@ -60,6 +60,46 @@ pub fn fire(cmd: &str, args: &[&str]) {
         .spawn();
 }
 
+/// i3-событие tick с текстом: его слушает autodash (значки рабочих столов). Пишем прямо в сокет
+/// i3 — без i3-msg; хук бывает без DISPLAY и I3SOCK (tmux), поэтому ищем сокет в
+/// $XDG_RUNTIME_DIR/i3/ipc-socket.*. Нет i3 — молча ничего.
+pub fn i3_tick(payload: &str) {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    let mut socks: Vec<PathBuf> = std::env::var("I3SOCK").map(PathBuf::from).into_iter().collect();
+    let run = std::env::var("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(format!("/run/user/{}", current_uid())));
+    if let Ok(rd) = fs::read_dir(run.join("i3")) {
+        socks.extend(rd.flatten().map(|e| e.path()).filter(|p| {
+            p.file_name().map(|n| n.to_string_lossy().starts_with("ipc-socket.")).unwrap_or(false)
+        }));
+    }
+    let mut msg = b"i3-ipc".to_vec();
+    msg.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    msg.extend_from_slice(&10u32.to_le_bytes()); // SEND_TICK
+    msg.extend_from_slice(payload.as_bytes());
+    // старые сокеты прошлых запусков i3 не отвечают — берём первый живой
+    for p in socks {
+        if let Ok(mut s) = UnixStream::connect(&p) {
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(300)));
+            if s.write_all(&msg).is_ok() {
+                let mut head = [0u8; 14];
+                let _ = s.read_exact(&mut head); // ответ i3 — дочитываем, чтобы не рвать сокет на полуслове
+                let len = u32::from_le_bytes(head[6..10].try_into().unwrap()) as usize;
+                let _ = s.read_exact(&mut vec![0u8; len.min(4096)]);
+                return;
+            }
+        }
+    }
+}
+
+fn current_uid() -> u32 {
+    // uid без libc: владелец /proc/self
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(1000)
+}
+
 /// Цвета темы: ~/.config/nest/colors (ключ=#rrggbb), пишет themectl по шаблону.
 pub struct Colors(HashMap<String, (u8, u8, u8)>);
 
