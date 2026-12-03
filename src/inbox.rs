@@ -1,0 +1,44 @@
+// «Нужно тебе»: сообщения ботов владельцу. Файл на сообщение в ~/.local/share/nest/inbox/,
+// в экране nest — сверху списка; Enter — открыть разговор с ботом, x — убрать.
+use crate::util::{home, now};
+use serde_json::{json, Value};
+use std::fs;
+use std::path::PathBuf;
+
+#[derive(Clone, Debug)]
+pub struct Item {
+    pub id: String,
+    pub bot: String,
+    pub task: String,
+    pub text: String,
+    pub ts: u64,
+}
+
+fn dir() -> PathBuf {
+    let base = std::env::var("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|_| home().join(".local/share"));
+    base.join("nest/inbox")
+}
+
+pub fn add(bot: &str, task: &str, text: &str) {
+    let _ = fs::create_dir_all(dir());
+    let id = format!("{}-{bot}", now());
+    let v = json!({ "bot": bot, "task": task, "text": text, "ts": now() });
+    let _ = fs::write(dir().join(format!("{id}.json")), v.to_string());
+}
+
+pub fn all() -> Vec<Item> {
+    let mut out: Vec<Item> = fs::read_dir(dir()).into_iter().flatten().flatten().filter_map(|e| {
+        let p = e.path();
+        let id = p.file_stem()?.to_str()?.to_string();
+        let v: Value = serde_json::from_str(&fs::read_to_string(&p).ok()?).ok()?;
+        let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        Some(Item { id, bot: s("bot"), task: s("task"), text: s("text"), ts: v.get("ts").and_then(Value::as_u64).unwrap_or(0) })
+    }).collect();
+    out.sort_by_key(|i| std::cmp::Reverse(i.ts));
+    out
+}
+
+pub fn remove(id: &str) {
+    let safe: String = id.chars().filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_').collect();
+    let _ = fs::remove_file(dir().join(format!("{safe}.json")));
+}

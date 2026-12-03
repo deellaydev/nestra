@@ -7,6 +7,8 @@
 //   nest hook                    — вызывается Claude Code (не вручную)
 //   nest bar                     — строка для polybar
 mod agents;
+mod bots;
+mod inbox;
 mod history;
 mod hook;
 mod reg;
@@ -54,6 +56,39 @@ fn main() {
         ["wait", name] => wait(name, 3600),
         ["wait", name, "--timeout", t] => wait(name, t.parse().unwrap_or(3600)),
         ["last", name] => last(name),
+        // боты
+        ["bot", "new", name] => bot_new(name, "claude"),
+        ["bot", "new", name, "--agent", a] => bot_new(name, a),
+        ["bot", "every", bot, when, task @ ..] if !task.is_empty() => match bots::every(bot, when, &task.join(" ")) {
+            Ok(m) => { println!("{m}"); 0 }
+            Err(e) => { eprintln!("nest: {e}"); 1 }
+        },
+        ["bot", "jobs", bot] => {
+            let j = bots::jobs(bot);
+            if j.is_empty() { println!("у «{bot}» нет задач по расписанию"); }
+            for (n, spec, task) in j { println!("{n}. {spec} — {task}"); }
+            0
+        }
+        ["bot", "off", bot, n] => match n.parse().map_err(|_| "номер задачи — число".to_string()).and_then(|n| bots::off(bot, n)) {
+            Ok(()) => { println!("задача {n} бота «{bot}» убрана"); 0 }
+            Err(e) => { eprintln!("nest: {e}"); 1 }
+        },
+        ["bot", "list"] | ["bots"] => {
+            for w in reg::all().into_iter().filter(|w| w.bot) {
+                println!("{:<16} {:<8} задач: {}  {}", w.name, agents::Kind::parse(&w.agent).title(), bots::jobs(&w.name).len(), w.dir);
+            }
+            0
+        }
+        ["run", bot, job @ ..] if !job.is_empty() => match bots::run(bot, &job.join(" ")) {
+            Ok(()) => 0,
+            Err(e) => { eprintln!("nest: {e}"); 1 }
+        },
+        ["inbox"] => {
+            for i in inbox::all() { println!("[{}] {} · {}
+{}
+", age(i.ts), i.bot, i.task, i.text); }
+            0
+        }
         ["help"] | ["-h"] | ["--help"] => { help(); 0 }
         _ => { help(); 2 }
     };
@@ -79,7 +114,21 @@ fn help() {
   nest send <имя> <текст>           написать агенту пространства (как будто набрал в его окне)
   nest wait <имя> [--timeout сек]   дождаться, пока он закончит ход, и вывести его ответ;
                                     код 0 — готово, 2 — ждёт разрешения/ответа, 1 — таймаут
-  nest last <имя>                   последний ответ агента");
+  nest last <имя>                   последний ответ агента
+
+боты (папка ~/bots/<имя>: роль SOUL.md, память MEMORY.md, журнал, расписание):
+  nest bot new <имя> [--agent codex]      новый бот; в первом разговоре он спросит, чем заниматься
+  nest bot every <бот> «когда» <задача>   по расписанию: «будни 09:00», «ежедневно 21:00», «каждый час»
+  nest bot jobs <бот> · nest bot off <бот> <номер> · nest bot list
+  nest run <бот> <номер|задача>            запустить сейчас без окна (ответ — в журнал и «Нужно тебе»)
+  nest inbox                               сообщения ботов («Нужно тебе»)");
+}
+
+fn bot_new(name: &str, agent: &str) -> i32 {
+    match bots::create(name, &agents::Kind::parse(agent)) {
+        Ok(dir) => { println!("бот «{name}» создан: {}\nпоговорить: nest open {name}", dir.display()); 0 }
+        Err(e) => { eprintln!("nest: {e}"); 1 }
+    }
 }
 
 fn agent_of(name: &str) -> Option<state::Agent> {
@@ -195,7 +244,8 @@ fn bar() {
     let agents = state::all();
     let working = agents.iter().filter(|a| a.state == St::Working).count();
     let waiting = agents.iter().filter(|a| a.state == St::Waiting).count();
-    if agents.is_empty() {
+    let notes = inbox::all().len();
+    if agents.is_empty() && notes == 0 {
         println!();
         return;
     }
@@ -207,7 +257,11 @@ fn bar() {
     if waiting > 0 {
         out.push_str(&format!("  %{{F{}}}\u{f256} {waiting}%{{F-}}", c.hex("yellow")));
     }
-    println!("{out}");
+    if notes > 0 {
+        // конверт — сообщения ботов в «Нужно тебе»
+        out.push_str(&format!("  %{{F{}}}\u{f0e0} {notes}%{{F-}}", c.hex("yellow")));
+    }
+    println!("{}", out.trim_start());
 }
 
 /// Хуки статуса в ~/.claude/settings.json. Наши записи узнаём по «nest hook» в команде;

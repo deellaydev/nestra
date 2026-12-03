@@ -63,7 +63,7 @@ pub fn create(name: &str, dir: &str, use_worktree: bool, prompt: &str, kind: &Ki
     tmux::new_session(name, &dir, &cmd)?;
     let task = if matches!(kind, Kind::Cmd(_)) { String::new() } else { prompt.trim().to_string() };
     reg::save(&Ws { name: name.into(), dir: dir.clone(), created: now(), agent: kind.key(), session: String::new(),
-                    task, touched: now(), title: String::new() });
+                    task, touched: now(), title: String::new(), bot: false });
     Ok(dir)
 }
 
@@ -107,7 +107,7 @@ pub fn adopt(a: &crate::state::Agent) -> Result<String, String> {
         i += 1;
     }
     reg::save(&Ws { name: name.clone(), dir: a.cwd.clone(), created: now(), agent: a.kind.clone(), session: a.session.clone(),
-                    task: a.task.clone(), touched: now(), title: String::new() });
+                    task: a.task.clone(), touched: now(), title: String::new(), bot: false });
     Ok(name)
 }
 
@@ -124,7 +124,7 @@ pub fn open_past(base: &str, kind: &Kind, dir: &str, session: &str) -> Result<St
         return Err(format!("не получилось имя «{name}»"));
     }
     reg::save(&Ws { name: name.clone(), dir: dir.to_string(), created: now(), agent: kind.key(),
-                    session: session.to_string(), task: String::new(), touched: now(), title: String::new() });
+                    session: session.to_string(), task: String::new(), touched: now(), title: String::new(), bot: false });
     open(&name);
     Ok(name)
 }
