@@ -7,6 +7,7 @@
 //   nest hook                    — вызывается Claude Code (не вручную)
 //   nest bar                     — строка для polybar
 mod agents;
+mod history;
 mod hook;
 mod reg;
 mod state;
@@ -48,6 +49,10 @@ fn main() {
         ["kill", name] => { ws::forget(name); hook::bar_refresh(); 0 }
         ["new", name, rest @ ..] => new(name, rest),
         ["toggle"] => { toggle(); 0 }
+        ["send", name, text @ ..] if !text.is_empty() => send(name, &text.join(" ")),
+        ["wait", name] => wait(name, 3600),
+        ["wait", name, "--timeout", t] => wait(name, t.parse().unwrap_or(3600)),
+        ["last", name] => last(name),
         ["help"] | ["-h"] | ["--help"] => { help(); 0 }
         _ => { help(); 2 }
     };
@@ -67,7 +72,56 @@ fn help() {
   nest sleep <имя>                  усыпить: агент закрыт, память свободна, разговор сохранён
   nest kill <имя>                   удалить из списка (папка и worktree остаются)
   nest ls                           список и статусы
-  nest setup [--remove]             подключить/убрать хуки статуса в ~/.claude/settings.json");
+  nest setup [--remove]             подключить/убрать хуки статуса (Claude и Codex)
+
+оркестрация (агент может раздавать задачи другим агентам):
+  nest send <имя> <текст>           написать агенту пространства (как будто набрал в его окне)
+  nest wait <имя> [--timeout сек]   дождаться, пока он закончит ход, и вывести его ответ;
+                                    код 0 — готово, 2 — ждёт разрешения/ответа, 1 — таймаут
+  nest last <имя>                   последний ответ агента");
+}
+
+fn agent_of(name: &str) -> Option<state::Agent> {
+    state::all().into_iter().find(|a| a.ws.as_deref() == Some(name))
+}
+
+fn send(name: &str, text: &str) -> i32 {
+    if !tmux::exists(name) {
+        eprintln!("nest: пространство «{name}» не запущено (nest wake {name})");
+        return 1;
+    }
+    tmux::send(name, text);
+    0
+}
+
+/// Ждать конца хода: «готово» с отметкой времени позже начала ожидания (старое «готово» не считаем).
+fn wait(name: &str, timeout: u64) -> i32 {
+    if !tmux::exists(name) {
+        eprintln!("nest: пространство «{name}» не запущено");
+        return 1;
+    }
+    let start = util::now();
+    loop {
+        if let Some(a) = agent_of(name) {
+            match a.state {
+                St::Done if a.since >= start => { println!("{}", a.msg); return 0; }
+                St::Waiting => { println!("ждёт: {}", a.msg); return 2; }
+                _ => {}
+            }
+        }
+        if util::now().saturating_sub(start) >= timeout {
+            eprintln!("nest: «{name}» не закончил за {timeout} с");
+            return 1;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+}
+
+fn last(name: &str) -> i32 {
+    match agent_of(name) {
+        Some(a) => { println!("{}", a.msg); 0 }
+        None => { eprintln!("nest: у «{name}» нет данных об агенте"); 1 }
+    }
 }
 
 /// Win+O: экран nest в фокусе — спрятать (закрыть, он открывается мгновенно);
