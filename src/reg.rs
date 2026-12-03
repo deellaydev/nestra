@@ -22,6 +22,8 @@ pub struct Ws {
     pub profile: String, // профиль (пусто — deellay)
     pub account: String, // аккаунт агента (пусто — стандартный для агента)
     pub parent: String,  // бот, который завёл это пространство (`nest new` из его сессии); пусто — ничей
+    pub asked: u64,      // когда агенту последний раз поручили: nest new / nest send / его UserPromptSubmit.
+                         // `nest wait` считает «готово» только новее этого (а не начала ожидания)
 }
 
 impl Ws {
@@ -58,7 +60,7 @@ pub fn load(name: &str) -> Option<Ws> {
     Some(Ws { name: s("name"), dir: s("dir"), created: n("created"), agent: s("agent"), session: s("session"),
               task: s("task"), touched: n("touched"), title: s("title"),
               bot: v.get("bot").and_then(Value::as_bool).unwrap_or(false), profile: s("profile"), account: s("account"),
-              parent: s("parent") })
+              parent: s("parent"), asked: n("asked") })
 }
 
 pub fn save(w: &Ws) {
@@ -71,7 +73,7 @@ pub fn save(w: &Ws) {
     for (k, x) in [("name", json!(w.name)), ("dir", json!(w.dir)), ("created", json!(w.created)),
                    ("agent", json!(w.agent)), ("session", json!(w.session)), ("task", json!(w.task)),
                    ("touched", json!(w.touched)), ("title", json!(w.title)), ("bot", json!(w.bot)),
-                   ("profile", json!(w.profile)), ("account", json!(w.account)), ("parent", json!(w.parent))] {
+                   ("profile", json!(w.profile)), ("account", json!(w.account)), ("parent", json!(w.parent)), ("asked", json!(w.asked))] {
         v[k] = x;
     }
     let tmp = p.with_extension("tmp");
@@ -98,6 +100,14 @@ pub fn all() -> Vec<Ws> {
     out
 }
 
+/// Агенту только что поручили (nest send) — отметить, чтобы `nest wait` не принял прошлое «готово».
+pub fn asked(name: &str) {
+    if let Some(mut w) = load(name) {
+        w.asked = now();
+        save(&w);
+    }
+}
+
 /// Из хука: запомнить текущий разговор пространства и последнюю задачу.
 pub fn note(name: &str, session: &str, task: Option<&str>) {
     let Some(mut w) = load(name) else { return };
@@ -109,6 +119,7 @@ pub fn note(name: &str, session: &str, task: Option<&str>) {
     if let Some(t) = task {
         w.task = t.to_string();
         w.touched = now();
+        w.asked = w.asked.max(w.touched);
         changed = true;
     }
     if changed {

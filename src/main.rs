@@ -199,11 +199,18 @@ fn send(name: &str, text: &str) -> i32 {
         eprintln!("nest: пространство «{name}» не запущено (nest wake {name})");
         return 1;
     }
+    // время — в секундах: прошлое «готово» этой же секунды wait принял бы за ответ на новое поручение
+    if agent_of(name).map(|a| a.state == St::Done && a.since >= util::now()).unwrap_or(false) {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    reg::asked(name);
     tmux::send(name, text);
     0
 }
 
-/// Ждать конца хода: «готово» с отметкой времени позже начала ожидания (старое «готово» не считаем).
+/// Ждать конца хода: «готово», которое новее последнего поручения этому пространству (nest new /
+/// nest send / UserPromptSubmit — reg.asked). Не «новее начала ожидания»: воркер мог закончить
+/// раньше, чем его начали ждать, — тогда ответ отдаём сразу.
 fn wait(name: &str, timeout: u64) -> i32 {
     if !tmux::exists(name) {
         eprintln!("nest: пространство «{name}» не запущено");
@@ -211,9 +218,11 @@ fn wait(name: &str, timeout: u64) -> i32 {
     }
     let start = util::now();
     loop {
+        // перечитываем: UserPromptSubmit (сообщение из окна агента) сдвигает отметку
+        let asked = reg::load(name).map(|w| w.asked).unwrap_or(0);
         if let Some(a) = agent_of(name) {
             match a.state {
-                St::Done if a.since >= start => { println!("{}", a.msg); return 0; }
+                St::Done if a.since >= asked => { println!("{}", a.msg); return 0; }
                 St::Waiting => { println!("ждёт: {}", a.msg); return 2; }
                 _ => {}
             }
