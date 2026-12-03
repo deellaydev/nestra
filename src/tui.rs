@@ -20,6 +20,7 @@ struct Row {
     sleep: Option<Ws>,        // спящее пространство nest (нет tmux-сессии)
     agent: Option<Agent>,
     since: u64,
+    kind: crate::agents::Kind, // какой агент — метка в списке; у своей команды статус по активности
 }
 
 impl Row {
@@ -42,19 +43,23 @@ fn rows() -> Vec<Row> {
         // свежайший агент этого пространства (state::all отсортирован по времени)
         let agent = agents.iter().position(|a| a.ws.as_deref() == Some(s.name.as_str())).map(|i| agents.remove(i));
         agents.retain(|a| a.ws.as_deref() != Some(s.name.as_str()));
+        let kind = reg::load(&s.name).map(|w| crate::agents::Kind::parse(&w.agent))
+            .unwrap_or(crate::agents::Kind::Claude);
         let since = agent.as_ref().map(|a| a.since).unwrap_or(s.created);
-        out.push(Row { name: s.name.clone(), dir: s.path.clone(), session: Some(s), sleep: None, agent, since });
+        out.push(Row { name: s.name.clone(), dir: s.path.clone(), session: Some(s), sleep: None, agent, since, kind });
     }
     for w in reg::all() {
         if !out.iter().any(|r| r.name == w.name) {
             // взят под nest, но ещё открыт в обычном терминале — показываем его живой статус
             let agent = agents.iter().position(|a| !w.session.is_empty() && a.session == w.session).map(|i| agents.remove(i));
             let since = agent.as_ref().map(|a| a.since).unwrap_or(w.touched.max(w.created));
-            out.push(Row { name: w.name.clone(), dir: w.dir.clone(), session: None, since, agent, sleep: Some(w) });
+            let kind = crate::agents::Kind::parse(&w.agent);
+            out.push(Row { name: w.name.clone(), dir: w.dir.clone(), session: None, since, agent, sleep: Some(w), kind });
         }
     }
     for a in agents {
-        out.push(Row { name: a.name(), dir: a.cwd.clone(), session: None, sleep: None, since: a.since, agent: Some(a) });
+        let kind = crate::agents::Kind::parse(&a.kind);
+        out.push(Row { name: a.name(), dir: a.cwd.clone(), session: None, sleep: None, since: a.since, agent: Some(a), kind });
     }
     out.sort_by(|a, b| a.rank().cmp(&b.rank()).then(a.name.cmp(&b.name)));
     out
@@ -62,7 +67,8 @@ fn rows() -> Vec<Row> {
 
 enum Mode {
     List,
-    New { field: usize, name: String, dir: String, wt: bool, prompt: String },
+    // поля: 0 имя · 1 папка · 2 агент (agents::CHOICES) · 3 worktree · 4 задача / команда
+    New { field: usize, name: String, dir: String, agent: usize, wt: bool, prompt: String },
     Send(String),
     Kill,
 }
@@ -166,7 +172,7 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                 }
             }
             KeyCode::Char('n') => {
-                app.mode = Mode::New { field: 0, name: String::new(), dir: "~/projects".into(), wt: false, prompt: String::new() };
+                app.mode = Mode::New { field: 0, name: String::new(), dir: "~/projects".into(), agent: 0, wt: false, prompt: String::new() };
                 app.status.clear();
             }
             KeyCode::Char('i') if matches!(app.current(), Some(Row { session: Some(_), .. })) => app.mode = Mode::Send(String::new()),
@@ -217,12 +223,18 @@ fn key(app: &mut App, code: KeyCode) -> bool {
             KeyCode::Char(ch) => text.push(ch),
             _ => {}
         },
-        Mode::New { field, name, dir, wt, prompt } => match code {
+        Mode::New { field, name, dir, agent, wt, prompt } => match code {
             KeyCode::Esc => app.mode = Mode::List,
-            KeyCode::Tab | KeyCode::Down => *field = (*field + 1) % 4,
-            KeyCode::BackTab | KeyCode::Up => *field = (*field + 3) % 4,
+            KeyCode::Tab | KeyCode::Down => *field = (*field + 1) % 5,
+            KeyCode::BackTab | KeyCode::Up => *field = (*field + 4) % 5,
             KeyCode::Enter => {
-                match ws::create(name.trim(), dir, *wt, prompt) {
+                // своя команда — текст последнего поля и есть команда; иначе это первое сообщение
+                let (kind, first) = match *agent {
+                    0 => (crate::agents::Kind::Claude, prompt.as_str()),
+                    1 => (crate::agents::Kind::Codex, prompt.as_str()),
+                    _ => (crate::agents::Kind::Cmd(prompt.trim().to_string()), ""),
+                };
+                match ws::create(name.trim(), dir, *wt, first, &kind) {
                     Ok(path) => {
                         app.status = format!("«{}» создано в {path} — Enter, чтобы открыть", name.trim());
                         let n = name.trim().to_string();
@@ -235,11 +247,13 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                     Err(e) => app.status = e,
                 }
             }
-            KeyCode::Char(' ') if *field == 2 => *wt = !*wt,
+            KeyCode::Char(' ') | KeyCode::Right if *field == 2 => *agent = (*agent + 1) % crate::agents::CHOICES.len(),
+            KeyCode::Left if *field == 2 => *agent = (*agent + crate::agents::CHOICES.len() - 1) % crate::agents::CHOICES.len(),
+            KeyCode::Char(' ') if *field == 3 => *wt = !*wt,
             KeyCode::Backspace => {
-                match field { 0 => { name.pop(); } 1 => { dir.pop(); } 3 => { prompt.pop(); } _ => {} }
+                match field { 0 => { name.pop(); } 1 => { dir.pop(); } 4 => { prompt.pop(); } _ => {} }
             }
-            KeyCode::Char(ch) => match field { 0 => name.push(ch), 1 => dir.push(ch), 3 => prompt.push(ch), _ => {} },
+            KeyCode::Char(ch) => match field { 0 => name.push(ch), 1 => dir.push(ch), 4 => prompt.push(ch), _ => {} },
             _ => {}
         },
     }
@@ -269,14 +283,22 @@ fn draw(f: &mut Frame, app: &App) {
         let (dot, color) = state_style(app, st);
         let asleep = r.sleep.is_some() && r.agent.is_none();
         let (dot, color) = if asleep { ("☾", app.col("muted")) } else { (dot, color) };
-        let label = if asleep { "спит" } else { st.map(|s| s.label()).unwrap_or("оболочка") };
+        // своя команда (без хуков): печатала в последние 5 с — «работает», иначе «тихо»
+        let busy = !r.kind.has_hooks() && r.session.as_ref()
+            .map(|s| crate::util::now().saturating_sub(s.activity) < 5).unwrap_or(false);
+        let (dot, color) = if busy { ("◐", app.col("accent")) } else { (dot, color) };
+        let label = if asleep { "спит" }
+            else if !r.kind.has_hooks() && r.agent.is_none() { if busy { "работает" } else { "тихо" } }
+            else { st.map(|s| s.label()).unwrap_or("оболочка") };
         let tail = format!("{label} {:>3}", age(r.since));
         let ext = if r.session.is_none() && (r.sleep.is_none() || r.agent.is_some()) { " ↗" } else { "" };
-        let name = clip(&format!("{}{ext}", r.name), w.saturating_sub(tail.chars().count() + 3));
-        let pad = w.saturating_sub(name.chars().count() + tail.chars().count() + 2);
+        let tag = format!(" {}", r.kind.tag());
+        let name = clip(&format!("{}{ext}", r.name), w.saturating_sub(tail.chars().count() + tag.chars().count() + 3));
+        let pad = w.saturating_sub(name.chars().count() + tag.chars().count() + tail.chars().count() + 2);
         ListItem::new(Line::from(vec![
             Span::styled(format!("{dot} "), Style::new().fg(color)),
             Span::raw(name),
+            Span::styled(tag, Style::new().fg(app.col("muted"))),
             Span::raw(" ".repeat(pad)),
             Span::styled(tail, Style::new().fg(color)),
         ]))
@@ -375,7 +397,7 @@ fn draw(f: &mut Frame, app: &App) {
     // --- подсказка / статус ---
     let hint = match app.mode {
         Mode::List => "Enter — открыть разговор в окне · n новое · a взять под nest · i написать · y разрешить · x усыпить/удалить · Win+O/q — спрятать",
-        Mode::New { .. } => "Tab — поле · Пробел — worktree да/нет · Enter — создать · Esc — отмена",
+        Mode::New { .. } => "Tab — поле · Пробел — агент / worktree · Enter — создать · Esc — отмена",
         Mode::Send(_) => "Enter — отправить агенту · Esc — отмена",
         Mode::Kill if app.current().map(|r| r.sleep.is_some()).unwrap_or(false) =>
             "d — удалить из списка (папка останется) · другая — отмена",
@@ -386,27 +408,33 @@ fn draw(f: &mut Frame, app: &App) {
 
     // --- окна поверх ---
     match &app.mode {
-        Mode::New { field, name, dir, wt, prompt } => {
-            let area = centered(f.area(), 64, 12);
+        Mode::New { field, name, dir, agent, wt, prompt } => {
+            let area = centered(f.area(), 70, 14);
             f.render_widget(Clear, area);
             let b = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(app.col("accent"))).title(Span::styled(" новое пространство ", title));
+            let own = *agent == 2;
+            let choice: String = crate::agents::CHOICES.iter().enumerate()
+                .map(|(i, c)| if i == *agent { format!("[{c}]") } else { c.to_string() })
+                .collect::<Vec<_>>().join("  ");
             let fields = [
                 ("имя", name.clone()),
                 ("папка", dir.clone()),
+                ("агент", choice),
                 ("worktree", if *wt { "да — отдельная копия репо и ветка nest/<имя>".into() } else { "нет — прямо в папке".into() }),
-                ("задача", prompt.clone()),
+                (if own { "команда" } else { "задача" }, prompt.clone()),
             ];
             let mut l = vec![Line::raw("")];
             for (i, (k, v)) in fields.iter().enumerate() {
                 let on = i == *field;
-                let cursor = if on && i != 2 { "▏" } else { "" };
+                let cursor = if on && i != 2 && i != 3 { "▏" } else { "" };
                 l.push(Line::from(vec![
                     Span::styled(format!(" {:>9}  ", k), Style::new().fg(if on { app.col("accent") } else { app.col("muted") })),
                     Span::styled(format!("{v}{cursor}"), if on { Style::new().add_modifier(Modifier::BOLD) } else { Style::new() }),
                 ]));
                 l.push(Line::raw(""));
             }
-            l.push(Line::styled(" задача — первое сообщение агенту (можно пусто)", Style::new().fg(app.col("muted"))));
+            l.push(Line::styled(if own { " команда — что запустить в окне (например: aider, gemini)" }
+                                else { " задача — первое сообщение агенту (можно пусто)" }, Style::new().fg(app.col("muted"))));
             f.render_widget(Paragraph::new(l).block(b).wrap(Wrap { trim: false }), area);
         }
         Mode::Send(t) => {

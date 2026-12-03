@@ -44,18 +44,21 @@ pub struct Agent {
     pub session: String,
     pub ws: Option<String>, // имя рабочего пространства nest (tmux-сессии), если запущен через nest
     pub cwd: String,
-    pub pid: u32, // процесс claude — по нему проверяем, жив ли агент
+    pub kind: String, // claude | codex — кто прислал события
+    pub pid: u32,     // процесс агента — по нему проверяем, жив ли он
     pub state: St,
     pub since: u64,
     pub task: String, // последний запрос пользователя
     pub msg: String,  // что ждёт / последний ответ
+    pub nid: u32,     // номер уведомления «ждёт тебя» — закрыть, когда ожидание снято
 }
 
 impl Agent {
     pub fn alive(&self) -> bool {
+        let want = crate::agents::Kind::parse(&self.kind).proc_name().unwrap_or("claude");
         self.pid > 0
             && fs::read_to_string(format!("/proc/{}/comm", self.pid))
-                .map(|c| c.trim() == "claude")
+                .map(|c| c.trim() == want)
                 .unwrap_or(false)
     }
     pub fn name(&self) -> String {
@@ -85,19 +88,21 @@ fn from_json(v: &Value) -> Option<Agent> {
         session: v.get("session")?.as_str()?.to_string(),
         ws: v.get("ws").and_then(Value::as_str).map(str::to_string),
         cwd: s("cwd"),
+        kind: s("kind"),
         pid: v.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32,
         state: St::parse(&s("state")),
         since: v.get("since").and_then(Value::as_u64).unwrap_or(0),
         task: s("task"),
         msg: s("msg"),
+        nid: v.get("nid").and_then(Value::as_u64).unwrap_or(0) as u32,
     })
 }
 
 pub fn save(a: &Agent) {
     let _ = fs::create_dir_all(agents_dir());
     let v = json!({
-        "session": a.session, "ws": a.ws, "cwd": a.cwd, "pid": a.pid,
-        "state": a.state.key(), "since": a.since, "task": a.task, "msg": a.msg,
+        "session": a.session, "ws": a.ws, "cwd": a.cwd, "kind": a.kind, "pid": a.pid,
+        "state": a.state.key(), "since": a.since, "task": a.task, "msg": a.msg, "nid": a.nid,
     });
     // атомарно: tmp → rename, чтобы TUI не прочитал половину файла
     let p = path(&a.session);

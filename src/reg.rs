@@ -11,7 +11,8 @@ pub struct Ws {
     pub name: String,
     pub dir: String,
     pub created: u64,
-    pub session: String, // id разговора Claude Code — для claude --resume
+    pub agent: String,   // какой агент: claude | codex | cmd:<команда> (agents::Kind)
+    pub session: String, // id разговора агента — чтобы продолжить его после перезагрузки
     pub task: String,    // последний запрос
     pub touched: u64,    // когда агент последний раз что-то делал
 }
@@ -29,12 +30,13 @@ pub fn load(name: &str) -> Option<Ws> {
     let v: Value = serde_json::from_str(&fs::read_to_string(path(name)).ok()?).ok()?;
     let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
-    Some(Ws { name: s("name"), dir: s("dir"), created: n("created"), session: s("session"), task: s("task"), touched: n("touched") })
+    Some(Ws { name: s("name"), dir: s("dir"), created: n("created"), agent: s("agent"), session: s("session"),
+              task: s("task"), touched: n("touched") })
 }
 
 pub fn save(w: &Ws) {
     let _ = fs::create_dir_all(dir());
-    let v = json!({ "name": w.name, "dir": w.dir, "created": w.created, "session": w.session,
+    let v = json!({ "name": w.name, "dir": w.dir, "created": w.created, "agent": w.agent, "session": w.session,
                     "task": w.task, "touched": w.touched });
     let p = path(&w.name);
     let tmp = p.with_extension("tmp");

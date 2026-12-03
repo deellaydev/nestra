@@ -40,11 +40,12 @@ pub struct Session {
     pub path: String,
     pub created: u64,
     pub attached: bool,
+    pub activity: u64, // когда в окне последний раз что-то печаталось (для агентов без хуков)
 }
 
 pub fn sessions() -> Vec<Session> {
     let Some(out) = tmux(&["list-sessions", "-F",
-        "#{session_name}\t#{session_path}\t#{session_created}\t#{session_attached}"]) else {
+        "#{session_name}\t#{session_path}\t#{session_created}\t#{session_attached}\t#{session_activity}"]) else {
         return vec![];
     };
     if !out.status.success() {
@@ -54,11 +55,12 @@ pub fn sessions() -> Vec<Session> {
         .lines()
         .filter_map(|l| {
             let f: Vec<&str> = l.split('\t').collect();
-            (f.len() == 4).then(|| Session {
+            (f.len() == 5).then(|| Session {
                 name: f[0].into(),
                 path: f[1].into(),
                 created: f[2].parse().unwrap_or(0),
                 attached: f[3] != "0",
+                activity: f[4].parse().unwrap_or(0),
             })
         })
         .collect()

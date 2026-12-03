@@ -1,4 +1,6 @@
-// `nest hook` — вызывается Claude Code на события (хуки в ~/.claude/settings.json).
+// `nest hook [claude|codex]` — вызывается агентом на события: Claude Code (хуки в
+// ~/.claude/settings.json) или Codex (~/.codex/hooks.json). У обоих одинаковые имена событий
+// и поля (session_id, cwd, prompt, tool_name, last_assistant_message).
 // Только наблюдает: ничего не печатает в stdout и всегда выходит с кодом 0 —
 // так хук не может ни заблокировать, ни изменить работу агента.
 // Событие → состояние:
@@ -12,12 +14,12 @@ use crate::tmux;
 use serde_json::Value;
 use std::io::Read;
 
-/// Ближайший предок с именем claude — по нему потом проверяем, жив ли агент.
-fn claude_pid() -> u32 {
+/// Ближайший предок с именем процесса агента — по нему потом проверяем, жив ли агент.
+fn agent_pid(proc_name: &str) -> u32 {
     let mut pid = std::os::unix::process::parent_id();
     for _ in 0..6 {
         let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
-        if comm.trim() == "claude" {
+        if comm.trim() == proc_name {
             return pid;
         }
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
@@ -32,14 +34,36 @@ fn claude_pid() -> u32 {
     0
 }
 
-fn notify(a: &Agent, title: &str, body: &str, urgent: bool) {
+/// Уведомление; важное («ждёт тебя») запоминаем по номеру, чтобы потом закрыть самим:
+/// critical в dunst сам не исчезает и висел бы, даже когда ответ уже дан.
+fn notify(a: &mut Agent, title: &str, body: &str, urgent: bool) {
     let tag = format!("string:x-dunst-stack-tag:nest-{}", a.session);
     let t = format!("{}: {title}", a.name());
-    fire("notify-send", &["-a", "nest", "-i", "utilities-terminal", "-u",
-        if urgent { "critical" } else { "normal" }, "-h", &tag, &t, body]);
+    if !urgent {
+        fire("notify-send", &["-a", "nest", "-i", "utilities-terminal", "-u", "normal", "-h", &tag, &t, body]);
+        return;
+    }
+    let out = std::process::Command::new("notify-send")
+        .args(["-p", "-a", "nest", "-i", "utilities-terminal", "-u", "critical", "-h", &tag, &t, body])
+        .stderr(std::process::Stdio::null())
+        .output();
+    if let Some(id) = out.ok().and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok()) {
+        a.nid = id;
+    }
 }
 
-pub fn run() {
+/// Ожидание снято (разрешили, ответили, агент продолжил) — убрать его уведомление.
+fn close_notice(a: &mut Agent) {
+    if a.nid > 0 {
+        let id = format!("uint32:{}", a.nid);
+        fire("dbus-send", &["--session", "--type=method_call", "--dest=org.freedesktop.Notifications",
+            "/org/freedesktop/Notifications", "org.freedesktop.Notifications.CloseNotification", &id]);
+        a.nid = 0;
+    }
+}
+
+pub fn run(kind_arg: &str) {
+    let kind = crate::agents::Kind::parse(kind_arg);
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
     let Ok(v) = serde_json::from_str::<Value>(&input) else { return };
@@ -50,6 +74,9 @@ pub fn run() {
     }
     let event = s("hook_event_name");
     if event == "SessionEnd" {
+        if let Some(mut old) = state::load(&session) {
+            close_notice(&mut old);
+        }
         state::remove(&session);
         bar_refresh();
         return;
@@ -60,19 +87,24 @@ pub fn run() {
         ws: std::env::var("NEST_WS").ok().filter(|w| !w.is_empty()),
         // корень проекта, где запущена сессия (cwd меняется, когда агент ходит по папкам)
         cwd: std::env::var("CLAUDE_PROJECT_DIR").ok().filter(|d| !d.is_empty()).unwrap_or_else(|| s("cwd")),
+        kind: kind.key(),
         pid: 0,
         state: St::Idle,
         since: now(),
         task: String::new(),
         msg: String::new(),
+        nid: 0,
     });
     // Папка проекта — та, где лежит история разговора (её ищет claude --resume). Рабочая папка
     // сессии может уйти в подпапку, поэтому сверяем с каталогом истории:
     // ~/.claude/projects/<путь, где всё кроме букв и цифр заменено на «-»>/<id>.jsonl
-    let start = std::env::var("CLAUDE_PROJECT_DIR").ok().filter(|d| !d.is_empty()).unwrap_or_else(|| s("cwd"));
-    a.cwd = project_dir(&s("transcript_path"), &start).unwrap_or(start);
+    // У Codex история лежит иначе (~/.codex/sessions), продолжение — по id из любой папки.
+    if kind == crate::agents::Kind::Claude {
+        let start = std::env::var("CLAUDE_PROJECT_DIR").ok().filter(|d| !d.is_empty()).unwrap_or_else(|| s("cwd"));
+        a.cwd = project_dir(&s("transcript_path"), &start).unwrap_or(start);
+    }
     if a.pid == 0 || !a.alive() {
-        a.pid = claude_pid();
+        a.pid = agent_pid(kind.proc_name().unwrap_or("claude"));
     }
     let before = a.state;
 
@@ -85,9 +117,21 @@ pub fn run() {
         }
         "PermissionRequest" => {
             let tool = s("tool_name");
-            let detail = v.get("tool_input").map(describe).unwrap_or_default();
-            a.msg = clip(&format!("разрешить {tool}{detail}?"), 300);
+            a.msg = if tool == "AskUserQuestion" {
+                // агент задаёт вопрос с вариантами — это не разрешение, а ожидание ответа
+                let q = v.pointer("/tool_input/questions/0/question").and_then(Value::as_str).unwrap_or("");
+                clip(&format!("вопрос: {q}"), 300)
+            } else {
+                let detail = v.get("tool_input").map(describe).unwrap_or_default();
+                clip(&format!("разрешить {tool}{detail}?"), 300)
+            };
             state::touch(&mut a, St::Waiting);
+            // У Codex нет «отложенного» уведомления (как Notification у Claude через ~6 с) —
+            // сообщаем сразу, но только если окно агента сейчас не открыто
+            if kind == crate::agents::Kind::Codex && !a.ws.as_deref().map(tmux::attached).unwrap_or(false) {
+                let m = a.msg.clone();
+                notify(&mut a, "ждёт разрешения", &m, true);
+            }
         }
         "PostToolUse" => {
             if a.state == St::Waiting {
@@ -102,11 +146,15 @@ pub fn run() {
             let msg = s("message");
             match kind.as_str() {
                 // разрешение висит без ответа ~6 с — тогда и беспокоим
-                "permission_prompt" => notify(&a, "ждёт разрешения", &a.msg.clone(), true),
+                "permission_prompt" => {
+                    let m = a.msg.clone();
+                    let title = if m.starts_with("вопрос") { "ждёт ответа" } else { "ждёт разрешения" };
+                    notify(&mut a, title, &m, true);
+                }
                 "elicitation_dialog" | "agent_needs_input" => {
                     a.msg = clip(&msg, 300);
                     state::touch(&mut a, St::Waiting);
-                    notify(&a, "ждёт ответа", &msg, true);
+                    notify(&mut a, "ждёт ответа", &msg, true);
                 }
                 _ => {}
             }
@@ -117,11 +165,15 @@ pub fn run() {
             // агент в фоне (окно закрыто) — сообщить, что готово
             if let Some(ws) = &a.ws {
                 if !tmux::attached(ws) {
-                    notify(&a, "готово", &clip(&a.msg, 200), false);
+                    let m = clip(&a.msg, 200);
+                    notify(&mut a, "готово", &m, false);
                 }
             }
         }
         _ => return,
+    }
+    if before == St::Waiting && a.state != St::Waiting {
+        close_notice(&mut a);
     }
     state::save(&a);
     if let Some(ws) = &a.ws {

@@ -37,14 +37,12 @@ fn worktree(dir: &str, name: &str) -> Result<String, String> {
     Ok(path)
 }
 
-/// Строка для sh в одинарных кавычках.
-fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
-}
+use crate::agents::{sh_quote, Kind};
 
-/// Создать пространство: tmux-сессия, в ней Claude Code через ccs (лимит памяти),
-/// после выхода из claude остаётся обычный bash в той же папке.
-pub fn create(name: &str, dir: &str, use_worktree: bool, prompt: &str) -> Result<String, String> {
+/// Создать пространство: tmux-сессия, в ней агент (Claude через ccs, Codex через cxs — с лимитом
+/// памяти, или своя команда); после выхода агента остаётся обычный bash в той же папке.
+/// prompt — первое сообщение агенту (для своей команды — не нужен).
+pub fn create(name: &str, dir: &str, use_worktree: bool, prompt: &str, kind: &Kind) -> Result<String, String> {
     if !valid_name(name) {
         return Err("имя: буквы, цифры, «-» и «_», до 40 символов".into());
     }
@@ -56,15 +54,16 @@ pub fn create(name: &str, dir: &str, use_worktree: bool, prompt: &str) -> Result
         return Err(format!("нет папки {dir}"));
     }
     let dir = if use_worktree { worktree(&dir, name)? } else { dir };
-    let mut cmd = String::from("ccs");
-    if !prompt.trim().is_empty() {
-        cmd.push(' ');
-        cmd.push_str(&sh_quote(prompt.trim()));
+    if let Kind::Cmd(c) = kind {
+        if c.trim().is_empty() {
+            return Err("своя команда: впиши её в поле «команда»".into());
+        }
     }
-    cmd.push_str("; exec bash");
+    let cmd = format!("{}; exec bash", kind.start(prompt));
     tmux::new_session(name, &dir, &cmd)?;
-    reg::save(&Ws { name: name.into(), dir: dir.clone(), created: now(), session: String::new(),
-                    task: prompt.trim().into(), touched: now() });
+    let task = if matches!(kind, Kind::Cmd(_)) { String::new() } else { prompt.trim().to_string() };
+    reg::save(&Ws { name: name.into(), dir: dir.clone(), created: now(), agent: kind.key(), session: String::new(),
+                    task, touched: now() });
     Ok(dir)
 }
 
@@ -81,13 +80,13 @@ pub fn wake(name: &str) -> Result<(), String> {
     if !std::path::Path::new(&w.dir).is_dir() {
         return Err(format!("папки {} больше нет", w.dir));
     }
-    let safe = w.session.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
-    let cmd = if !w.session.is_empty() && safe {
+    let kind = Kind::parse(&w.agent);
+    let cmd = match kind.resume(&w.session) {
         // большая история грузится заметно долго — сразу сказать, что происходит
-        format!("printf '\\n  Поднимаю разговор «%s»… большая история загружается несколько секунд.\\n' {}; \
-                 ccs --resume {}; exec bash", sh_quote(name), w.session)
-    } else {
-        "ccs; exec bash".to_string()
+        Some(resume) => format!("printf '\\n  Поднимаю разговор «%s»… большая история загружается несколько секунд.\\n' {}; \
+                 {resume}; exec bash", sh_quote(name)),
+        // разговор неизвестен (агент так и не ответил) или своя команда — запустить заново
+        None => format!("{}; exec bash", kind.start("")),
     };
     tmux::new_session(name, &w.dir, &cmd)
 }
@@ -107,7 +106,7 @@ pub fn adopt(a: &crate::state::Agent) -> Result<String, String> {
         name = format!("{base}-{i}");
         i += 1;
     }
-    reg::save(&Ws { name: name.clone(), dir: a.cwd.clone(), created: now(), session: a.session.clone(),
+    reg::save(&Ws { name: name.clone(), dir: a.cwd.clone(), created: now(), agent: a.kind.clone(), session: a.session.clone(),
                     task: a.task.clone(), touched: now() });
     Ok(name)
 }

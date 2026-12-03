@@ -6,6 +6,7 @@
 //   nest setup [--remove]        — подключить/убрать хуки в ~/.claude/settings.json
 //   nest hook                    — вызывается Claude Code (не вручную)
 //   nest bar                     — строка для polybar
+mod agents;
 mod hook;
 mod reg;
 mod state;
@@ -18,6 +19,9 @@ use serde_json::{json, Value};
 use state::St;
 use util::{age, clip, home, Colors};
 
+// Codex: те же имена событий, но без Notification (уведомление о разрешении шлём сами)
+const CODEX_EVENTS: [&str; 6] =
+    ["SessionStart", "UserPromptSubmit", "PermissionRequest", "PostToolUse", "Stop", "SessionEnd"];
 const HOOK_EVENTS: [&str; 7] =
     ["SessionStart", "UserPromptSubmit", "PermissionRequest", "PostToolUse", "Notification", "Stop", "SessionEnd"];
 
@@ -29,7 +33,8 @@ fn main() {
             Ok(()) => 0,
             Err(e) => { eprintln!("nest: {e}"); 1 }
         },
-        ["hook"] => { hook::run(); 0 }
+        ["hook"] => { hook::run("claude"); 0 }
+        ["hook", kind] => { hook::run(kind); 0 }
         ["bar"] => { bar(); 0 }
         ["ls"] => { ls(); 0 }
         ["setup"] => setup(false),
@@ -54,8 +59,8 @@ fn help() {
 
   nest                              экран: список, превью, управление
   nest toggle                       Win+O: показать экран / спрятать, если он уже в фокусе
-  nest new <имя> [папка] [--wt] [-- задача]
-                                    новое пространство: Claude Code в tmux-сессии;
+  nest new <имя> [папка] [--wt] [--agent claude|codex|«команда»] [-- задача]
+                                    новое пространство: агент в tmux-сессии (по умолчанию Claude);
                                     --wt — в отдельном git worktree (ветка nest/<имя>)
   nest open <имя>                   окно пространства (спящее — поднять и продолжить разговор)
   nest wake <имя>                   поднять спящее в фоне, не открывая окно
@@ -96,16 +101,18 @@ fn new(name: &str, rest: &[&str]) -> i32 {
     let mut dir = "~/projects".to_string();
     let mut wt = false;
     let mut prompt = String::new();
+    let mut agent = "claude".to_string();
     let mut i = 0;
     while i < rest.len() {
         match rest[i] {
             "--wt" | "--worktree" => wt = true,
+            "--agent" if i + 1 < rest.len() => { agent = rest[i + 1].to_string(); i += 1; }
             "--" => { prompt = rest[i + 1..].join(" "); break; }
             d => dir = d.to_string(),
         }
         i += 1;
     }
-    match ws::create(name, &dir, wt, &prompt) {
+    match ws::create(name, &dir, wt, &prompt, &agents::Kind::parse(&agent)) {
         Ok(path) => { println!("«{name}» создано: {path}\nоткрыть: nest open {name}"); 0 }
         Err(e) => { eprintln!("nest: {e}"); 1 }
     }
@@ -151,40 +158,55 @@ fn bar() {
 /// Хуки статуса в ~/.claude/settings.json. Наши записи узнаём по «nest hook» в команде;
 /// повторный запуск заменяет их (путь мог поменяться), чужие хуки не трогает.
 fn setup(remove: bool) -> i32 {
-    let path = home().join(".claude/settings.json");
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|_| "{}".into());
+    let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "nest".into());
+    let mut code = setup_file(&home().join(".claude/settings.json"), &HOOK_EVENTS, &format!("{exe} hook"), remove);
+    // Codex: только если он установлен (иначе не создаём ~/.codex). При первом запуске Codex
+    // сам попросит просмотреть и одобрить новые хуки — это его защита, обходить её не будем.
+    let codex_home = home().join(".codex");
+    let codex_bin = std::env::var("PATH").unwrap_or_default().split(':')
+        .any(|d| std::path::Path::new(d).join("codex").is_file());
+    if codex_bin || codex_home.is_dir() {
+        code |= setup_file(&codex_home.join("hooks.json"), &CODEX_EVENTS, &format!("{exe} hook codex"), remove);
+    }
+    code
+}
+
+/// Хуки nest в одном файле настроек агента (у Claude и Codex формат одинаковый:
+/// {"hooks": {"Событие": [{"hooks": [{"type": "command", "command": …}]}]}}).
+/// Наши записи узнаём по «nest hook» в команде; повторный запуск заменяет их, чужие не трогает.
+fn setup_file(path: &std::path::Path, events: &[&str], command: &str, remove: bool) -> i32 {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|_| "{}".into());
     let mut v: Value = match serde_json::from_str(&text) {
         Ok(v) => v,
         Err(e) => { eprintln!("nest: {} не разобрать ({e}) — ничего не меняю", path.display()); return 1; }
     };
     let backup = path.with_extension("json.nest-bak");
-    if !backup.exists() {
+    if path.exists() && !backup.exists() {
         let _ = std::fs::write(&backup, &text);
     }
-    let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "nest".into());
     let ours = |g: &Value| g["hooks"].as_array().map(|hs| hs.iter().any(|h| {
-        h["command"].as_str().map(|c| c.ends_with("nest hook")).unwrap_or(false)
+        h["command"].as_str().map(|c| c.contains("nest hook")).unwrap_or(false)
     })).unwrap_or(false);
 
     if !v.is_object() { v = json!({}); }
     if !v["hooks"].is_object() { v["hooks"] = json!({}); }
-    for ev in HOOK_EVENTS {
-        let mut groups: Vec<Value> = v["hooks"][ev].as_array().cloned().unwrap_or_default();
+    for ev in events {
+        let mut groups: Vec<Value> = v["hooks"][*ev].as_array().cloned().unwrap_or_default();
         groups.retain(|g| !ours(g));
         if !remove {
-            groups.push(json!({ "hooks": [{ "type": "command", "command": format!("{exe} hook"), "timeout": 5 }] }));
+            groups.push(json!({ "hooks": [{ "type": "command", "command": command, "timeout": 5 }] }));
         }
         if groups.is_empty() {
-            if let Some(h) = v["hooks"].as_object_mut() { h.remove(ev); }
+            if let Some(h) = v["hooks"].as_object_mut() { h.remove(*ev); }
         } else {
-            v["hooks"][ev] = Value::Array(groups);
+            v["hooks"][*ev] = Value::Array(groups);
         }
     }
     if v["hooks"].as_object().map(|h| h.is_empty()).unwrap_or(false) {
         if let Some(o) = v.as_object_mut() { o.remove("hooks"); }
     }
     let _ = std::fs::create_dir_all(path.parent().unwrap());
-    match std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap() + "\n") {
+    match std::fs::write(path, serde_json::to_string_pretty(&v).unwrap() + "\n") {
         Ok(()) => {
             println!("{} хуки nest: {}", if remove { "убраны" } else { "подключены" }, path.display());
             0
