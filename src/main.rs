@@ -9,6 +9,7 @@
 mod agents;
 mod bots;
 mod inbox;
+mod limits;
 mod history;
 mod hook;
 mod reg;
@@ -52,6 +53,7 @@ fn main() {
         ["kill", name] => { ws::forget(name); hook::bar_refresh(); 0 }
         ["new", name, rest @ ..] => new(name, rest),
         ["toggle"] => { toggle(); 0 }
+        ["statusline"] => { limits::statusline(); 0 }
         ["quick", rest @ ..] => quick(rest),
         ["send", name, text @ ..] if !text.is_empty() => send(name, &text.join(" ")),
         ["wait", name] => wait(name, 3600),
@@ -298,6 +300,7 @@ fn bar() {
 fn setup(remove: bool) -> i32 {
     let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "nest".into());
     let mut code = setup_file(&home().join(".claude/settings.json"), &HOOK_EVENTS, &format!("{exe} hook"), 5, remove);
+    claude_statusline(&exe, remove);
     // Codex: только если он установлен (иначе не создаём ~/.codex). При первом запуске Codex
     // сам попросит просмотреть и одобрить новые хуки — это его защита, обходить её не будем.
     let codex_home = home().join(".codex");
@@ -308,6 +311,26 @@ fn setup(remove: bool) -> i32 {
         code |= setup_file(&codex_home.join("hooks.json"), &CODEX_EVENTS, &format!("{exe} hook codex"), 3, remove);
     }
     code
+}
+
+/// Строка статуса Claude Code = `nest statusline`: только через неё Claude отдаёт лимиты подписки
+/// (5 часов / неделя). Свою строку статуса владельца не трогаем — ставим, только если её нет
+/// или она уже наша (тогда обновляем путь); `--remove` убирает только нашу.
+fn claude_statusline(exe: &str, remove: bool) {
+    let path = home().join(".claude/settings.json");
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let Ok(mut v) = serde_json::from_str::<Value>(&text) else { return };
+    let ours = v["statusLine"]["command"].as_str().map(|c| c.contains("nest statusline")).unwrap_or(false);
+    let free = v.get("statusLine").map(Value::is_null).unwrap_or(true);
+    if remove {
+        if ours { if let Some(o) = v.as_object_mut() { o.remove("statusLine"); } } else { return; }
+    } else if ours || free {
+        v["statusLine"] = json!({ "type": "command", "command": format!("{exe} statusline"), "padding": 0 });
+    } else {
+        println!("у Claude уже своя строка статуса — лимиты Claude на дашборде не появятся (её не трогаю)");
+        return;
+    }
+    let _ = std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap() + "\n");
 }
 
 /// Хуки nest в одном файле настроек агента (у Claude и Codex формат одинаковый:

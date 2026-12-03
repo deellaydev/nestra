@@ -160,6 +160,10 @@ pub fn run(kind_arg: &str) {
             }
         }
         "Stop" => {
+            // лимиты подписки Codex — из его истории (у Claude — через строку статуса)
+            if kind == crate::agents::Kind::Codex {
+                crate::limits::from_codex_transcript(&s("transcript_path"));
+            }
             a.msg = clip(&s("last_assistant_message"), 600);
             state::touch(&mut a, St::Done);
             // агент в фоне (окно закрыто) — сообщить, что готово
