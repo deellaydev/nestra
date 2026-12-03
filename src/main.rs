@@ -1,0 +1,194 @@
+// nest — агенты и рабочие пространства my-ubuntu-i3: экран в терминале поверх tmux и Claude Code.
+// Ничего не держит в памяти: экран работает, пока открыт; статусы пишут хуки Claude Code.
+//   nest                         — экран (Win+O)
+//   nest new <имя> [папка] [--wt] [-- задача]  — новое пространство
+//   nest open|wake|sleep|kill <имя> · nest ls
+//   nest setup [--remove]        — подключить/убрать хуки в ~/.claude/settings.json
+//   nest hook                    — вызывается Claude Code (не вручную)
+//   nest bar                     — строка для polybar
+mod hook;
+mod reg;
+mod state;
+mod tmux;
+mod tui;
+mod util;
+mod ws;
+
+use serde_json::{json, Value};
+use state::St;
+use util::{age, clip, home, Colors};
+
+const HOOK_EVENTS: [&str; 7] =
+    ["SessionStart", "UserPromptSubmit", "PermissionRequest", "PostToolUse", "Notification", "Stop", "SessionEnd"];
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    let code = match a.as_slice() {
+        [] => match tui::run() {
+            Ok(()) => 0,
+            Err(e) => { eprintln!("nest: {e}"); 1 }
+        },
+        ["hook"] => { hook::run(); 0 }
+        ["bar"] => { bar(); 0 }
+        ["ls"] => { ls(); 0 }
+        ["setup"] => setup(false),
+        ["setup", "--remove"] => setup(true),
+        ["open", name] => {
+            if tmux::exists(name) || reg::load(name).is_some() { ws::open(name); 0 }
+            else { eprintln!("nest: нет пространства «{name}»"); 1 }
+        }
+        ["wake", name] => match ws::wake(name) { Ok(()) => 0, Err(e) => { eprintln!("nest: {e}"); 1 } },
+        ["sleep", name] => { ws::sleep(name); hook::bar_refresh(); 0 }
+        ["kill", name] => { ws::forget(name); hook::bar_refresh(); 0 }
+        ["new", name, rest @ ..] => new(name, rest),
+        ["toggle"] => { toggle(); 0 }
+        ["help"] | ["-h"] | ["--help"] => { help(); 0 }
+        _ => { help(); 2 }
+    };
+    std::process::exit(code);
+}
+
+fn help() {
+    println!("nest — агенты и рабочие пространства (tmux + Claude Code)
+
+  nest                              экран: список, превью, управление
+  nest toggle                       Win+O: показать экран / спрятать, если он уже в фокусе
+  nest new <имя> [папка] [--wt] [-- задача]
+                                    новое пространство: Claude Code в tmux-сессии;
+                                    --wt — в отдельном git worktree (ветка nest/<имя>)
+  nest open <имя>                   окно пространства (спящее — поднять и продолжить разговор)
+  nest wake <имя>                   поднять спящее в фоне, не открывая окно
+  nest sleep <имя>                  усыпить: агент закрыт, память свободна, разговор сохранён
+  nest kill <имя>                   удалить из списка (папка и worktree остаются)
+  nest ls                           список и статусы
+  nest setup [--remove]             подключить/убрать хуки статуса в ~/.claude/settings.json");
+}
+
+/// Win+O: экран nest в фокусе — спрятать (закрыть, он открывается мгновенно);
+/// открыт, но не в фокусе — перейти к нему; нет — открыть.
+fn toggle() {
+    let tree = std::process::Command::new("i3-msg").args(["-t", "get_tree"]).output()
+        .ok().and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok());
+    // (есть окно nest, оно в фокусе)
+    fn find(n: &Value) -> Option<bool> {
+        if n["window_properties"]["class"].as_str() == Some("nest") {
+            return Some(n["focused"].as_bool().unwrap_or(false));
+        }
+        for key in ["nodes", "floating_nodes"] {
+            for c in n[key].as_array().into_iter().flatten() {
+                if let Some(r) = find(c) {
+                    return Some(r);
+                }
+            }
+        }
+        None
+    }
+    let i3 = |cmd: &str| { let _ = std::process::Command::new("i3-msg").args(["-q", cmd]).status(); };
+    match tree.as_ref().and_then(find) {
+        Some(true) => i3("[class=\"^nest$\"] kill"),
+        Some(false) => i3("[class=\"^nest$\"] focus"),
+        None => util::fire("setsid", &["-f", "alacritty", "--class", "nest", "--title", "nest", "-e", "nest"]),
+    }
+}
+
+fn new(name: &str, rest: &[&str]) -> i32 {
+    let mut dir = "~/projects".to_string();
+    let mut wt = false;
+    let mut prompt = String::new();
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i] {
+            "--wt" | "--worktree" => wt = true,
+            "--" => { prompt = rest[i + 1..].join(" "); break; }
+            d => dir = d.to_string(),
+        }
+        i += 1;
+    }
+    match ws::create(name, &dir, wt, &prompt) {
+        Ok(path) => { println!("«{name}» создано: {path}\nоткрыть: nest open {name}"); 0 }
+        Err(e) => { eprintln!("nest: {e}"); 1 }
+    }
+}
+
+fn ls() {
+    let sessions = tmux::sessions();
+    let agents = state::all();
+    for s in &sessions {
+        let a = agents.iter().find(|a| a.ws.as_deref() == Some(s.name.as_str()));
+        let st = a.map(|a| a.state.label()).unwrap_or("оболочка");
+        let since = a.map(|a| a.since).unwrap_or(s.created);
+        println!("{:<20} {:<10} {:>4}  {}", s.name, st, age(since), clip(&s.path, 60));
+    }
+    for w in reg::all().iter().filter(|w| !sessions.iter().any(|s| s.name == w.name)) {
+        println!("{:<20} {:<10} {:>4}  {}", w.name, "спит", age(w.touched.max(w.created)), clip(&w.dir, 60));
+    }
+    for a in agents.iter().filter(|a| a.ws.as_ref().map(|w| !sessions.iter().any(|s| &s.name == w)).unwrap_or(true)) {
+        println!("{:<20} {:<10} {:>4}  {} (обычный терминал)", clip(&a.name(), 20), a.state.label(), age(a.since), clip(&a.cwd, 60));
+    }
+}
+
+/// Для polybar: «⌨ 2  ✋ 1» — сколько агентов работает и сколько ждут тебя; пусто, если никого.
+fn bar() {
+    let agents = state::all();
+    let working = agents.iter().filter(|a| a.state == St::Working).count();
+    let waiting = agents.iter().filter(|a| a.state == St::Waiting).count();
+    if agents.is_empty() {
+        println!();
+        return;
+    }
+    let c = Colors::load();
+    let mut out = format!("%{{F{}}}\u{f120}%{{F-}} {}", c.hex("accent"), agents.len());
+    if working > 0 {
+        out.push_str(&format!("  %{{F{}}}\u{f110}%{{F-}} {working}", c.hex("accent")));
+    }
+    if waiting > 0 {
+        out.push_str(&format!("  %{{F{}}}\u{f256} {waiting}%{{F-}}", c.hex("yellow")));
+    }
+    println!("{out}");
+}
+
+/// Хуки статуса в ~/.claude/settings.json. Наши записи узнаём по «nest hook» в команде;
+/// повторный запуск заменяет их (путь мог поменяться), чужие хуки не трогает.
+fn setup(remove: bool) -> i32 {
+    let path = home().join(".claude/settings.json");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|_| "{}".into());
+    let mut v: Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => { eprintln!("nest: {} не разобрать ({e}) — ничего не меняю", path.display()); return 1; }
+    };
+    let backup = path.with_extension("json.nest-bak");
+    if !backup.exists() {
+        let _ = std::fs::write(&backup, &text);
+    }
+    let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "nest".into());
+    let ours = |g: &Value| g["hooks"].as_array().map(|hs| hs.iter().any(|h| {
+        h["command"].as_str().map(|c| c.ends_with("nest hook")).unwrap_or(false)
+    })).unwrap_or(false);
+
+    if !v.is_object() { v = json!({}); }
+    if !v["hooks"].is_object() { v["hooks"] = json!({}); }
+    for ev in HOOK_EVENTS {
+        let mut groups: Vec<Value> = v["hooks"][ev].as_array().cloned().unwrap_or_default();
+        groups.retain(|g| !ours(g));
+        if !remove {
+            groups.push(json!({ "hooks": [{ "type": "command", "command": format!("{exe} hook"), "timeout": 5 }] }));
+        }
+        if groups.is_empty() {
+            if let Some(h) = v["hooks"].as_object_mut() { h.remove(ev); }
+        } else {
+            v["hooks"][ev] = Value::Array(groups);
+        }
+    }
+    if v["hooks"].as_object().map(|h| h.is_empty()).unwrap_or(false) {
+        if let Some(o) = v.as_object_mut() { o.remove("hooks"); }
+    }
+    let _ = std::fs::create_dir_all(path.parent().unwrap());
+    match std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap() + "\n") {
+        Ok(()) => {
+            println!("{} хуки nest: {}", if remove { "убраны" } else { "подключены" }, path.display());
+            0
+        }
+        Err(e) => { eprintln!("nest: {e}"); 1 }
+    }
+}

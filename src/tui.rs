@@ -1,0 +1,426 @@
+// Экран nest: слева рабочие пространства и агенты, справа — что происходит в выбранном.
+// Данные перечитываются раз в секунду, только пока экран открыт.
+use crate::reg::{self, Ws};
+use crate::state::{self, Agent, St};
+use crate::tmux::{self, Session};
+use crate::util::{age, clip, Colors};
+use crate::ws;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::Frame;
+use std::time::{Duration, Instant};
+
+struct Row {
+    name: String,
+    dir: String,
+    session: Option<Session>, // None — спит или агент в обычном терминале
+    sleep: Option<Ws>,        // спящее пространство nest (нет tmux-сессии)
+    agent: Option<Agent>,
+    since: u64,
+}
+
+impl Row {
+    fn rank(&self) -> u8 {
+        match self.agent.as_ref().map(|a| a.state) {
+            Some(St::Waiting) => 0,
+            Some(St::Working) => 1,
+            Some(St::Done) => 2,
+            Some(St::Idle) => 3,
+            None if self.sleep.is_some() => 5,
+            None => 4,
+        }
+    }
+}
+
+fn rows() -> Vec<Row> {
+    let mut agents = state::all();
+    let mut out = Vec::new();
+    for s in tmux::sessions() {
+        // свежайший агент этого пространства (state::all отсортирован по времени)
+        let agent = agents.iter().position(|a| a.ws.as_deref() == Some(s.name.as_str())).map(|i| agents.remove(i));
+        agents.retain(|a| a.ws.as_deref() != Some(s.name.as_str()));
+        let since = agent.as_ref().map(|a| a.since).unwrap_or(s.created);
+        out.push(Row { name: s.name.clone(), dir: s.path.clone(), session: Some(s), sleep: None, agent, since });
+    }
+    for w in reg::all() {
+        if !out.iter().any(|r| r.name == w.name) {
+            // взят под nest, но ещё открыт в обычном терминале — показываем его живой статус
+            let agent = agents.iter().position(|a| !w.session.is_empty() && a.session == w.session).map(|i| agents.remove(i));
+            let since = agent.as_ref().map(|a| a.since).unwrap_or(w.touched.max(w.created));
+            out.push(Row { name: w.name.clone(), dir: w.dir.clone(), session: None, since, agent, sleep: Some(w) });
+        }
+    }
+    for a in agents {
+        out.push(Row { name: a.name(), dir: a.cwd.clone(), session: None, sleep: None, since: a.since, agent: Some(a) });
+    }
+    out.sort_by(|a, b| a.rank().cmp(&b.rank()).then(a.name.cmp(&b.name)));
+    out
+}
+
+enum Mode {
+    List,
+    New { field: usize, name: String, dir: String, wt: bool, prompt: String },
+    Send(String),
+    Kill,
+}
+
+struct App {
+    rows: Vec<Row>,
+    sel: usize,
+    screen: String,
+    mode: Mode,
+    status: String,
+    c: Colors,
+}
+
+impl App {
+    fn refresh(&mut self) {
+        let keep = self.rows.get(self.sel).map(|r| r.name.clone());
+        self.rows = rows();
+        if let Some(k) = keep {
+            if let Some(i) = self.rows.iter().position(|r| r.name == k) {
+                self.sel = i;
+            }
+        }
+        self.sel = self.sel.min(self.rows.len().saturating_sub(1));
+        self.screen = match self.rows.get(self.sel) {
+            Some(Row { session: Some(s), .. }) => tmux::capture(&s.name),
+            _ => String::new(),
+        };
+    }
+    fn col(&self, k: &str) -> Color {
+        let (r, g, b) = self.c.rgb(k);
+        Color::Rgb(r, g, b)
+    }
+    fn current(&self) -> Option<&Row> {
+        self.rows.get(self.sel)
+    }
+}
+
+pub fn run() -> std::io::Result<()> {
+    let mut app = App { rows: vec![], sel: 0, screen: String::new(), mode: Mode::List, status: String::new(), c: Colors::load() };
+    app.refresh();
+    let mut terminal = ratatui::init();
+    let mut last = Instant::now();
+    let result = loop {
+        if let Err(e) = terminal.draw(|f| draw(f, &app)) {
+            break Err(e);
+        }
+        if event::poll(Duration::from_millis(250))? {
+            if let Event::Key(k) = event::read()? {
+                if k.kind != KeyEventKind::Press {
+                    continue;
+                }
+                let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+                if ctrl && k.code == KeyCode::Char('c') {
+                    break Ok(());
+                }
+                if key(&mut app, k.code) {
+                    break Ok(());
+                }
+                app.refresh();
+                last = Instant::now();
+            }
+        }
+        if last.elapsed() >= Duration::from_secs(1) {
+            app.refresh();
+            last = Instant::now();
+        }
+    };
+    ratatui::restore();
+    result
+}
+
+/// true — выйти из программы
+fn key(app: &mut App, code: KeyCode) -> bool {
+    match &mut app.mode {
+        Mode::List => match code {
+            KeyCode::Char('q') | KeyCode::Esc => return true,
+            KeyCode::Down | KeyCode::Char('j') => app.sel = (app.sel + 1).min(app.rows.len().saturating_sub(1)),
+            KeyCode::Up | KeyCode::Char('k') => app.sel = app.sel.saturating_sub(1),
+            KeyCode::Enter => match app.current() {
+                Some(Row { sleep: Some(_), agent: Some(_), name, .. }) => {
+                    app.status = format!("«{name}» сейчас открыт в обычном терминале — после его закрытия Enter продолжит здесь");
+                }
+                Some(Row { session: Some(_), name, .. }) | Some(Row { sleep: Some(_), name, .. }) => {
+                    ws::open(&name.clone());
+                    return true;
+                }
+                Some(_) => app.status = "этот агент открыт в обычном терминале — nest им не управляет".into(),
+                None => {}
+            },
+            KeyCode::Char('a') | KeyCode::Char('ф') => {
+                let target = match app.current() {
+                    Some(Row { session: None, sleep: None, agent: Some(a), .. }) => Some(a.clone()),
+                    _ => None,
+                };
+                match target {
+                    Some(a) => match ws::adopt(&a) {
+                        Ok(n) => app.status = format!("взят под nest как «{n}»: после закрытия терминала или перезагрузки — Enter"),
+                        Err(e) => app.status = e,
+                    },
+                    None => app.status = "«a» — для агента из обычного терминала (значок ↗)".into(),
+                }
+            }
+            KeyCode::Char('n') => {
+                app.mode = Mode::New { field: 0, name: String::new(), dir: "~/projects".into(), wt: false, prompt: String::new() };
+                app.status.clear();
+            }
+            KeyCode::Char('i') if matches!(app.current(), Some(Row { session: Some(_), .. })) => app.mode = Mode::Send(String::new()),
+            KeyCode::Char('y') => {
+                if let Some(Row { session: Some(s), agent: Some(a), .. }) = app.current() {
+                    if a.state == St::Waiting {
+                        // в запросе разрешения Claude Code по умолчанию выделено «Да» — нажимаем Enter
+                        tmux::send(&s.name.clone(), "");
+                        app.status = format!("{}: разрешено", s.name);
+                    }
+                }
+            }
+            KeyCode::Char('x') if matches!(app.current(), Some(Row { session: Some(_), .. }) | Some(Row { sleep: Some(_), .. })) => app.mode = Mode::Kill,
+            _ => {}
+        },
+        Mode::Kill => {
+            let row = app.current().map(|r| (r.name.clone(), r.session.is_some()));
+            if let Some((n, live)) = row {
+                match code {
+                    // s/ы — та же клавиша в русской раскладке
+                    KeyCode::Char('s') | KeyCode::Char('ы') if live => {
+                        ws::sleep(&n);
+                        app.status = format!("«{n}» спит — Enter продолжит разговор");
+                    }
+                    KeyCode::Char('d') | KeyCode::Char('в') => {
+                        ws::forget(&n);
+                        app.status = format!("«{n}» удалено из списка (папка осталась)");
+                    }
+                    _ => {}
+                }
+                crate::hook::bar_refresh();
+            }
+            app.mode = Mode::List;
+        }
+        Mode::Send(text) => match code {
+            KeyCode::Esc => app.mode = Mode::List,
+            KeyCode::Enter => {
+                let t = text.clone();
+                if let Some(Row { session: Some(s), .. }) = app.current() {
+                    if !t.trim().is_empty() {
+                        tmux::send(&s.name.clone(), &t);
+                        app.status = format!("отправлено в «{}»", s.name);
+                    }
+                }
+                app.mode = Mode::List;
+            }
+            KeyCode::Backspace => { text.pop(); }
+            KeyCode::Char(ch) => text.push(ch),
+            _ => {}
+        },
+        Mode::New { field, name, dir, wt, prompt } => match code {
+            KeyCode::Esc => app.mode = Mode::List,
+            KeyCode::Tab | KeyCode::Down => *field = (*field + 1) % 4,
+            KeyCode::BackTab | KeyCode::Up => *field = (*field + 3) % 4,
+            KeyCode::Enter => {
+                match ws::create(name.trim(), dir, *wt, prompt) {
+                    Ok(path) => {
+                        app.status = format!("«{}» создано в {path} — Enter, чтобы открыть", name.trim());
+                        let n = name.trim().to_string();
+                        app.mode = Mode::List;
+                        app.refresh();
+                        if let Some(i) = app.rows.iter().position(|r| r.name == n) {
+                            app.sel = i;
+                        }
+                    }
+                    Err(e) => app.status = e,
+                }
+            }
+            KeyCode::Char(' ') if *field == 2 => *wt = !*wt,
+            KeyCode::Backspace => {
+                match field { 0 => { name.pop(); } 1 => { dir.pop(); } 3 => { prompt.pop(); } _ => {} }
+            }
+            KeyCode::Char(ch) => match field { 0 => name.push(ch), 1 => dir.push(ch), 3 => prompt.push(ch), _ => {} },
+            _ => {}
+        },
+    }
+    false
+}
+
+fn state_style(app: &App, st: Option<St>) -> (&'static str, Color) {
+    match st {
+        Some(St::Waiting) => ("●", app.col("yellow")),
+        Some(St::Working) => ("◐", app.col("accent")),
+        Some(St::Done) => ("✓", app.col("green")),
+        Some(St::Idle) => ("○", app.col("muted")),
+        None => ("·", app.col("muted")),
+    }
+}
+
+fn draw(f: &mut Frame, app: &App) {
+    let [main, help] = Layout::vertical([Constraint::Min(5), Constraint::Length(1)]).areas(f.area());
+    let [left, right] = Layout::horizontal([Constraint::Percentage(38), Constraint::Percentage(62)]).areas(main);
+    let border = Style::new().fg(app.col("surface"));
+    let title = Style::new().fg(app.col("accent")).add_modifier(Modifier::BOLD);
+
+    // --- список ---
+    let w = left.width.saturating_sub(4) as usize;
+    let items: Vec<ListItem> = app.rows.iter().map(|r| {
+        let st = r.agent.as_ref().map(|a| a.state);
+        let (dot, color) = state_style(app, st);
+        let asleep = r.sleep.is_some() && r.agent.is_none();
+        let (dot, color) = if asleep { ("☾", app.col("muted")) } else { (dot, color) };
+        let label = if asleep { "спит" } else { st.map(|s| s.label()).unwrap_or("оболочка") };
+        let tail = format!("{label} {:>3}", age(r.since));
+        let ext = if r.session.is_none() && (r.sleep.is_none() || r.agent.is_some()) { " ↗" } else { "" };
+        let name = clip(&format!("{}{ext}", r.name), w.saturating_sub(tail.chars().count() + 3));
+        let pad = w.saturating_sub(name.chars().count() + tail.chars().count() + 2);
+        ListItem::new(Line::from(vec![
+            Span::styled(format!("{dot} "), Style::new().fg(color)),
+            Span::raw(name),
+            Span::raw(" ".repeat(pad)),
+            Span::styled(tail, Style::new().fg(color)),
+        ]))
+    }).collect();
+    let empty = app.rows.is_empty();
+    let list = List::new(items)
+        .block(Block::bordered().border_style(border).title(Span::styled(" агенты и пространства ", title)))
+        .highlight_style(Style::new().bg(app.col("surface")).add_modifier(Modifier::BOLD));
+    let mut ls = ListState::default().with_selected((!empty).then_some(app.sel));
+    f.render_stateful_widget(list, left, &mut ls);
+    if empty {
+        let p = Paragraph::new(vec![
+            Line::raw(""),
+            Line::styled("  пока пусто", Style::new().fg(app.col("muted"))),
+            Line::styled("  n — новое пространство", Style::new().fg(app.col("muted"))),
+        ]);
+        f.render_widget(p, left.inner(ratatui::layout::Margin::new(1, 1)));
+    }
+
+    // --- справа: выбранное ---
+    let mut lines: Vec<Line> = Vec::new();
+    let mut head = String::from(" nest ");
+    if let Some(r) = app.current() {
+        head = format!(" {} · {} ", r.name, r.dir.replace(&crate::util::home().to_string_lossy().to_string(), "~"));
+        if let Some(a) = &r.agent {
+            let (_, color) = state_style(app, Some(a.state));
+            lines.push(Line::from(vec![
+                Span::styled(format!("{} ", a.state.label()), Style::new().fg(color).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("· {}", age(a.since)), Style::new().fg(app.col("muted"))),
+            ]));
+            if !a.task.is_empty() {
+                lines.push(Line::from(vec![Span::styled("задача: ", Style::new().fg(app.col("muted"))), Span::raw(clip(&a.task, 400))]));
+            }
+            if !a.msg.is_empty() {
+                let c = if a.state == St::Waiting { app.col("yellow") } else { app.col("fg") };
+                lines.push(Line::styled(clip(&a.msg, 600), Style::new().fg(c)));
+            }
+        } else if r.session.is_some() {
+            lines.push(Line::styled("агент не запущен (в окне обычный bash)", Style::new().fg(app.col("muted"))));
+        }
+        if let (Some(_), Some(_)) = (&r.sleep, &r.agent) {
+            lines.push(Line::styled("взят под nest; сейчас открыт в обычном терминале — после его закрытия или перезагрузки Enter продолжит разговор здесь", Style::new().fg(app.col("muted"))));
+        } else if let Some(w) = &r.sleep {
+            lines.push(Line::styled(format!("спит · {}", age(r.since)), Style::new().fg(app.col("muted")).add_modifier(Modifier::BOLD)));
+            if !w.task.is_empty() {
+                lines.push(Line::from(vec![Span::styled("последняя задача: ", Style::new().fg(app.col("muted"))), Span::raw(clip(&w.task, 400))]));
+            }
+            let how = if w.session.is_empty() { "Enter — поднять (новый разговор)" } else { "Enter — поднять и продолжить тот же разговор" };
+            lines.push(Line::styled(how, Style::new().fg(app.col("accent"))));
+        } else if r.session.is_none() {
+            lines.push(Line::styled("открыт в обычном терминале — здесь только статус · a — взять под nest (переживёт перезагрузку)", Style::new().fg(app.col("muted"))));
+        }
+    }
+    let block = Block::bordered().border_style(border).title(Span::styled(head, title));
+    let inner = block.inner(right);
+    f.render_widget(block, right);
+    let info_h = if lines.is_empty() { 0 } else { (lines.len() as u16 + 3).min(inner.height / 2) };
+    let [info, screen] = Layout::vertical([Constraint::Length(info_h), Constraint::Min(0)]).areas(inner);
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), info);
+    if !app.screen.is_empty() && screen.height > 2 {
+        // экран агента без пустых строк (у Claude между разговором и полем ввода — пустота),
+        // последние строки, что влезают
+        // Длинные строки переносим: набираем строки с конца, пока их перенесённая высота влезает.
+        let h = screen.height as usize - 1;
+        let w = (screen.width as usize).max(1);
+        // окно агента шире превью: разделители «────» режем по ширине, у длинных строк убираем
+        // отступ слева (Claude выравнивает часть строк по правому краю пробелами)
+        let all: Vec<String> = app.screen.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| {
+                let t = l.trim_end();
+                if t.trim().chars().all(|c| c == '─' || c == '━') {
+                    "─".repeat(w)
+                } else if Line::raw(t).width() > w {
+                    t.trim_start().to_string()
+                } else {
+                    t.to_string()
+                }
+            })
+            .collect();
+        let mut used = 0;
+        let mut from = all.len();
+        while from > 0 {
+            let rows = Line::raw(all[from - 1].as_str()).width().div_ceil(w).max(1);
+            if used + rows > h {
+                break;
+            }
+            used += rows;
+            from -= 1;
+        }
+        let mut sl = vec![Line::styled("─".repeat(screen.width as usize), border)];
+        sl.extend(all[from..].iter().map(|l| Line::raw(l.clone())));
+        f.render_widget(Paragraph::new(sl).wrap(Wrap { trim: false }), screen);
+    }
+
+    // --- подсказка / статус ---
+    let hint = match app.mode {
+        Mode::List => "Enter — открыть разговор в окне · n новое · a взять под nest · i написать · y разрешить · x усыпить/удалить · Win+O/q — спрятать",
+        Mode::New { .. } => "Tab — поле · Пробел — worktree да/нет · Enter — создать · Esc — отмена",
+        Mode::Send(_) => "Enter — отправить агенту · Esc — отмена",
+        Mode::Kill if app.current().map(|r| r.sleep.is_some()).unwrap_or(false) =>
+            "d — удалить из списка (папка останется) · другая — отмена",
+        Mode::Kill => "s — усыпить (память свободна, разговор сохранится) · d — удалить из списка · другая — отмена",
+    };
+    let text = if app.status.is_empty() { hint.to_string() } else { format!("{} │ {hint}", app.status) };
+    f.render_widget(Paragraph::new(Span::styled(format!(" {text}"), Style::new().fg(app.col("muted")))), help);
+
+    // --- окна поверх ---
+    match &app.mode {
+        Mode::New { field, name, dir, wt, prompt } => {
+            let area = centered(f.area(), 64, 12);
+            f.render_widget(Clear, area);
+            let b = Block::bordered().border_style(Style::new().fg(app.col("accent"))).title(Span::styled(" новое пространство ", title));
+            let fields = [
+                ("имя", name.clone()),
+                ("папка", dir.clone()),
+                ("worktree", if *wt { "да — отдельная копия репо и ветка nest/<имя>".into() } else { "нет — прямо в папке".into() }),
+                ("задача", prompt.clone()),
+            ];
+            let mut l = vec![Line::raw("")];
+            for (i, (k, v)) in fields.iter().enumerate() {
+                let on = i == *field;
+                let cursor = if on && i != 2 { "▏" } else { "" };
+                l.push(Line::from(vec![
+                    Span::styled(format!(" {:>9}  ", k), Style::new().fg(if on { app.col("accent") } else { app.col("muted") })),
+                    Span::styled(format!("{v}{cursor}"), if on { Style::new().add_modifier(Modifier::BOLD) } else { Style::new() }),
+                ]));
+                l.push(Line::raw(""));
+            }
+            l.push(Line::styled(" задача — первое сообщение агенту (можно пусто)", Style::new().fg(app.col("muted"))));
+            f.render_widget(Paragraph::new(l).block(b).wrap(Wrap { trim: false }), area);
+        }
+        Mode::Send(t) => {
+            let area = centered(f.area(), 70, 3);
+            f.render_widget(Clear, area);
+            let b = Block::bordered().border_style(Style::new().fg(app.col("accent"))).title(Span::styled(" написать агенту ", title));
+            f.render_widget(Paragraph::new(format!("{t}▏")).block(b), area);
+        }
+        _ => {}
+    }
+}
+
+fn centered(r: Rect, w: u16, h: u16) -> Rect {
+    let w = w.min(r.width);
+    let h = h.min(r.height);
+    Rect { x: r.x + (r.width - w) / 2, y: r.y + (r.height - h) / 2, width: w, height: h }
+}

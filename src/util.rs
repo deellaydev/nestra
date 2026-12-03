@@ -1,0 +1,112 @@
+// Общее: пути, цвета темы, время, запуск команд.
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub fn home() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
+}
+
+/// ~/.local/state/nest — состояние агентов и конфиг tmux
+pub fn state_dir() -> PathBuf {
+    let base = std::env::var("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| home().join(".local/state"));
+    base.join("nest")
+}
+
+pub fn agents_dir() -> PathBuf {
+    state_dir().join("agents")
+}
+
+/// «~/x» → «/home/user/x»
+pub fn expand(p: &str) -> PathBuf {
+    match p.strip_prefix("~") {
+        Some(rest) => home().join(rest.trim_start_matches('/')),
+        None => PathBuf::from(p),
+    }
+}
+
+pub fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// «40с», «12м», «3ч», «2д»
+pub fn age(since: u64) -> String {
+    let s = now().saturating_sub(since);
+    match s {
+        0..=59 => format!("{s}с"),
+        60..=3599 => format!("{}м", s / 60),
+        3600..=86399 => format!("{}ч", s / 3600),
+        _ => format!("{}д", s / 86400),
+    }
+}
+
+/// Запустить и не ждать вывода; ошибки не важны (уведомления, polybar).
+pub fn fire(cmd: &str, args: &[&str]) {
+    let _ = Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+/// Цвета темы: ~/.config/nest/colors (ключ=#rrggbb), пишет themectl по шаблону.
+pub struct Colors(HashMap<String, (u8, u8, u8)>);
+
+impl Colors {
+    pub fn load() -> Colors {
+        let mut map = HashMap::new();
+        let text = fs::read_to_string(home().join(".config/nest/colors")).unwrap_or_default();
+        for line in text.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                if let Some(rgb) = parse_hex(v.trim()) {
+                    map.insert(k.trim().to_string(), rgb);
+                }
+            }
+        }
+        Colors(map)
+    }
+    pub fn rgb(&self, key: &str) -> (u8, u8, u8) {
+        // запасные — нейтральная тёмная палитра, если шаблон ещё не отрендерен
+        let fallback = match key {
+            "bg" => (0x1e, 0x1e, 0x2e),
+            "surface" => (0x31, 0x32, 0x44),
+            "muted" => (0x93, 0x99, 0xb2),
+            "accent" => (0x89, 0xb4, 0xfa),
+            "green" => (0xa6, 0xe3, 0xa1),
+            "yellow" => (0xf9, 0xe2, 0xaf),
+            "red" => (0xf3, 0x8b, 0xa8),
+            _ => (0xcd, 0xd6, 0xf4),
+        };
+        *self.0.get(key).unwrap_or(&fallback)
+    }
+    pub fn hex(&self, key: &str) -> String {
+        let (r, g, b) = self.rgb(key);
+        format!("#{r:02x}{g:02x}{b:02x}")
+    }
+}
+
+fn parse_hex(s: &str) -> Option<(u8, u8, u8)> {
+    let s = s.strip_prefix('#')?;
+    if s.len() < 6 {
+        return None;
+    }
+    let p = |i: usize| u8::from_str_radix(&s[i..i + 2], 16).ok();
+    Some((p(0)?, p(2)?, p(4)?))
+}
+
+/// Обрезать до n символов (не байт) с «…»
+pub fn clip(s: &str, n: usize) -> String {
+    let one_line: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() <= n {
+        one_line
+    } else {
+        let mut t: String = one_line.chars().take(n.saturating_sub(1)).collect();
+        t.push('…');
+        t
+    }
+}

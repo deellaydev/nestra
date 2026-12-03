@@ -1,0 +1,145 @@
+// Состояние агентов: по файлу на сессию Claude Code в ~/.local/state/nest/agents/<session_id>.json.
+// Пишет `nest hook` (его вызывает Claude Code), читают TUI и панель. Демона нет.
+use crate::util::{agents_dir, now};
+use serde_json::{json, Value};
+use std::fs;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum St {
+    Idle,    // сессия открыта, задачи нет
+    Working, // думает / выполняет
+    Waiting, // ждёт тебя: разрешение или вопрос
+    Done,    // ответил, ход закончен
+}
+
+impl St {
+    pub fn parse(s: &str) -> St {
+        match s {
+            "working" => St::Working,
+            "waiting" => St::Waiting,
+            "done" => St::Done,
+            _ => St::Idle,
+        }
+    }
+    pub fn key(self) -> &'static str {
+        match self {
+            St::Idle => "idle",
+            St::Working => "working",
+            St::Waiting => "waiting",
+            St::Done => "done",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            St::Idle => "свободен",
+            St::Working => "работает",
+            St::Waiting => "ждёт тебя",
+            St::Done => "готово",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Agent {
+    pub session: String,
+    pub ws: Option<String>, // имя рабочего пространства nest (tmux-сессии), если запущен через nest
+    pub cwd: String,
+    pub pid: u32, // процесс claude — по нему проверяем, жив ли агент
+    pub state: St,
+    pub since: u64,
+    pub task: String, // последний запрос пользователя
+    pub msg: String,  // что ждёт / последний ответ
+}
+
+impl Agent {
+    pub fn alive(&self) -> bool {
+        self.pid > 0
+            && fs::read_to_string(format!("/proc/{}/comm", self.pid))
+                .map(|c| c.trim() == "claude")
+                .unwrap_or(false)
+    }
+    pub fn name(&self) -> String {
+        self.ws.clone().unwrap_or_else(|| {
+            std::path::Path::new(&self.cwd)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| self.cwd.clone())
+        })
+    }
+}
+
+fn path(session: &str) -> std::path::PathBuf {
+    // id сессии — uuid; на всякий случай только безопасные символы в имени файла
+    let safe: String = session.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    agents_dir().join(format!("{safe}.json"))
+}
+
+pub fn load(session: &str) -> Option<Agent> {
+    let text = fs::read_to_string(path(session)).ok()?;
+    from_json(&serde_json::from_str(&text).ok()?)
+}
+
+fn from_json(v: &Value) -> Option<Agent> {
+    let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    Some(Agent {
+        session: v.get("session")?.as_str()?.to_string(),
+        ws: v.get("ws").and_then(Value::as_str).map(str::to_string),
+        cwd: s("cwd"),
+        pid: v.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32,
+        state: St::parse(&s("state")),
+        since: v.get("since").and_then(Value::as_u64).unwrap_or(0),
+        task: s("task"),
+        msg: s("msg"),
+    })
+}
+
+pub fn save(a: &Agent) {
+    let _ = fs::create_dir_all(agents_dir());
+    let v = json!({
+        "session": a.session, "ws": a.ws, "cwd": a.cwd, "pid": a.pid,
+        "state": a.state.key(), "since": a.since, "task": a.task, "msg": a.msg,
+    });
+    // атомарно: tmp → rename, чтобы TUI не прочитал половину файла
+    let p = path(&a.session);
+    let tmp = p.with_extension("tmp");
+    if fs::write(&tmp, v.to_string()).is_ok() {
+        let _ = fs::rename(tmp, p);
+    }
+}
+
+pub fn remove(session: &str) {
+    let _ = fs::remove_file(path(session));
+}
+
+/// Все живые агенты; файлы умерших (claude закрыт без SessionEnd) убираем.
+pub fn all() -> Vec<Agent> {
+    let mut out = Vec::new();
+    let Ok(dir) = fs::read_dir(agents_dir()) else { return out };
+    for e in dir.flatten() {
+        let p = e.path();
+        if p.extension().and_then(|x| x.to_str()) != Some("json") {
+            continue;
+        }
+        let parsed = fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+        match parsed.as_ref().and_then(from_json) {
+            Some(a) if a.alive() => out.push(a),
+            // мёртвый или битый: убираем, но не свежий (мог быть записан прямо сейчас)
+            _ => {
+                let fresh = e.metadata().ok().and_then(|m| m.modified().ok())
+                    .and_then(|t| t.elapsed().ok()).map(|d| d.as_secs() < 5).unwrap_or(true);
+                if !fresh {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+    }
+    out.sort_by_key(|a| std::cmp::Reverse(a.since));
+    out
+}
+
+pub fn touch(a: &mut Agent, st: St) {
+    if a.state != st {
+        a.since = now();
+    }
+    a.state = st;
+}
