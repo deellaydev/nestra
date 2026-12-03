@@ -52,6 +52,7 @@ fn main() {
         ["kill", name] => { ws::forget(name); hook::bar_refresh(); 0 }
         ["new", name, rest @ ..] => new(name, rest),
         ["toggle"] => { toggle(); 0 }
+        ["quick", rest @ ..] => quick(rest),
         ["send", name, text @ ..] if !text.is_empty() => send(name, &text.join(" ")),
         ["wait", name] => wait(name, 3600),
         ["wait", name, "--timeout", t] => wait(name, t.parse().unwrap_or(3600)),
@@ -100,6 +101,7 @@ fn help() {
 
   nest                              экран: список, превью, управление
   nest toggle                       Win+O: показать экран / спрятать, если он уже в фокусе
+  nest quick [--agent codex] [папка] Win+C: агент сразу пространством nest, имя по времени
   nest new <имя> [папка] [--wt] [--agent claude|codex|«команда»] [-- задача]
                                     новое пространство: агент в tmux-сессии (по умолчанию Claude);
                                     --wt — в отдельном git worktree (ветка nest/<имя>)
@@ -122,6 +124,33 @@ fn help() {
   nest bot jobs <бот> · nest bot off <бот> <номер> · nest bot list
   nest run <бот> <номер|задача>            запустить сейчас без окна (ответ — в журнал и «Нужно тебе»)
   nest inbox                               сообщения ботов («Нужно тебе»)");
+}
+
+/// Win+C: агент сразу как пространство nest (переживёт перезагрузку, есть история и ревью).
+/// Имя — по времени: claude-0312-1650; переименовать — `r` в экране.
+///   nest quick [--agent codex] [папка]   (папка по умолчанию ~/projects)
+fn quick(rest: &[&str]) -> i32 {
+    let mut agent = "claude".to_string();
+    let mut dir = "~/projects".to_string();
+    let mut i = 0;
+    while i < rest.len() {
+        if rest[i] == "--agent" && i + 1 < rest.len() { agent = rest[i + 1].to_string(); i += 1; } else { dir = rest[i].to_string(); }
+        i += 1;
+    }
+    let kind = agents::Kind::parse(&agent);
+    let stamp = String::from_utf8_lossy(&std::process::Command::new("date").arg("+%d%m-%H%M").output()
+        .map(|o| o.stdout).unwrap_or_default()).trim().to_string();
+    let base = format!("{}-{stamp}", kind.title().to_lowercase());
+    let mut name = base.clone();
+    let mut n = 2;
+    while tmux::exists(&name) || reg::load(&name).is_some() {
+        name = format!("{base}-{n}");
+        n += 1;
+    }
+    match ws::create(&name, &dir, false, "", &kind) {
+        Ok(_) => { ws::open(&name); 0 }
+        Err(e) => { util::fire("notify-send", &["-a", "nest", "nest", &e]); eprintln!("nest: {e}"); 1 }
+    }
 }
 
 fn bot_new(name: &str, agent: &str) -> i32 {

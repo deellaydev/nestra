@@ -59,7 +59,15 @@ pub fn create(name: &str, dir: &str, use_worktree: bool, prompt: &str, kind: &Ki
             return Err("своя команда: впиши её в поле «команда»".into());
         }
     }
-    let cmd = format!("{}; exec bash", kind.start(prompt));
+    // Подготовка worktree: если в репозитории есть исполняемый .nest/setup (поставить зависимости,
+    // скопировать .env и т.п.) — выполнить его в новой копии до старта агента, на виду в окне.
+    // Только для worktree: в обычной папке всё уже подготовлено; скрипт — из твоего же репозитория.
+    let setup = if use_worktree && std::path::Path::new(&dir).join(".nest/setup").is_file() {
+        "printf '\\n  Подготовка worktree: .nest/setup\\n\\n'; sh .nest/setup; ".to_string()
+    } else {
+        String::new()
+    };
+    let cmd = format!("{setup}{}; exec bash", kind.start(prompt));
     tmux::new_session(name, &dir, &cmd)?;
     let task = if matches!(kind, Kind::Cmd(_)) { String::new() } else { prompt.trim().to_string() };
     reg::save(&Ws { name: name.into(), dir: dir.clone(), created: now(), agent: kind.key(), session: String::new(),
