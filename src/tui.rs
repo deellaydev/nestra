@@ -880,7 +880,7 @@ fn draw(f: &mut Frame, app: &App) {
         }
         Mode::Review(rv) => draw_review(f, app, rv, title),
         Mode::NewBot { field, name, profile, codex, account } => {
-            let area = centered(f.area(), 66, 12);
+            let area = centered(f.area(), 66, 13);
             f.render_widget(Clear, area);
             let b = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(app.col("magenta"))).title(Span::styled(" новый бот ", title));
             let pr = app.profile_at(*profile);
@@ -896,8 +896,9 @@ fn draw(f: &mut Frame, app: &App) {
                 Line::from(vec![label(2, "агент"), Span::styled(format!(" {agent} "), Style::new().fg(app.col("bg")).bg(app.col(ac)).add_modifier(bold(2)))]),
                 Line::from(vec![label(3, "аккаунт"), Span::styled(pick_text(&accs, *account, "нет — nest account add"), Style::new().add_modifier(bold(3)))]),
                 Line::raw(""),
-                Line::styled(format!(" папка {}/<имя>: роль, память, журнал. В первом разговоре", pr.bots), Style::new().fg(app.col("muted"))),
-                Line::styled(" бот спросит, чем ему заниматься, и сам запишет свою роль.", Style::new().fg(app.col("muted"))),
+                Line::styled(format!(" папка {}/<имя>: роль, память, журнал.", pr.bots), Style::new().fg(app.col("muted"))),
+                Line::styled(" В первом разговоре бот спросит, чем ему заниматься,", Style::new().fg(app.col("muted"))),
+                Line::styled(" и сам запишет свою роль.", Style::new().fg(app.col("muted"))),
             ];
             f.render_widget(Paragraph::new(l).block(b), area);
         }
