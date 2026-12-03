@@ -78,6 +78,7 @@ enum Mode {
     Rename(String),                       // `r` — название в списке
     History { items: Vec<crate::history::Item>, sel: usize, base: String, kind: crate::agents::Kind, dir: String },
     Actions(usize),                       // `p` — быстрые поручения агенту
+    Review(Box<crate::review::Review>),   // `d` — дифф, замечания к строкам → агенту
 }
 
 /// Быстрые поручения (`p`). Свои — в ~/.config/nest/actions: строки «Название | текст поручения».
@@ -190,6 +191,7 @@ fn key(app: &mut App, code: KeyCode) -> bool {
     // в режимах-командах буквы русской раскладки = те же клавиши латиницы; в полях ввода — как есть
     let code = match (&app.mode, code) {
         (Mode::List | Mode::Kill | Mode::History { .. } | Mode::Actions(_), KeyCode::Char(c)) => KeyCode::Char(latin(c)),
+        (Mode::Review(r), KeyCode::Char(c)) if r.input.is_none() => KeyCode::Char(latin(c)),
         (_, c) => c,
     };
     match &mut app.mode {
@@ -216,6 +218,15 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                 }
             }
             KeyCode::Char('p') if matches!(app.current(), Some(Row { session: Some(_), .. })) => app.mode = Mode::Actions(0),
+            KeyCode::Char('d') => {
+                let pick = app.current().map(|r| (r.name.clone(), r.dir.clone()));
+                if let Some((name, dir)) = pick {
+                    match crate::review::load(&name, &dir) {
+                        Ok(rv) => app.mode = Mode::Review(Box::new(rv)),
+                        Err(e) => app.status = e,
+                    }
+                }
+            }
             KeyCode::Down | KeyCode::Char('j') => app.sel = (app.sel + 1).min(app.rows.len().saturating_sub(1)),
             KeyCode::Up | KeyCode::Char('k') => app.sel = app.sel.saturating_sub(1),
             KeyCode::Enter => match app.current() {
@@ -313,6 +324,58 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                         app.status = format!("«{n}»: {label}");
                     }
                     app.mode = Mode::List;
+                }
+                _ => {}
+            }
+        }
+        Mode::Review(rv) => {
+            if let Some(t) = rv.input.as_mut() {
+                // пишем замечание к выбранной строке
+                match code {
+                    KeyCode::Esc => rv.input = None,
+                    KeyCode::Enter => {
+                        let text = t.trim().to_string();
+                        if !text.is_empty() {
+                            let at = rv.sel;
+                            rv.notes.retain(|n| n.at != at);
+                            rv.notes.push(crate::review::Note { at, text });
+                            rv.notes.sort_by_key(|n| n.at);
+                        }
+                        rv.input = None;
+                    }
+                    KeyCode::Backspace => { t.pop(); }
+                    KeyCode::Char(c) => t.push(c),
+                    _ => {}
+                }
+                return false;
+            }
+            let n = rv.lines.len();
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') => app.mode = Mode::List,
+                KeyCode::Down | KeyCode::Char('j') => rv.sel = (rv.sel + 1).min(n.saturating_sub(1)),
+                KeyCode::Up | KeyCode::Char('k') => rv.sel = rv.sel.saturating_sub(1),
+                KeyCode::PageDown | KeyCode::Char(' ') => rv.sel = (rv.sel + 20).min(n.saturating_sub(1)),
+                KeyCode::PageUp | KeyCode::Char('b') => rv.sel = rv.sel.saturating_sub(20),
+                KeyCode::Char('g') | KeyCode::Home => rv.sel = 0,
+                KeyCode::Char('G') | KeyCode::End => rv.sel = n.saturating_sub(1),
+                KeyCode::Char(']') | KeyCode::Char('n') => rv.next_file(true),
+                KeyCode::Char('[') | KeyCode::Char('N') => rv.next_file(false),
+                KeyCode::Char('c') | KeyCode::Enter if rv.can_note() => {
+                    let at = rv.sel;
+                    rv.input = Some(rv.notes.iter().find(|x| x.at == at).map(|x| x.text.clone()).unwrap_or_default());
+                }
+                KeyCode::Char('x') => { let at = rv.sel; rv.notes.retain(|x| x.at != at); }
+                KeyCode::Char('s') => {
+                    if rv.notes.is_empty() {
+                        app.status = "замечаний нет — c на строке, чтобы написать".into();
+                    } else if !tmux::exists(&rv.ws) {
+                        app.status = format!("«{}» не запущено — подними его (Enter в списке), потом отправь", rv.ws);
+                    } else {
+                        let (ws, msg, k) = (rv.ws.clone(), rv.message(), rv.notes.len());
+                        tmux::send(&ws, &msg);
+                        app.status = format!("«{ws}»: отправлено замечаний — {k}");
+                        app.mode = Mode::List;
+                    }
                 }
                 _ => {}
             }
@@ -531,11 +594,13 @@ fn draw(f: &mut Frame, app: &App) {
 
     // --- подсказка / статус ---
     let hint = match app.mode {
-        Mode::List => "Enter открыть · n новое · h история · p действия · / поиск · r имя · i написать · y разрешить · a взять · x усыпить · q спрятать",
+        Mode::List => "Enter открыть · n новое · d ревью · h история · p действия · / поиск · r имя · i написать · y разрешить · x усыпить · q спрятать",
         Mode::Search(_) => "печатай — список сужается · Enter — оставить фильтр · Esc — сбросить",
         Mode::Rename(_) => "Enter — сохранить название (пусто — вернуть имя) · Esc — отмена",
         Mode::History { .. } => "↑↓ — выбрать · Enter — открыть этот разговор в отдельном пространстве · Esc — назад",
         Mode::Actions(_) => "↑↓ или цифра — выбрать · Enter — поручить агенту · Esc — отмена · свои: ~/.config/nest/actions",
+        Mode::Review(ref rv) if rv.input.is_some() => "пиши замечание · Enter — сохранить · Esc — отмена",
+        Mode::Review(_) => "↑↓ строка · Пробел/b страница · ]/[ файл · c замечание · x убрать · s отправить агенту · Esc закрыть",
         Mode::New { .. } => "Tab — поле · Пробел — агент / worktree · Enter — создать · Esc — отмена",
         Mode::Send(_) => "Enter — отправить агенту · Esc — отмена",
         Mode::Kill if app.current().map(|r| r.sleep.is_some()).unwrap_or(false) =>
@@ -625,6 +690,7 @@ fn draw(f: &mut Frame, app: &App) {
             })).collect();
             f.render_widget(Paragraph::new(l).block(b), area);
         }
+        Mode::Review(rv) => draw_review(f, app, rv, title),
         Mode::Send(t) => {
             let area = centered(f.area(), 70, 3);
             f.render_widget(Clear, area);
@@ -633,6 +699,60 @@ fn draw(f: &mut Frame, app: &App) {
         }
         _ => {}
     }
+}
+
+/// Ревью: дифф почти на весь экран — номер строки, код в цветах, замечания под своими строками.
+fn draw_review(f: &mut Frame, app: &App, rv: &crate::review::Review, title: Style) {
+    use crate::review::K;
+    let full = f.area();
+    let area = Rect { x: full.x + 2, y: full.y + 1, width: full.width.saturating_sub(4), height: full.height.saturating_sub(3) };
+    f.render_widget(Clear, area);
+    let head = format!(" ревью · {} · замечаний: {} ", rv.ws, rv.notes.len());
+    let b = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(app.col("accent"))).title(Span::styled(head, title));
+    let inner = b.inner(area);
+    f.render_widget(b, area);
+    let w = inner.width as usize;
+    // все строки экрана: (индекс строки диффа или None для замечания, Line)
+    let mut rows: Vec<(Option<usize>, Line)> = Vec::new();
+    for (i, l) in rv.lines.iter().enumerate() {
+        let sel = i == rv.sel;
+        let base = if sel { Style::new().bg(app.col("surface")) } else { Style::new() };
+        let (fg, bold) = match l.kind {
+            K::File => (app.col("accent"), true),
+            K::Hunk => (app.col("cyan"), false),
+            K::Add => (app.col("green"), false),
+            K::Del => (app.col("red"), false),
+            _ => (app.col("fg"), false),
+        };
+        let st = if bold { base.fg(fg).add_modifier(Modifier::BOLD) } else { base.fg(fg) };
+        let gutter = match l.num { Some(n) => format!("{n:>5} "), None => "      ".into() };
+        let text = if l.kind == K::File {
+            format!("▸ {}", l.file.clone().unwrap_or_default())
+        } else {
+            l.text.clone()
+        };
+        let body = crate::util::trunc(&text.replace('\t', "    "), w.saturating_sub(7));
+        let pad = w.saturating_sub(6 + body.chars().count());
+        rows.push((Some(i), Line::from(vec![
+            Span::styled(gutter, base.fg(app.col("muted"))),
+            Span::styled(body, st),
+            Span::styled(" ".repeat(pad), base),
+        ])));
+        if let Some(n) = rv.notes.iter().find(|n| n.at == i) {
+            rows.push((None, Line::styled(crate::util::trunc(&format!("       » {}", n.text), w), Style::new().fg(app.col("yellow")).add_modifier(Modifier::BOLD))));
+        }
+        if sel {
+            if let Some(t) = &rv.input {
+                rows.push((None, Line::styled(crate::util::trunc(&format!("       » {t}▏"), w), Style::new().fg(app.col("yellow")).bg(app.col("surface")))));
+            }
+        }
+    }
+    // прокрутка: выбранная строка — примерно в трети экрана
+    let h = inner.height as usize;
+    let at = rows.iter().position(|(i, _)| *i == Some(rv.sel)).unwrap_or(0);
+    let from = at.saturating_sub(h / 3).min(rows.len().saturating_sub(h));
+    let view: Vec<Line> = rows.into_iter().skip(from).take(h).map(|(_, l)| l).collect();
+    f.render_widget(Paragraph::new(view), inner);
 }
 
 fn centered(r: Rect, w: u16, h: u16) -> Rect {

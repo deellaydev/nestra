@@ -101,6 +101,17 @@ fn parse_hex(s: &str) -> Option<(u8, u8, u8)> {
     Some((p(0)?, p(2)?, p(4)?))
 }
 
+/// Обрезать до n символов, сохраняя пробелы и отступы (для кода) — clip их схлопывает.
+pub fn trunc(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        let mut t: String = s.chars().take(n.saturating_sub(1)).collect();
+        t.push('…');
+        t
+    }
+}
+
 /// Обрезать до n символов (не байт) с «…»
 pub fn clip(s: &str, n: usize) -> String {
     let one_line: String = s.split_whitespace().collect::<Vec<_>>().join(" ");

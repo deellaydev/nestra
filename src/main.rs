@@ -10,6 +10,7 @@ mod agents;
 mod history;
 mod hook;
 mod reg;
+mod review;
 mod state;
 mod tmux;
 mod tui;
