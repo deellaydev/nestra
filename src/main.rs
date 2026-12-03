@@ -62,6 +62,10 @@ fn main() {
         ["profile", "list"] | ["profiles"] => { profile_list(); 0 }
         ["profile", "new", name, rest @ ..] => profile_set(name, rest, true),
         ["profile", "set", name, rest @ ..] => profile_set(name, rest, false),
+        ["profile", "rm", name] => match profile::remove(name) {
+            Ok(m) => { println!("{m}"); 0 }
+            Err(e) => { eprintln!("nest: {e}"); 1 }
+        },
         ["account", "list"] | ["accounts"] => { account_list(); 0 }
         ["account", "add", name, rest @ ..] => account_add(name, rest),
         ["account", "login", name] => account_login(name),
@@ -133,6 +137,8 @@ fn help() {
                          [--git-name «Имя»] [--git-email почта] [--ssh-key ~/.ssh/ключ]
   nest profile set <имя> …                те же ключи — поменять (git профиля: GIT_CONFIG_GLOBAL у
                                           агентов nest, includeIf по папке проектов в ~/.gitconfig)
+  nest profile rm <имя>                   удалить пустой профиль (папки на диске остаются)
+  (всё это и в экране nest: u — профили)
   nest account list
   nest account add <имя> [--agent codex] [--profile П]   папка аккаунта + хуки, затем вход
   nest account login <имя>                войти заново (агент в папке аккаунта)
@@ -400,23 +406,11 @@ fn profile_list() {
 }
 
 /// nest profile new|set <имя> [--color c] [--projects d] [--bots d] [--git-name n] [--git-email e] [--ssh-key k]
+/// Проверка и запись — profile::store (та же, что у экрана профилей).
 fn profile_set(name: &str, rest: &[&str], create: bool) -> i32 {
-    if !ws::valid_name(name) {
-        eprintln!("nest: имя профиля — буквы, цифры, «-» и «_»");
-        return 1;
-    }
-    if create && profile::exists(name) && name != profile::DEFAULT {
-        eprintln!("nest: профиль «{name}» уже есть (поменять: nest profile set {name} …)");
-        return 1;
-    }
-    if !create && !profile::exists(name) {
-        eprintln!("nest: нет профиля «{name}» (nest profile new {name})");
-        return 1;
-    }
     let mut p = profile::get(name);
-    if create && name != profile::DEFAULT {
-        let n = profile::all().len();
-        p.color = profile::COLORS[n % profile::COLORS.len()].into();
+    if create {
+        p.color = profile::next_color();
     }
     let mut i = 0;
     while i + 1 < rest.len() {
@@ -436,21 +430,20 @@ fn profile_set(name: &str, rest: &[&str], create: bool) -> i32 {
         eprintln!("nest: у {} нет значения", rest[i]);
         return 2;
     }
-    if !p.ssh_key.is_empty() && !util::expand(&p.ssh_key).is_file() {
-        println!("внимание: ключа {} пока нет — создай его сам (ssh-keygen -t ed25519 -f {})", p.ssh_key, p.ssh_key);
-    }
-    for d in [&p.projects, &p.bots] {
-        let _ = std::fs::create_dir_all(util::expand(d));
-    }
-    match profile::save(&p) {
-        Ok(()) => {
+    match profile::store(&p, create) {
+        Ok(warn) => {
+            for w in warn { println!("внимание: {w}"); }
             println!("профиль «{name}»: проекты {}, боты {}", p.projects, p.bots);
             if create && profile::accounts().iter().all(|a| a.profile != name) {
                 println!("аккаунта у него пока нет: nest account add {name}-claude --profile {name}");
             }
             0
         }
-        Err(e) => { eprintln!("nest: {e}"); 1 }
+        Err(e) => {
+            eprintln!("nest: {e}");
+            if create && profile::exists(name) { eprintln!("поменять: nest profile set {name} …"); }
+            1
+        }
     }
 }
 

@@ -168,6 +168,72 @@ enum Mode {
     Review(Box<crate::review::Review>),   // `d` — дифф, замечания к строкам → агенту
     // `b` — новый бот; поля: 0 имя · 1 профиль · 2 агент · 3 аккаунт
     NewBot { field: usize, name: String, profile: usize, codex: bool, account: usize },
+    // `u` — профили: список; confirm — спрашиваем «удалить?»
+    Profiles { sel: usize, confirm: bool },
+    ProfileForm(Box<PForm>),
+    // `a` в профилях — новый аккаунт: поля 0 имя · 1 агент
+    AddAccount { profile: String, field: usize, name: String, codex: bool, back: usize },
+    Help, // `?` — все клавиши
+}
+
+/// Форма профиля (создать / поменять). Поля: 0 имя (только при создании) · 1 цвет · 2 проекты · 3 боты ·
+/// 4 git: имя · 5 git: почта · 6 SSH-ключ. Проверка и запись — profile::store, как у CLI.
+struct PForm {
+    create: bool,
+    field: usize,
+    name: String,
+    color: usize, // номер в colors
+    colors: Vec<String>,
+    projects: String,
+    bots: String,
+    git_name: String,
+    git_email: String,
+    ssh_key: String,
+    back: usize, // какой профиль выбрать в списке после формы
+}
+
+const PFORM_FIELDS: [&str; 7] = ["имя", "цвет", "проекты", "боты", "git: имя", "git: почта", "SSH-ключ"];
+
+impl PForm {
+    fn new(p: &crate::profile::Profile, create: bool, back: usize) -> PForm {
+        let mut colors: Vec<String> = crate::profile::COLORS.iter().map(|c| c.to_string()).collect();
+        if !colors.contains(&p.color) { colors.push(p.color.clone()); } // свой цвет, заданный из CLI
+        let color = colors.iter().position(|c| c == &p.color).unwrap_or(0);
+        PForm { create, field: if create { 0 } else { 1 }, name: p.name.clone(), color, colors,
+                projects: p.projects.clone(), bots: p.bots.clone(), git_name: p.git_name.clone(),
+                git_email: p.git_email.clone(), ssh_key: p.ssh_key.clone(), back }
+    }
+    fn text(&mut self) -> Option<&mut String> {
+        match self.field {
+            0 if self.create => Some(&mut self.name),
+            2 => Some(&mut self.projects),
+            3 => Some(&mut self.bots),
+            4 => Some(&mut self.git_name),
+            5 => Some(&mut self.git_email),
+            6 => Some(&mut self.ssh_key),
+            _ => None,
+        }
+    }
+    fn profile(&self) -> crate::profile::Profile {
+        crate::profile::Profile { name: self.name.trim().to_string(), color: self.colors[self.color].clone(),
+            projects: self.projects.trim().to_string(), bots: self.bots.trim().to_string(),
+            git_name: self.git_name.trim().to_string(), git_email: self.git_email.trim().to_string(),
+            ssh_key: self.ssh_key.trim().to_string() }
+    }
+}
+
+/// Окно терминала с командой nest (вход в аккаунт): вывод виден, окно ждёт Enter, своя группа процессов
+/// (как у ws::open — экран nest закрывается и не должен утащить его за собой SIGHUP).
+fn nest_window(title: &str, args: &[&str]) {
+    use std::os::unix::process::CommandExt;
+    let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "nest".into());
+    let script = "\"$0\" \"$@\"; echo; printf '  Enter — закрыть окно '; read _";
+    let mut a: Vec<String> = ["-f", "alacritty", "--class", "nest-ws", "--title", title, "-e", "sh", "-c", script, &exe]
+        .iter().map(|s| s.to_string()).collect();
+    a.extend(args.iter().map(|s| s.to_string()));
+    let _ = std::process::Command::new("setsid").args(&a)
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+        .process_group(0).spawn();
 }
 
 /// Агент по номеру в форме `n` (своя команда — с текстом команды).
@@ -318,7 +384,8 @@ pub fn run() -> std::io::Result<()> {
 fn key(app: &mut App, code: KeyCode) -> bool {
     // в режимах-командах буквы русской раскладки = те же клавиши латиницы; в полях ввода — как есть
     let code = match (&app.mode, code) {
-        (Mode::List | Mode::Kill | Mode::History { .. } | Mode::Actions(_), KeyCode::Char(c)) => KeyCode::Char(latin(c)),
+        (Mode::List | Mode::Kill | Mode::History { .. } | Mode::Actions(_) | Mode::Profiles { .. } | Mode::Help, KeyCode::Char(c)) => KeyCode::Char(latin(c)),
+        (Mode::AddAccount { field: 1, .. }, KeyCode::Char(c)) => KeyCode::Char(latin(c)),
         (Mode::Review(r), KeyCode::Char(c)) if r.input.is_none() => KeyCode::Char(latin(c)),
         (_, c) => c,
     };
@@ -331,7 +398,7 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                 // вид: все → профиль → … → все (только вид — агенты других профилей работают дальше)
                 let names: Vec<String> = app.profiles.iter().map(|p| p.name.clone()).collect();
                 if names.len() < 2 {
-                    app.status = "профиль один — новый: nest profile new <имя>".into();
+                    app.status = "профиль один — новый: u (профили) → n".into();
                 } else {
                     let cur = app.view.as_ref().and_then(|v| names.iter().position(|n| n == v));
                     let n = names.len() + 1; // + «все»
@@ -389,6 +456,11 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                 crate::hook::bar_refresh();
                 app.status = "сообщение убрано".into();
             }
+            KeyCode::Char('u') => {
+                app.mode = Mode::Profiles { sel: app.view_index(), confirm: false };
+                app.status.clear();
+            }
+            KeyCode::Char('?') => app.mode = Mode::Help,
             KeyCode::Char('b') => app.mode = Mode::NewBot { field: 0, name: String::new(), profile: app.view_index(), codex: false, account: 0 },
             KeyCode::Enter => match app.current() {
                 Some(Row { sleep: Some(_), agent: Some(_), name, .. }) => {
@@ -577,6 +649,117 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                 _ => {}
             }
         }
+        Mode::Help => app.mode = Mode::List,
+        Mode::Profiles { sel, confirm } => {
+            let n = app.profiles.len();
+            *sel = (*sel).min(n.saturating_sub(1));
+            let p = app.profiles.get(*sel).cloned().unwrap_or_else(|| crate::profile::get(crate::profile::DEFAULT));
+            if *confirm {
+                // «удалить?» — да только y или Enter, всё остальное — нет
+                if matches!(code, KeyCode::Char('y') | KeyCode::Enter) {
+                    app.status = match crate::profile::remove(&p.name) {
+                        Ok(m) => { if app.view.as_deref() == Some(p.name.as_str()) { app.view = None; } *sel = sel.saturating_sub(1); m }
+                        Err(e) => e,
+                    };
+                } else {
+                    app.status = "не удалён".into();
+                }
+                *confirm = false;
+                return false;
+            }
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('u') => app.mode = Mode::List,
+                KeyCode::Down | KeyCode::Char('j') => *sel = (*sel + 1).min(n.saturating_sub(1)),
+                KeyCode::Up | KeyCode::Char('k') => *sel = sel.saturating_sub(1),
+                KeyCode::Char('n') => {
+                    let mut np = crate::profile::get("");
+                    np.name = String::new();
+                    np.color = crate::profile::next_color();
+                    np.projects = String::new();
+                    np.bots = String::new();
+                    np.git_name.clear(); np.git_email.clear(); np.ssh_key.clear();
+                    app.mode = Mode::ProfileForm(Box::new(PForm::new(&np, true, *sel)));
+                    app.status.clear();
+                }
+                KeyCode::Char('e') | KeyCode::Enter => {
+                    app.mode = Mode::ProfileForm(Box::new(PForm::new(&p, false, *sel)));
+                    app.status.clear();
+                }
+                KeyCode::Char('a') => {
+                    app.mode = Mode::AddAccount { name: format!("{}-claude", p.name), profile: p.name, field: 0, codex: false, back: *sel };
+                    app.status.clear();
+                }
+                KeyCode::Char('x') | KeyCode::Char('d') | KeyCode::Delete => {
+                    // проверяем сразу, чтобы не спрашивать «удалить?» о том, что удалить нельзя
+                    let (ws, bots) = crate::profile::usage(&p.name);
+                    if p.name == crate::profile::DEFAULT {
+                        app.status = format!("профиль {} удалить нельзя", crate::profile::DEFAULT);
+                    } else if ws + bots > 0 {
+                        app.status = format!("у «{}» есть пространства ({ws}) и боты ({bots}) — сначала удали их (x → d в списке)", p.name);
+                    } else {
+                        *confirm = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Mode::ProfileForm(pf) => {
+            let first = if pf.create { 0 } else { 1 }; // имя существующего профиля не меняется
+            match code {
+                KeyCode::Esc => { let back = pf.back; app.mode = Mode::Profiles { sel: back, confirm: false }; }
+                KeyCode::Tab | KeyCode::Down => pf.field = if pf.field >= 6 { first } else { pf.field + 1 },
+                KeyCode::BackTab | KeyCode::Up => pf.field = if pf.field <= first { 6 } else { pf.field - 1 },
+                KeyCode::Char(' ') | KeyCode::Right | KeyCode::Left if pf.field == 1 => {
+                    let n = pf.colors.len();
+                    step(&mut pf.color, n, code != KeyCode::Left);
+                }
+                KeyCode::Enter => {
+                    let mut p = pf.profile();
+                    // папки не вписали — по умолчанию ~/profiles/<имя>/{projects,bots}
+                    if p.projects.is_empty() { p.projects = format!("~/profiles/{}/projects", p.name); }
+                    if p.bots.is_empty() { p.bots = format!("~/profiles/{}/bots", p.name); }
+                    match crate::profile::store(&p, pf.create) {
+                        Ok(warn) => {
+                            let done = if pf.create { format!("профиль «{}» создан — a: добавить аккаунт", p.name) }
+                                       else { format!("профиль «{}» сохранён", p.name) };
+                            app.status = std::iter::once(done).chain(warn.into_iter().map(|w| format!("внимание: {w}"))).collect::<Vec<_>>().join(" · ");
+                            app.profiles = crate::profile::all();
+                            let sel = app.profiles.iter().position(|x| x.name == p.name).unwrap_or(0);
+                            app.mode = Mode::Profiles { sel, confirm: false };
+                        }
+                        Err(e) => app.status = e,
+                    }
+                }
+                KeyCode::Backspace => { if let Some(t) = pf.text() { t.pop(); } }
+                KeyCode::Char(c) => { if let Some(t) = pf.text() { t.push(c); } }
+                _ => {}
+            }
+        }
+        Mode::AddAccount { profile, field, name, codex, back } => match code {
+            KeyCode::Esc => { let b = *back; app.mode = Mode::Profiles { sel: b, confirm: false }; }
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Down | KeyCode::Up => *field = 1 - *field,
+            KeyCode::Char(' ') | KeyCode::Right | KeyCode::Left if *field == 1 => {
+                // имя по умолчанию следует за агентом, если его не меняли
+                let (from, to) = if *codex { ("-codex", "-claude") } else { ("-claude", "-codex") };
+                if *name == format!("{profile}{from}") { *name = format!("{profile}{to}"); }
+                *codex = !*codex;
+            }
+            KeyCode::Enter => {
+                let kind = if *codex { crate::agents::Kind::Codex } else { crate::agents::Kind::Claude };
+                let n = name.trim().to_string();
+                // проверка — та же, что у `nest account add`; само добавление и вход — им же, в отдельном окне
+                match crate::profile::check_account(&n, &kind, profile) {
+                    Ok(()) => {
+                        nest_window(&format!("nest: вход {n}"), &["account", "add", &n, "--agent", &kind.key(), "--profile", profile]);
+                        return true; // окно входа откроется поверх — экран nest не должен его закрывать
+                    }
+                    Err(e) => app.status = e,
+                }
+            }
+            KeyCode::Backspace if *field == 0 => { name.pop(); }
+            KeyCode::Char(c) if *field == 0 => name.push(c),
+            _ => {}
+        },
         Mode::Kill => {
             let row = app.current().map(|r| (r.name.clone(), r.session.is_some()));
             if let Some((n, live)) = row {
@@ -857,7 +1040,12 @@ fn draw(f: &mut Frame, app: &App) {
     let hint = match app.mode {
         Mode::List if app.current().map(|r| r.note.is_some()).unwrap_or(false) =>
             "Enter — открыть разговор с ботом · x — убрать сообщение · b новый бот · q спрятать",
-        Mode::List => "Enter открыть · n новое · b бот · Tab профиль · d ревью · h история · p действия · / поиск · r имя · i написать · y разрешить · x усыпить · q",
+        Mode::List => "Enter открыть · n новое · b бот · Tab вид · u профили · d ревью · h история · p действия · / поиск · r имя · i написать · y разрешить · x усыпить · ? все клавиши · q",
+        Mode::Help => "любая клавиша — назад",
+        Mode::Profiles { confirm: true, .. } => "y / Enter — удалить профиль · другая — отмена",
+        Mode::Profiles { .. } => "↑↓ профиль · n новый · Enter/e изменить · a добавить аккаунт · x удалить (пустой) · Esc назад",
+        Mode::ProfileForm(_) => "Tab — поле · Пробел/←→ — цвет · пустые папки = ~/profiles/<имя>/… · Enter — сохранить · Esc — отмена",
+        Mode::AddAccount { .. } => "Tab — поле · Пробел/←→ — Claude/Codex · Enter — создать и открыть окно входа · Esc — отмена",
         Mode::NewBot { .. } => "Tab — поле · Пробел/←→ — профиль, агент, аккаунт · Enter — создать · Esc — отмена",
         Mode::Search(_) => "печатай — список сужается · Enter — оставить фильтр · Esc — сбросить",
         Mode::Rename(_) => "Enter — сохранить название (пусто — вернуть имя) · Esc — отмена",
@@ -980,6 +1168,27 @@ fn draw(f: &mut Frame, app: &App) {
             ];
             f.render_widget(Paragraph::new(l).block(b), area);
         }
+        Mode::Profiles { sel, confirm } => draw_profiles(f, app, *sel, *confirm, title),
+        Mode::ProfileForm(pf) => draw_pform(f, app, pf, title),
+        Mode::AddAccount { profile, field, name, codex, .. } => {
+            let area = centered(f.area(), 70, 10);
+            f.render_widget(Clear, area);
+            let b = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(app.profile_color(profile)))
+                .title(Span::styled(format!(" новый аккаунт · профиль {profile} "), title));
+            let (agent, ac) = if *codex { ("Codex", "cyan") } else { ("Claude", "accent2") };
+            let label = |i: usize, k: &str| Span::styled(format!(" {:>8}  ", k), Style::new().fg(if i == *field { app.col("accent") } else { app.col("muted") }));
+            let l = vec![
+                Line::raw(""),
+                Line::from(vec![label(0, "имя"), Span::raw(format!("{name}{}", if *field == 0 { "▏" } else { "" }))]),
+                Line::from(vec![label(1, "агент"), Span::styled(format!(" {agent} "), Style::new().fg(app.col("bg")).bg(app.col(ac)).add_modifier(Modifier::BOLD))]),
+                Line::raw(""),
+                Line::styled(" Папка ~/.local/share/nest/accounts/<имя> (700), хуки nest в ней.", Style::new().fg(app.col("muted"))),
+                Line::styled(" Потом откроется окно агента в этой папке — войди сам", Style::new().fg(app.col("muted"))),
+                Line::styled(if *codex { " (codex login)." } else { " (Claude спросит тему и предложит войти; потом /exit)." }, Style::new().fg(app.col("muted"))),
+            ];
+            f.render_widget(Paragraph::new(l).block(b), area);
+        }
+        Mode::Help => draw_help(f, app, title),
         Mode::Send(t) => {
             let area = centered(f.area(), 70, 3);
             f.render_widget(Clear, area);
@@ -988,6 +1197,183 @@ fn draw(f: &mut Frame, app: &App) {
         }
         _ => {}
     }
+}
+
+/// Профили: у каждого цвет, папки, git, аккаунты и сколько от них пространств и ботов.
+fn draw_profiles(f: &mut Frame, app: &App, sel: usize, confirm: bool, title: Style) {
+    let full = f.area();
+    let area = Rect { x: full.x + 2, y: full.y + 1, width: full.width.saturating_sub(4), height: full.height.saturating_sub(3) };
+    f.render_widget(Clear, area);
+    let b = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(app.col("accent")))
+        .title(Span::styled(format!(" профили · {} ", app.profiles.len()), title));
+    let inner = b.inner(area);
+    f.render_widget(b, area);
+    let w = inner.width as usize;
+    let muted = Style::new().fg(app.col("muted"));
+    // реестр и аккаунты — один раз на кадр
+    let all_ws = reg::all();
+    let accs = crate::profile::accounts();
+    let count = |f: &dyn Fn(&Ws) -> bool| -> (usize, usize) {
+        let ws: Vec<&Ws> = all_ws.iter().filter(|w| f(w)).collect();
+        let bots = ws.iter().filter(|w| w.bot).count();
+        (ws.len() - bots, bots)
+    };
+    let short = |p: &str| p.replace(&crate::util::home().to_string_lossy().to_string(), "~");
+    // (номер профиля, строка) — чтобы прокрутить к выбранному
+    let mut rows: Vec<(usize, Line)> = Vec::new();
+    for (i, p) in app.profiles.iter().enumerate() {
+        let on = i == sel;
+        let bg = if on { Style::new().bg(app.col("surface")) } else { Style::new() };
+        let (ws, bots) = count(&|w: &Ws| w.profile_name() == p.name);
+        let head = vec![
+            Span::styled(if on { " ▸ " } else { "   " }, bg.fg(app.col("accent"))),
+            Span::styled(format!(" {} ", p.name), Style::new().fg(app.col("bg")).bg(app.col(&p.color)).add_modifier(Modifier::BOLD)),
+            Span::styled(format!("  {}  · пространств {ws} · ботов {bots}{}", p.color,
+                if p.name == crate::profile::DEFAULT { " · основной" } else { "" }), bg.fg(app.col("muted"))),
+        ];
+        let used: usize = head.iter().map(|s| s.content.chars().count()).sum();
+        let mut head = head;
+        head.push(Span::styled(" ".repeat(w.saturating_sub(used)), bg));
+        rows.push((i, Line::from(head)));
+        rows.push((i, Line::from(vec![Span::styled("      папки  ", muted),
+            Span::raw(clip(&format!("проекты {} · боты {}", p.projects, p.bots), w.saturating_sub(13)))])));
+        let git = if p.git_name.is_empty() && p.git_email.is_empty() && p.ssh_key.is_empty() {
+            Span::styled("общий (~/.gitconfig)", muted)
+        } else {
+            let mut g = format!("{} <{}>", if p.git_name.is_empty() { "—" } else { &p.git_name }, if p.git_email.is_empty() { "—" } else { &p.git_email });
+            if !p.ssh_key.is_empty() { g.push_str(&format!(" · ключ {}", p.ssh_key)); }
+            Span::raw(clip(&g, w.saturating_sub(13)))
+        };
+        let mut gl = vec![Span::styled("        git  ", muted), git];
+        if !p.ssh_key.is_empty() && !crate::util::expand(&p.ssh_key).is_file() {
+            gl.push(Span::styled("  нет файла ключа", Style::new().fg(app.col("yellow"))));
+        }
+        rows.push((i, Line::from(gl)));
+        let mine: Vec<&crate::profile::Account> = accs.iter().filter(|a| a.profile == p.name).collect();
+        if mine.is_empty() {
+            rows.push((i, Line::from(vec![Span::styled("   аккаунты  ", muted), Span::styled("нет — a: добавить", Style::new().fg(app.col("yellow")))])));
+        }
+        for (j, a) in mine.iter().enumerate() {
+            let kind = crate::agents::Kind::parse(&a.agent);
+            let (ws, bots) = count(&|w: &Ws| w.account_name() == a.name);
+            let dir = short(&a.config_dir().to_string_lossy());
+            rows.push((i, Line::from(vec![
+                Span::styled(if j == 0 { "   аккаунты  " } else { "             " }, muted),
+                Span::styled(format!(" {} ", kind.title()), Style::new().fg(app.col("bg")).bg(app.col(kind.color_key()))),
+                Span::raw(format!(" {} ", a.name)),
+                Span::styled(clip(&format!("· пространств {ws} · ботов {bots} · {dir}"), w.saturating_sub(24 + a.name.chars().count())), muted),
+            ])));
+        }
+        rows.push((i, Line::raw("")));
+    }
+    let mut h = inner.height as usize;
+    if confirm {
+        h = h.saturating_sub(2);
+    }
+    let first = rows.iter().position(|(i, _)| *i == sel).unwrap_or(0);
+    let last = rows.iter().rposition(|(i, _)| *i == sel).unwrap_or(0);
+    // выбранный профиль целиком на экране
+    let from = if last + 1 > h { (last + 1 - h).min(first) } else { 0 };
+    let view: Vec<Line> = rows.into_iter().skip(from).take(h).map(|(_, l)| l).collect();
+    f.render_widget(Paragraph::new(view), Rect { height: h as u16, ..inner });
+    if confirm {
+        let p = app.profile_at(sel);
+        let accs: Vec<String> = accs.iter().filter(|a| a.profile == p.name && a.dir.is_some()).map(|a| a.name.clone()).collect();
+        let tail = if accs.is_empty() { String::new() } else { format!("; аккаунты {} отвяжутся (папки с входом останутся)", accs.join(", ")) };
+        let q = Paragraph::new(vec![
+            Line::styled(format!(" удалить профиль «{}»? Папки проектов и ботов на диске останутся{tail}.", p.name), Style::new().fg(app.col("yellow")).add_modifier(Modifier::BOLD)),
+            Line::styled(" y / Enter — удалить · другая клавиша — отмена", muted),
+        ]).wrap(Wrap { trim: false });
+        f.render_widget(q, Rect { y: inner.y + h as u16, height: 2, ..inner });
+    }
+}
+
+fn draw_pform(f: &mut Frame, app: &App, pf: &PForm, title: Style) {
+    let area = centered(f.area(), 80, 22);
+    f.render_widget(Clear, area);
+    let color = pf.colors[pf.color].clone();
+    let head = if pf.create { " новый профиль ".to_string() } else { format!(" профиль {} ", pf.name) };
+    let b = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(app.col(&color))).title(Span::styled(head, title));
+    let palette: Vec<Span> = pf.colors.iter().enumerate().flat_map(|(i, c)| {
+        let st = Style::new().fg(app.col("bg")).bg(app.col(c));
+        let st = if i == pf.color { st.add_modifier(Modifier::BOLD) } else { st };
+        [Span::styled(if i == pf.color { format!("[{c}]") } else { format!(" {c} ") }, st), Span::raw(" ")]
+    }).collect();
+    let def = |what: &str| format!("~/profiles/{}/{what}", if pf.name.trim().is_empty() { "<имя>" } else { pf.name.trim() });
+    let mut l = vec![Line::raw("")];
+    for (i, k) in PFORM_FIELDS.iter().enumerate() {
+        let on = i == pf.field;
+        let lab = Span::styled(format!(" {:>10}  ", k), Style::new().fg(if on { app.col("accent") } else { app.col("muted") }));
+        let cursor = if on && i != 1 && (i != 0 || pf.create) { "▏" } else { "" };
+        let bold = if on { Modifier::BOLD } else { Modifier::empty() };
+        let val = |v: &str, hint: String| -> Vec<Span> {
+            if v.is_empty() && !hint.is_empty() {
+                vec![Span::raw(cursor.to_string()), Span::styled(hint, Style::new().fg(app.col("muted")))]
+            } else {
+                vec![Span::styled(format!("{v}{cursor}"), Style::new().add_modifier(bold))]
+            }
+        };
+        let mut spans = vec![lab];
+        match i {
+            0 if !pf.create => spans.push(Span::styled(pf.name.clone(), Style::new().fg(app.col("muted")))),
+            0 => spans.extend(val(&pf.name, "a-z, 0-9, «-»".into())),
+            1 => spans.extend(palette.clone()),
+            2 => spans.extend(val(&pf.projects, def("projects"))),
+            3 => spans.extend(val(&pf.bots, def("bots"))),
+            4 => spans.extend(val(&pf.git_name, "пусто — общий git".into())),
+            5 => spans.extend(val(&pf.git_email, String::new())),
+            _ => {
+                spans.extend(val(&pf.ssh_key, "~/.ssh/<ключ> — только путь".into()));
+                if !pf.ssh_key.trim().is_empty() && !crate::util::expand(pf.ssh_key.trim()).is_file() {
+                    spans.push(Span::styled("  нет файла — создашь сам", Style::new().fg(app.col("yellow"))));
+                }
+            }
+        }
+        l.push(Line::from(spans));
+        l.push(Line::raw(""));
+    }
+    l.push(Line::styled(" git профиля — у агентов nest и в обычном терминале внутри папки проектов.", Style::new().fg(app.col("muted"))));
+    l.push(Line::styled(" Ключ создаёшь сам (ssh-keygen); здесь — только путь к нему.", Style::new().fg(app.col("muted"))));
+    if !pf.create {
+        l.push(Line::styled(" Имя не меняется: по нему пространства и аккаунты знают свой профиль.", Style::new().fg(app.col("muted"))));
+    }
+    f.render_widget(Paragraph::new(l).block(b).wrap(Wrap { trim: false }), area);
+}
+
+/// `?` — все клавиши экрана.
+fn draw_help(f: &mut Frame, app: &App, title: Style) {
+    const KEYS: [(&str, &str); 22] = [
+        ("Enter", "открыть пространство в окне (спящее — поднять)"),
+        ("↑↓ / j k", "выбор"),
+        ("n", "новое пространство"),
+        ("b", "новый бот"),
+        ("i", "написать агенту"),
+        ("y", "разрешить (Enter в запросе агента)"),
+        ("p", "быстрые поручения: коммит, MR, тесты, ревью…"),
+        ("d", "ревью изменений: c — замечание, s — отправить агенту"),
+        ("h", "история разговоров в папке"),
+        ("/", "поиск"),
+        ("r", "название в списке"),
+        ("a", "взять агента из обычного терминала под nest"),
+        ("x", "закрыть: s — усыпить, d — удалить из списка"),
+        ("Tab", "вид: все профили → один профиль → …"),
+        ("u", "профили: список, n новый, Enter изменить,"),
+        ("", "a аккаунт (окно входа), x удалить пустой"),
+        ("?", "эта подсказка"),
+        ("q / Esc", "спрятать экран"),
+        ("", ""),
+        ("", "Буквы работают и в русской раскладке."),
+        ("", "Win+O — показать / спрятать nest."),
+        ("", "Все клавиши системы — Win+/."),
+    ];
+    let area = centered(f.area(), 72, KEYS.len() as u16 + 4);
+    f.render_widget(Clear, area);
+    let b = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(app.col("accent"))).title(Span::styled(" клавиши nest ", title));
+    let l: Vec<Line> = std::iter::once(Line::raw("")).chain(KEYS.iter().map(|(k, v)| Line::from(vec![
+        Span::styled(format!(" {:>9}  ", k), Style::new().fg(app.col("accent")).add_modifier(Modifier::BOLD)),
+        Span::raw(*v),
+    ]))).collect();
+    f.render_widget(Paragraph::new(l).block(b), area);
 }
 
 /// Ревью: дифф почти на весь экран — номер строки, код в цветах, замечания под своими строками.

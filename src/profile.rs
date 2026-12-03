@@ -102,6 +102,102 @@ pub fn save(p: &Profile) -> Result<(), String> {
     write_git(p)
 }
 
+/// Имя профиля: строчные латинские буквы, цифры и «-» (идёт в имена файлов и в includeIf).
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 32
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// Цвет нового профиля — следующий по кругу.
+pub fn next_color() -> String {
+    COLORS[all().len() % COLORS.len()].into()
+}
+
+/// Сколько у профиля пространств и ботов (по реестру nest).
+pub fn usage(name: &str) -> (usize, usize) {
+    let ws: Vec<_> = crate::reg::all().into_iter().filter(|w| w.profile_name() == name).collect();
+    let bots = ws.iter().filter(|w| w.bot).count();
+    (ws.len() - bots, bots)
+}
+
+/// Создать (create) или поменять профиль — общее для `nest profile new|set` и экрана профилей.
+/// Проверяет поля, создаёт папки проектов и ботов, пишет профиль и его git.
+/// Ok — предупреждения (например, SSH-ключа пока нет), Err — ничего не записано.
+pub fn store(p: &Profile, create: bool) -> Result<Vec<String>, String> {
+    if create {
+        if !valid_name(&p.name) {
+            return Err("имя профиля: строчные латинские буквы, цифры и «-» (до 32)".into());
+        }
+        if exists(&p.name) {
+            return Err(format!("профиль «{}» уже есть", p.name));
+        }
+    } else if !exists(&p.name) {
+        return Err(format!("нет профиля «{}»", p.name));
+    }
+    if p.color.is_empty() || !p.color.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(format!("цвет — ключ темы ({})", COLORS.join(", ")));
+    }
+    for (what, d) in [("проектов", &p.projects), ("ботов", &p.bots)] {
+        if !(d.starts_with('/') || d.starts_with('~')) {
+            return Err(format!("папка {what}: полный путь или ~/… («{d}»)"));
+        }
+    }
+    if !p.git_email.is_empty() && !p.git_email.contains('@') {
+        return Err(format!("почта git без «@»: {}", p.git_email));
+    }
+    let mut warn = Vec::new();
+    if !p.ssh_key.is_empty() && !expand(&p.ssh_key).is_file() {
+        warn.push(format!("ключа {} пока нет — создай сам: ssh-keygen -t ed25519 -f {}", p.ssh_key, p.ssh_key));
+    }
+    for d in [&p.projects, &p.bots] {
+        fs::create_dir_all(expand(d)).map_err(|e| format!("{}: {e}", expand(d).display()))?;
+    }
+    // папка проектов поменялась — старый includeIf в ~/.gitconfig больше не нужен
+    let old = get(&p.name);
+    if !create && old.projects != p.projects {
+        unset_include(&old.projects);
+    }
+    save(p)?;
+    Ok(warn)
+}
+
+/// Удалить профиль — только пустой (без пространств и ботов), deellay — никогда.
+/// Убираются файлы профиля в ~/.local/share/nest/profiles, его includeIf и описания его аккаунтов;
+/// папки проектов, ботов и аккаунтов (с входом) остаются на диске — `nest account add` с тем же
+/// именем подхватит папку аккаунта снова. Ok — что сделано.
+pub fn remove(name: &str) -> Result<String, String> {
+    if name == DEFAULT {
+        return Err(format!("профиль {DEFAULT} удалить нельзя"));
+    }
+    if !exists(name) {
+        return Err(format!("нет профиля «{name}»"));
+    }
+    let (ws, bots) = usage(name);
+    if ws + bots > 0 {
+        return Err(format!("у «{name}» есть пространства ({ws}) и боты ({bots}) — сначала удали их (x → d)"));
+    }
+    let p = get(name);
+    unset_include(&p.projects);
+    for f in [format!("{name}.json"), format!("{name}.git.conf"), format!("{name}.gitconfig")] {
+        let _ = fs::remove_file(profiles_dir().join(f));
+    }
+    let accs: Vec<String> = accounts().into_iter().filter(|a| a.profile == name && a.dir.is_some()).map(|a| a.name).collect();
+    for a in &accs {
+        let _ = fs::remove_file(accounts_dir().join(format!("{a}.json")));
+    }
+    Ok(if accs.is_empty() { format!("профиль «{name}» удалён (папки остались)") }
+       else { format!("профиль «{name}» удалён; аккаунты {} отвязаны (их папки с входом остались)", accs.join(", ")) })
+}
+
+/// Убрать includeIf папки проектов из ~/.gitconfig (нет записи — ничего).
+fn unset_include(projects: &str) {
+    let dir = expand(projects).to_string_lossy().trim_end_matches('/').to_string();
+    let _ = std::process::Command::new("git")
+        .args(["config", "--file"]).arg(home().join(".gitconfig"))
+        .args(["--unset-all"]).arg(format!("includeIf.gitdir:{dir}/.path"))
+        .output();
+}
+
 // ---------- git профиля ----------
 
 fn git_conf(name: &str) -> PathBuf {
@@ -125,7 +221,12 @@ fn git_quote(s: &str) -> String {
 /// И ещё: includeIf в ~/.gitconfig — для обычных терминалов (папка проектов профиля).
 fn write_git(p: &Profile) -> Result<(), String> {
     if p.git_name.is_empty() && p.git_email.is_empty() && p.ssh_key.is_empty() {
-        return Ok(()); // git профиля не настроен — ничего не пишем
+        // git профиля не настроен (или его очистили) — своих файлов нет, всё как обычно
+        for f in [git_conf(&p.name), profiles_dir().join(format!("{}.gitconfig", p.name))] {
+            if f.is_file() { let _ = fs::remove_file(f); }
+        }
+        unset_include(&p.projects); // нет записи — git ничего не меняет
+        return Ok(());
     }
     let mut own = String::from("# nest: git профиля — не правь руками, меняй: nest profile set\n");
     if !p.git_name.is_empty() || !p.git_email.is_empty() {
@@ -270,6 +371,20 @@ pub fn current() -> String {
 /// Новый аккаунт: папка 700 и описание. Логин — потом, владелец сам.
 pub fn add_account(name: &str, kind: &Kind, profile: &str) -> Result<Account, String> {
     use std::os::unix::fs::PermissionsExt;
+    check_account(name, kind, profile)?;
+    let dir = accounts_dir().join(name);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // в папке токены входа — только владельцу
+    for d in [accounts_dir(), dir.clone()] {
+        let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o700));
+    }
+    let v = json!({ "name": name, "agent": kind.key(), "profile": profile });
+    fs::write(accounts_dir().join(format!("{name}.json")), v.to_string() + "\n").map_err(|e| e.to_string())?;
+    Ok(Account { name: name.into(), agent: kind.key(), profile: profile.into(), dir: Some(dir) })
+}
+
+/// Можно ли завести такой аккаунт (проверка до того, как что-то создано — и для экрана профилей).
+pub fn check_account(name: &str, kind: &Kind, profile: &str) -> Result<(), String> {
     if !crate::ws::valid_name(name) {
         return Err("имя аккаунта: буквы, цифры, «-» и «_»".into());
     }
@@ -282,13 +397,5 @@ pub fn add_account(name: &str, kind: &Kind, profile: &str) -> Result<Account, St
     if !exists(profile) {
         return Err(format!("нет профиля «{profile}» (nest profile new {profile})"));
     }
-    let dir = accounts_dir().join(name);
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    // в папке токены входа — только владельцу
-    for d in [accounts_dir(), dir.clone()] {
-        let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o700));
-    }
-    let v = json!({ "name": name, "agent": kind.key(), "profile": profile });
-    fs::write(accounts_dir().join(format!("{name}.json")), v.to_string() + "\n").map_err(|e| e.to_string())?;
-    Ok(Account { name: name.into(), agent: kind.key(), profile: profile.into(), dir: Some(dir) })
+    Ok(())
 }
