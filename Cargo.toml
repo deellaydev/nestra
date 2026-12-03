@@ -2,7 +2,7 @@
 name = "nest"
 version = "0.1.0"
 edition = "2021"
-description = "Агенты, рабочие пространства и боты my-ubuntu-i3: TUI поверх tmux и Claude Code"
+description = "Агенты, рабочие пространства и боты DelyOS: TUI поверх tmux и Claude Code"
 
 [dependencies]
 ratatui = "0.29"
