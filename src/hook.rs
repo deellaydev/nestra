@@ -236,7 +236,9 @@ fn describe(input: &Value) -> String {
     String::new()
 }
 
-/// Обновить модуль nest на панели (polybar ipc), без опроса.
+/// Обновить модуль nest на панели (polybar ipc) и значки рабочих столов (autodash слушает
+/// i3-событие tick «nest»), без опроса.
 pub fn bar_refresh() {
     fire("polybar-msg", &["action", "#nest.hook.0"]);
+    crate::util::i3_tick("nest");
 }
