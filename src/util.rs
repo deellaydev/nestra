@@ -124,3 +124,28 @@ pub fn clip(s: &str, n: usize) -> String {
         t
     }
 }
+
+/// Отметить папку доверенной для Claude Code в ~/.claude.json (как claude-term делает с ~/projects),
+/// иначе агент в окне tmux стоит на вопросе «Do you trust the files in this folder?», а nest видит
+/// просто «оболочку». Только эта папка, не родительские. Папку выбрал сам владелец (или её создал nest:
+/// бот, worktree его же репозитория). Битый или отсутствующий ~/.claude.json не трогаем — тогда
+/// Claude просто спросит сам.
+pub fn trust(dir: &str) {
+    use serde_json::{json, Value};
+    let path = home().join(".claude.json");
+    let Ok(text) = fs::read_to_string(&path) else { return };
+    let Ok(mut v) = serde_json::from_str::<Value>(&text) else { return };
+    if v["projects"][dir]["hasTrustDialogAccepted"] == json!(true) { return; }
+    if !v["projects"].is_object() { v["projects"] = json!({}); }
+    if !v["projects"][dir].is_object() { v["projects"][dir] = json!({}); }
+    v["projects"][dir]["hasTrustDialogAccepted"] = json!(true);
+    // права 600, как у оригинала: в файле данные аккаунта Claude (обычный fs::write дал бы 664)
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = path.with_extension("json.nest-tmp");
+    let written = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)
+        .and_then(|mut f| f.write_all(serde_json::to_string_pretty(&v).unwrap_or_default().as_bytes()));
+    if written.is_ok() {
+        let _ = fs::rename(tmp, path);
+    }
+}

@@ -1,7 +1,7 @@
 // Рабочие пространства: создать (в папке или в новом git worktree), открыть окно, закрыть.
 use crate::reg::{self, Ws};
 use crate::tmux;
-use crate::util::{expand, fire, now};
+use crate::util::{expand, fire, now, trust};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
@@ -67,6 +67,8 @@ pub fn create(name: &str, dir: &str, use_worktree: bool, prompt: &str, kind: &Ki
     } else {
         String::new()
     };
+    // папку (и новый worktree) Claude должен знать как доверенную — иначе воркер стоит на вопросе
+    if matches!(kind, Kind::Claude) { trust(&dir); }
     let cmd = format!("{setup}{}; exec bash", kind.start(prompt));
     tmux::new_session(name, &dir, &cmd)?;
     let task = if matches!(kind, Kind::Cmd(_)) { String::new() } else { prompt.trim().to_string() };
@@ -89,6 +91,7 @@ pub fn wake(name: &str) -> Result<(), String> {
         return Err(format!("папки {} больше нет", w.dir));
     }
     let kind = Kind::parse(&w.agent);
+    if matches!(kind, Kind::Claude) { trust(&w.dir); } // пространства, созданные до этой правки
     let cmd = match kind.resume(&w.session) {
         // большая история грузится заметно долго — сразу сказать, что происходит
         Some(resume) => format!("printf '\\n  Поднимаю разговор «%s»… большая история загружается несколько секунд.\\n' {}; \

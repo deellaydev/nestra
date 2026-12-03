@@ -10,7 +10,7 @@
 // Папка — git-репозиторий: каждое изменение памяти видно и откатывается.
 use crate::agents::Kind;
 use crate::reg::{self, Ws};
-use crate::util::{clip, fire, home, now};
+use crate::util::{clip, fire, home, now, trust};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
@@ -96,6 +96,7 @@ pub fn create(name: &str, kind: &Kind) -> Result<PathBuf, String> {
         git(&dir, &["commit", "-qm", "бот создан"]);
     }
     let d = dir.to_string_lossy().into_owned();
+    // папку и её .claude/settings.json создал сам nest, разрешения в них урезанные
     trust(&d);
     reg::save(&Ws { name: name.into(), dir: d.clone(), created: now(), agent: kind.key(), session: String::new(),
                     task: String::new(), touched: now(), title: String::new(), bot: true });
@@ -103,28 +104,6 @@ pub fn create(name: &str, kind: &Kind) -> Result<PathBuf, String> {
     let cmd = format!("{}; exec bash", kind.start("Ты только что создан. Поздоровайся и спроси, чем будешь заниматься."));
     crate::tmux::new_session(name, &d, &cmd)?;
     Ok(dir)
-}
-
-/// Отметить папку бота доверенной в ~/.claude.json (как claude-term делает с ~/projects): папку и
-/// её .claude/settings.json создал сам nest, разрешения в них урезанные. Только эта папка, не ~/bots.
-/// Битый или отсутствующий ~/.claude.json не трогаем — тогда Claude просто спросит сам.
-fn trust(dir: &str) {
-    let path = home().join(".claude.json");
-    let Ok(text) = fs::read_to_string(&path) else { return };
-    let Ok(mut v) = serde_json::from_str::<Value>(&text) else { return };
-    if !v["projects"].is_object() { v["projects"] = json!({}); }
-    if !v["projects"][dir].is_object() { v["projects"][dir] = json!({}); }
-    if v["projects"][dir]["hasTrustDialogAccepted"] == json!(true) { return; }
-    v["projects"][dir]["hasTrustDialogAccepted"] = json!(true);
-    // права 600, как у оригинала: в файле данные аккаунта Claude (обычный fs::write дал бы 664)
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let tmp = path.with_extension("json.nest-tmp");
-    let written = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)
-        .and_then(|mut f| f.write_all(serde_json::to_string_pretty(&v).unwrap_or_default().as_bytes()));
-    if written.is_ok() {
-        let _ = fs::rename(tmp, path);
-    }
 }
 
 // ---------- расписание ----------
