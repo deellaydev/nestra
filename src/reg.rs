@@ -21,6 +21,7 @@ pub struct Ws {
     pub bot: bool,       // это бот (~/bots/<имя>): роль, память, расписание
     pub profile: String, // профиль (пусто — deellay)
     pub account: String, // аккаунт агента (пусто — стандартный для агента)
+    pub parent: String,  // бот, который завёл это пространство (`nest new` из его сессии); пусто — ничей
 }
 
 impl Ws {
@@ -56,7 +57,8 @@ pub fn load(name: &str) -> Option<Ws> {
     let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
     Some(Ws { name: s("name"), dir: s("dir"), created: n("created"), agent: s("agent"), session: s("session"),
               task: s("task"), touched: n("touched"), title: s("title"),
-              bot: v.get("bot").and_then(Value::as_bool).unwrap_or(false), profile: s("profile"), account: s("account") })
+              bot: v.get("bot").and_then(Value::as_bool).unwrap_or(false), profile: s("profile"), account: s("account"),
+              parent: s("parent") })
 }
 
 pub fn save(w: &Ws) {
@@ -69,7 +71,7 @@ pub fn save(w: &Ws) {
     for (k, x) in [("name", json!(w.name)), ("dir", json!(w.dir)), ("created", json!(w.created)),
                    ("agent", json!(w.agent)), ("session", json!(w.session)), ("task", json!(w.task)),
                    ("touched", json!(w.touched)), ("title", json!(w.title)), ("bot", json!(w.bot)),
-                   ("profile", json!(w.profile)), ("account", json!(w.account))] {
+                   ("profile", json!(w.profile)), ("account", json!(w.account)), ("parent", json!(w.parent))] {
         v[k] = x;
     }
     let tmp = p.with_extension("tmp");

@@ -79,13 +79,24 @@ pub fn run(kind_arg: &str, account: &str) {
     if event == "SessionEnd" {
         if let Some(mut old) = state::load(&session) {
             close_notice(&mut old);
+            // агент закрылся сам (/exit). Если его усыпили или удалили из nest — файла уже нет
+            // (ws::sleep/forget убирают его сразу и сами сообщают боту)
+            if let Some(ws) = &old.ws { crate::watch::report(ws, "закрылся"); }
         }
         state::remove(&session);
         bar_refresh();
         return;
     }
 
-    let mut a = state::load(&session).unwrap_or_else(|| Agent {
+    let known = state::load(&session);
+    // пространство только что усыпили/удалили (ws::sleep/forget убрали файл), а агент ещё успел
+    // прислать событие — не возрождаем его: иначе висел бы в списке «обычным терминалом»
+    if known.is_none() && event != "SessionStart" {
+        if let Some(ws) = std::env::var("NEST_WS").ok().filter(|w| !w.is_empty()) {
+            if !tmux::exists(&ws) { return; }
+        }
+    }
+    let mut a = known.unwrap_or_else(|| Agent {
         session: session.clone(),
         ws: std::env::var("NEST_WS").ok().filter(|w| !w.is_empty()),
         // корень проекта, где запущена сессия (cwd меняется, когда агент ходит по папкам)
@@ -191,6 +202,18 @@ pub fn run(kind_arg: &str, account: &str) {
     }
     if a.state != before {
         bar_refresh();
+        // бот следит за своими агентами — только смена статуса, не каждое событие
+        if let Some(ws) = &a.ws {
+            if let Some(what) = crate::watch::describe(ws, a.state, &a.msg) {
+                crate::watch::report(ws, &what);
+            }
+        }
+    }
+    // бот свободен — отдать ему то, что накопилось, пока он спал или ждал тебя
+    if matches!(a.state, St::Idle | St::Done) {
+        if let Some(ws) = &a.ws {
+            if reg::load(ws).map(|w| w.bot).unwrap_or(false) { crate::watch::flush(ws); }
+        }
     }
 }
 

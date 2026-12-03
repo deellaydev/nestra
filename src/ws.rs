@@ -43,8 +43,8 @@ use crate::agents::{sh_quote, Kind};
 /// памяти, или своя команда); после выхода агента остаётся обычный bash в той же папке.
 /// prompt — первое сообщение агенту (для своей команды — не нужен).
 /// profile — чьё пространство; account — аккаунт агента (пусто — подходящий из профиля);
-/// dir пусто — папка проектов профиля.
-pub fn create(name: &str, dir: &str, use_worktree: bool, prompt: &str, kind: &Kind, profile: &str, account: &str) -> Result<String, String> {
+/// dir пусто — папка проектов профиля. parent — бот-хозяин (пусто — ничей).
+pub fn create(name: &str, dir: &str, use_worktree: bool, prompt: &str, kind: &Kind, profile: &str, account: &str, parent: &str) -> Result<String, String> {
     if !crate::profile::exists(profile) {
         return Err(format!("нет профиля «{profile}»"));
     }
@@ -81,7 +81,7 @@ pub fn create(name: &str, dir: &str, use_worktree: bool, prompt: &str, kind: &Ki
     let task = if matches!(kind, Kind::Cmd(_)) { String::new() } else { prompt.trim().to_string() };
     reg::save(&Ws { name: name.into(), dir: dir.clone(), created: now(), agent: kind.key(), session: String::new(),
                     task, touched: now(), title: String::new(), bot: false, profile: profile.into(),
-                    account: acc.map(|a| a.name).unwrap_or_default() });
+                    account: acc.map(|a| a.name).unwrap_or_default(), parent: parent.into() });
     Ok(dir)
 }
 
@@ -132,7 +132,8 @@ pub fn adopt(a: &crate::state::Agent) -> Result<String, String> {
     let account = a.account_name();
     let profile = crate::profile::account(&account).map(|x| x.profile).unwrap_or_default();
     reg::save(&Ws { name: name.clone(), dir: a.cwd.clone(), created: now(), agent: a.kind.clone(), session: a.session.clone(),
-                    task: a.task.clone(), touched: now(), title: String::new(), bot: false, profile, account });
+                    task: a.task.clone(), touched: now(), title: String::new(), bot: false, profile, account,
+                    parent: String::new() });
     Ok(name)
 }
 
@@ -151,7 +152,7 @@ pub fn open_past(base: &str, kind: &Kind, dir: &str, session: &str, profile: &st
     }
     reg::save(&Ws { name: name.clone(), dir: dir.to_string(), created: now(), agent: kind.key(),
                     session: session.to_string(), task: String::new(), touched: now(), title: String::new(), bot: false,
-                    profile: profile.into(), account: account.into() });
+                    profile: profile.into(), account: account.into(), parent: String::new() });
     open(&name);
     Ok(name)
 }
@@ -162,13 +163,19 @@ pub fn running_elsewhere(session: &str) -> bool {
 }
 
 /// Усыпить: агент и tmux-сессия закрываются (память свободна), пространство остаётся в списке.
+/// Агентов бота это не трогает: они живут сами, о них бот узнает при пробуждении (watch.rs).
 pub fn sleep(name: &str) {
+    let live = tmux::exists(name);
     tmux::kill(name);
+    crate::state::forget_ws(name);
+    if live { crate::watch::report(name, "усыплён (nest wake — поднять)"); }
 }
 
-/// Удалить из списка совсем. Папка и worktree на диске остаются.
+/// Удалить из списка совсем. Папка и worktree на диске остаются; агенты бота — тоже.
 pub fn forget(name: &str) {
+    crate::watch::report(name, "удалён из nest");
     tmux::kill(name);
+    crate::state::forget_ws(name);
     reg::remove(name);
 }
 

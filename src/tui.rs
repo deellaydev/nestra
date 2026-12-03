@@ -27,6 +27,10 @@ struct Row {
     note: Option<crate::inbox::Item>, // сообщение бота в «Нужно тебе» (строка-сообщение, не пространство)
     profile: String,           // чьё: профиль (плашка его цвета)
     account: String,           // аккаунт агента (пусто — своя команда)
+    parent: String,            // бот-хозяин (его агент — строкой под ним)
+    depth: u8,                 // 1 — агент бота, рисуется под ботом с ├/└
+    last: bool,                // последний агент бота (└)
+    kids: [usize; 4],          // у бота: сколько его агентов ждут / работают / готовы / всего
 }
 
 impl Row {
@@ -62,7 +66,9 @@ fn rows() -> Vec<Row> {
         };
         let title = w.map(|w| w.title).unwrap_or_default();
         let since = agent.as_ref().map(|a| a.since).unwrap_or(s.created);
-        out.push(Row { name: s.name.clone(), dir: s.path.clone(), session: Some(s), sleep: None, agent, since, kind, title, bot, note: None, profile, account });
+        let parent = reg::load(&s.name).map(|w| w.parent).unwrap_or_default();
+        out.push(Row { name: s.name.clone(), dir: s.path.clone(), session: Some(s), sleep: None, agent, since, kind, title, bot, note: None, profile, account,
+                       parent, depth: 0, last: false, kids: [0; 4] });
     }
     for w in reg::all() {
         if !out.iter().any(|r| r.name == w.name) {
@@ -73,13 +79,16 @@ fn rows() -> Vec<Row> {
             let title = w.title.clone();
             let bot = w.bot;
             let (profile, account) = (w.profile_name(), w.account_name());
-            out.push(Row { name: w.name.clone(), dir: w.dir.clone(), session: None, since, agent, sleep: Some(w), kind, title, bot, note: None, profile, account });
+            let parent = w.parent.clone();
+            out.push(Row { name: w.name.clone(), dir: w.dir.clone(), session: None, since, agent, sleep: Some(w), kind, title, bot, note: None, profile, account,
+                           parent, depth: 0, last: false, kids: [0; 4] });
         }
     }
     for a in agents {
         let kind = crate::agents::Kind::parse(&a.kind);
         let (profile, account) = (a.profile(), a.account_name());
-        out.push(Row { name: a.name(), dir: a.cwd.clone(), session: None, sleep: None, since: a.since, agent: Some(a), kind, title: String::new(), bot: false, note: None, profile, account });
+        out.push(Row { name: a.name(), dir: a.cwd.clone(), session: None, sleep: None, since: a.since, agent: Some(a), kind, title: String::new(), bot: false, note: None, profile, account,
+                       parent: String::new(), depth: 0, last: false, kids: [0; 4] });
     }
     for n in crate::inbox::all() {
         let w = reg::load(&n.bot);
@@ -87,10 +96,63 @@ fn rows() -> Vec<Row> {
         let profile = w.as_ref().map(|w| w.profile_name()).unwrap_or_else(|| crate::profile::DEFAULT.into());
         let account = w.map(|w| w.account_name()).unwrap_or_default();
         out.push(Row { name: n.bot.clone(), dir: String::new(), session: None, sleep: None, agent: None, since: n.ts,
-                       kind, title: String::new(), bot: true, note: Some(n), profile, account });
+                       kind, title: String::new(), bot: true, note: Some(n), profile, account,
+                       parent: String::new(), depth: 0, last: false, kids: [0; 4] });
     }
-    out.sort_by(|a, b| a.rank().cmp(&b.rank()).then(a.name.cmp(&b.name)));
     out
+}
+
+/// Порядок и дерево: агенты бота — строками под ним (как в Orca), бот поднимается по самому срочному
+/// из них (его агент ждёт тебя — бот наверху). Бота нет в списке (удалён, отфильтрован) — агент сам по себе.
+fn tree(mut rows: Vec<Row>) -> Vec<Row> {
+    let is_bot = |rows: &[Row], p: &str| rows.iter().any(|r| r.note.is_none() && r.bot && r.name == p);
+    let (mut kids, mut top): (Vec<Row>, Vec<Row>) = (Vec::new(), Vec::new());
+    for r in rows.drain(..) {
+        if r.note.is_none() && !r.parent.is_empty() { kids.push(r) } else { top.push(r) }
+    }
+    // агент, чей бот не на экране, — обычная строка
+    let (mine, orphans): (Vec<Row>, Vec<Row>) = kids.into_iter().partition(|k| is_bot(&top, &k.parent));
+    top.extend(orphans);
+    let mut mine = mine;
+    mine.sort_by(|a, b| a.rank().cmp(&b.rank()).then(a.name.cmp(&b.name)));
+    let eff = |r: &Row| -> u8 {
+        let kid = if r.note.is_none() && r.bot { mine.iter().filter(|k| k.parent == r.name).map(Row::rank).min() } else { None };
+        kid.map(|k| k.min(r.rank())).unwrap_or(r.rank())
+    };
+    top.sort_by(|a, b| eff(a).cmp(&eff(b)).then(a.name.cmp(&b.name)));
+    let mut out = Vec::new();
+    for mut r in top {
+        let own: Vec<usize> = if r.note.is_none() && r.bot {
+            mine.iter().enumerate().filter(|(_, k)| k.parent == r.name).map(|(i, _)| i).collect()
+        } else { vec![] };
+        for &i in &own {
+            match mine[i].agent.as_ref().map(|a| a.state) {
+                Some(St::Waiting) => r.kids[0] += 1,
+                Some(St::Working) => r.kids[1] += 1,
+                Some(St::Done) => r.kids[2] += 1,
+                _ => {}
+            }
+        }
+        r.kids[3] = own.len();
+        out.push(r);
+        let n = own.len();
+        for (j, &i) in own.iter().enumerate() {
+            let mut k = mine[i].clone_row();
+            k.depth = 1;
+            k.last = j + 1 == n;
+            out.push(k);
+        }
+    }
+    out
+}
+
+impl Row {
+    fn clone_row(&self) -> Row {
+        Row { name: self.name.clone(), dir: self.dir.clone(), session: self.session.clone(), sleep: self.sleep.clone(),
+              agent: self.agent.clone(), since: self.since, kind: self.kind.clone(), title: self.title.clone(), bot: self.bot,
+              note: self.note.clone(), profile: self.profile.clone(), account: self.account.clone(), parent: self.parent.clone(),
+              depth: self.depth, last: self.last, kids: self.kids }
+    }
 }
 
 enum Mode {
@@ -184,6 +246,8 @@ impl App {
                     .iter().any(|s| s.to_lowercase().contains(&f))
             });
         }
+        let rows = std::mem::take(&mut self.rows);
+        self.rows = tree(rows);
         if let Some(k) = keep {
             if let Some(i) = self.rows.iter().position(|r| r.name == k) {
                 self.sel = i;
@@ -560,7 +624,7 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                     // своя команда — текст последнего поля и есть команда; иначе это первое сообщение
                     let first = if kind.has_hooks() { prompt.as_str() } else { "" };
                     let acc = accs.get(*account).cloned().unwrap_or_default();
-                    match ws::create(name.trim(), dir, *wt, first, &kind, &pname, &acc) {
+                    match ws::create(name.trim(), dir, *wt, first, &kind, &pname, &acc, "") {
                         Ok(path) => {
                             app.status = format!("«{}» создано в {path} — Enter, чтобы открыть", name.trim());
                             let n = name.trim().to_string();
@@ -645,22 +709,36 @@ fn draw(f: &mut Frame, app: &App) {
             None if r.title.is_empty() => r.name.clone(),
             None => r.title.clone(),
         };
-        let badges = tag.chars().count() + bot_tag.chars().count() + prof_tag.chars().count();
+        let sel = if idx == app.sel { Style::new().bg(app.col("surface")).add_modifier(Modifier::BOLD) } else { Style::new() };
+        // агент бота — под ботом с линией; у бота — сколько его агентов и что с ними
+        let branch = match (r.depth, r.last) { (0, _) => "", (_, true) => "└ ", _ => "├ " };
+        let mut kid_spans: Vec<Span> = Vec::new();
+        if r.kids[3] > 0 {
+            kid_spans.push(Span::styled(format!(" ⑂{}", r.kids[3]), sel.fg(app.col("muted"))));
+            for (n, mark, key) in [(r.kids[0], "●", "yellow"), (r.kids[1], "◐", "accent"), (r.kids[2], "✓", "green")] {
+                if n > 0 { kid_spans.push(Span::styled(format!(" {mark}{n}"), sel.fg(app.col(key)))); }
+            }
+        }
+        let kid_w: usize = kid_spans.iter().map(|s| s.content.chars().count()).sum();
+        let badges = tag.chars().count() + bot_tag.chars().count() + prof_tag.chars().count() + branch.chars().count() + kid_w;
         let name = clip(&format!("{shown}{ext}"), w.saturating_sub(tail.chars().count() + badges + 4));
         let pad = w.saturating_sub(name.chars().count() + badges + tail.chars().count() + 3);
         // выбранную строку подсвечиваем сами, кроме плашки агента: подсветка List закрасила бы
         // и её фон (плашка Claude на выбранной строке пропадала)
-        let sel = if idx == app.sel { Style::new().bg(app.col("surface")).add_modifier(Modifier::BOLD) } else { Style::new() };
-        ListItem::new(Line::from(vec![
+        let mut spans = vec![
+            Span::styled(branch, sel.fg(app.col("muted"))),
             Span::styled(format!("{dot} "), sel.fg(color)),
             Span::styled(name, sel),
+        ];
+        spans.extend(kid_spans);
+        ListItem::new(Line::from([spans, vec![
             Span::styled(" ", sel),
             Span::styled(prof_tag, Style::new().fg(app.col("bg")).bg(app.profile_color(&r.profile))),
             Span::styled(bot_tag, Style::new().fg(app.col("bg")).bg(app.col("magenta")).add_modifier(Modifier::BOLD)),
             Span::styled(tag, Style::new().fg(app.col("bg")).bg(app.col(r.kind.color_key())).add_modifier(Modifier::BOLD)),
             Span::styled(" ".repeat(pad + 1), sel),
             Span::styled(tail, sel.fg(color)),
-        ]))
+        ]].concat()))
     }).collect();
     let empty = app.rows.is_empty();
     // заголовок: какой профиль на виду (Tab — следующий)

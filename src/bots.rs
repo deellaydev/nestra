@@ -41,7 +41,9 @@ fn rules(name: &str) -> String {
 - В плановом запуске (без окна) твой ответ увидит владелец в «Нужно тебе». Пиши коротко: что
   нашёл и что от него нужно. Если сказать нечего — ответь ровно `[тихо]`.
 - Код и большие изменения — не сам: заведи воркера `nest new <имя> <папка репо> --wt -- <задача>`,
-  дождись `nest wait <имя>`, проверь результат.
+  дождись `nest wait <имя>`, проверь результат. Это твои агенты: в nest они под тобой, и nest сам
+  пишет тебе строкой «[nest] воркер <имя>: готово / ждёт тебя / закрылся / упал» — ответ смотри
+  `nest last <имя>`, а ждущего разрешения не разрешай сам: скажи владельцу.
 
 ## Первый разговор
 Если в `SOUL.md` ещё заготовка — поздоровайся одной фразой и спроси, чем ты будешь заниматься.
@@ -106,7 +108,7 @@ pub fn create(name: &str, kind: &Kind, profile: &str, account: &str) -> Result<P
     trust(&d, &acc);
     let w = Ws { name: name.into(), dir: d.clone(), created: now(), agent: kind.key(), session: String::new(),
                  task: String::new(), touched: now(), title: String::new(), bot: true,
-                 profile: profile.into(), account: acc.name.clone() };
+                 profile: profile.into(), account: acc.name.clone(), parent: String::new() };
     reg::save(&w);
     // первый разговор: бот здоровается и спрашивает, чем будет заниматься (см. AGENTS.md)
     let cmd = format!("{}; exec bash", kind.start("Ты только что создан. Поздоровайся и спроси, чем будешь заниматься."));

@@ -112,8 +112,9 @@ pub fn save(a: &Agent) {
     let v = json!({
         "session": a.session, "ws": a.ws, "cwd": a.cwd, "kind": a.kind, "pid": a.pid,
         "state": a.state.key(), "since": a.since, "task": a.task, "msg": a.msg, "nid": a.nid,
-        // профиль — для дашборда (Lua не знает, чей аккаунт)
+        // профиль — для дашборда (Lua не знает, чей аккаунт); parent — бот-хозяин: дашборд рисует под ним
         "account": a.account, "profile": a.profile(),
+        "parent": a.ws.as_deref().and_then(crate::reg::load).map(|w| w.parent).unwrap_or_default(),
     });
     // атомарно: tmp → rename, чтобы TUI не прочитал половину файла
     let p = path(&a.session);
@@ -140,17 +141,44 @@ pub fn all() -> Vec<Agent> {
         match parsed.as_ref().and_then(from_json) {
             Some(a) if a.alive() => out.push(a),
             // мёртвый или битый: убираем, но не свежий (мог быть записан прямо сейчас)
-            _ => {
-                let fresh = e.metadata().ok().and_then(|m| m.modified().ok())
-                    .and_then(|t| t.elapsed().ok()).map(|d| d.as_secs() < 5).unwrap_or(true);
+            dead => {
+                let mtime = e.metadata().ok().and_then(|m| m.modified().ok());
+                let fresh = mtime.and_then(|t| t.elapsed().ok()).map(|d| d.as_secs() < 5).unwrap_or(true);
                 if !fresh {
                     let _ = fs::remove_file(&p);
+                    // агент бота пропал без SessionEnd — упал. Файлы с прошлой загрузки не в счёт:
+                    // после перезагрузки «упали» бы все разом
+                    let this_boot = mtime.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs() >= boot_time()).unwrap_or(false);
+                    if let (Some(a), true) = (dead, this_boot) {
+                        if let Some(ws) = &a.ws { crate::watch::report(ws, "упал (процесс агента пропал)"); }
+                    }
                 }
             }
         }
     }
     out.sort_by_key(|a| std::cmp::Reverse(a.since));
     out
+}
+
+/// Время загрузки системы (btime из /proc/stat).
+fn boot_time() -> u64 {
+    fs::read_to_string("/proc/stat").ok()
+        .and_then(|t| t.lines().find_map(|l| l.strip_prefix("btime ").and_then(|v| v.trim().parse().ok())))
+        .unwrap_or(0)
+}
+
+/// Убрать файлы агентов пространства сразу (усыпили или удалили): иначе до смерти процесса он
+/// висел бы в списке «обычным терминалом».
+pub fn forget_ws(ws: &str) {
+    let Ok(dir) = fs::read_dir(agents_dir()) else { return };
+    for e in dir.flatten() {
+        let p = e.path();
+        let parsed = fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+        if parsed.as_ref().and_then(|v| v.get("ws")).and_then(Value::as_str) == Some(ws) {
+            let _ = fs::remove_file(&p);
+        }
+    }
 }
 
 pub fn touch(a: &mut Agent, st: St) {

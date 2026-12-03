@@ -25,6 +25,17 @@ pub fn add(bot: &str, task: &str, text: &str) {
     let _ = fs::write(dir().join(format!("{id}.json")), v.to_string());
 }
 
+/// Дописать к непрочитанному сообщению бота с той же задачей (одна строка в «Нужно тебе», а не
+/// десяток), или новое.
+pub fn append(bot: &str, task: &str, text: &str) {
+    if let Some(i) = all().into_iter().find(|i| i.bot == bot && i.task == task) {
+        let v = json!({ "bot": bot, "task": task, "text": format!("{}\n{text}", i.text), "ts": now() });
+        let _ = fs::write(dir().join(format!("{}.json", i.id)), v.to_string());
+    } else {
+        add(bot, task, text);
+    }
+}
+
 pub fn all() -> Vec<Item> {
     let mut out: Vec<Item> = fs::read_dir(dir()).into_iter().flatten().flatten().filter_map(|e| {
         let p = e.path();

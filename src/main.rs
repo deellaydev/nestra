@@ -20,6 +20,7 @@ mod state;
 mod tmux;
 mod tui;
 mod util;
+mod watch;
 mod ws;
 
 use serde_json::{json, Value};
@@ -169,7 +170,7 @@ fn quick(rest: &[&str]) -> i32 {
         name = format!("{base}-{n}");
         n += 1;
     }
-    match ws::create(&name, &dir, false, "", &kind, &o.profile, &o.account) {
+    match ws::create(&name, &dir, false, "", &kind, &o.profile, &o.account, "") {
         Ok(_) => { ws::open(&name); 0 }
         Err(e) => { util::fire("notify-send", &["-a", "nest", "nest", &e]); eprintln!("nest: {e}"); 1 }
     }
@@ -280,7 +281,10 @@ impl Opts {
 
 fn new(name: &str, rest: &[&str]) -> i32 {
     let o = Opts::parse(rest);
-    match ws::create(name, &o.dir, o.wt, &o.prompt, &agents::Kind::parse(&o.agent), &o.profile, &o.account) {
+    // из сессии бота (NEST_WS = бот) — это его агент: полноценное пространство, но в списке под ботом,
+    // и бот узнаёт о смене его статуса (watch.rs)
+    let parent = std::env::var("NEST_WS").ok().filter(|w| reg::load(w).map(|r| r.bot).unwrap_or(false)).unwrap_or_default();
+    match ws::create(name, &o.dir, o.wt, &o.prompt, &agents::Kind::parse(&o.agent), &o.profile, &o.account, &parent) {
         Ok(path) => { println!("«{name}» создано: {path}\nоткрыть: nest open {name}"); 0 }
         Err(e) => { eprintln!("nest: {e}"); 1 }
     }
