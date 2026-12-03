@@ -1,7 +1,9 @@
 // Реестр пространств: переживает перезагрузку (tmux — нет).
 // ~/.local/share/nest/workspaces/<имя>.json: папка, последний разговор Claude, последняя задача.
 // Пространство без tmux-сессии — «спит»: Enter поднимает его и продолжает тот же разговор.
-use crate::util::{home, now};
+// profile/account — чьё оно и от какого аккаунта агент; в старых записях их нет: профиль deellay,
+// аккаунт стандартный (claude / codex) — см. profile_name(), account_name().
+use crate::util::now;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
@@ -17,11 +19,31 @@ pub struct Ws {
     pub touched: u64,    // когда агент последний раз что-то делал
     pub title: String,   // название в списке (r); имя tmux-сессии и NEST_WS при этом не меняются
     pub bot: bool,       // это бот (~/bots/<имя>): роль, память, расписание
+    pub profile: String, // профиль (пусто — deellay)
+    pub account: String, // аккаунт агента (пусто — стандартный для агента)
+}
+
+impl Ws {
+    pub fn profile_name(&self) -> String {
+        if self.profile.is_empty() { crate::profile::DEFAULT.into() } else { self.profile.clone() }
+    }
+    /// Аккаунт агента; у своей команды — пусто.
+    pub fn account_name(&self) -> String {
+        let kind = crate::agents::Kind::parse(&self.agent);
+        if !kind.has_hooks() { return String::new(); }
+        if self.account.is_empty() { crate::profile::default_for(&kind.key()).into() } else { self.account.clone() }
+    }
+    pub fn account(&self) -> Option<crate::profile::Account> {
+        crate::profile::account(&self.account_name())
+    }
+    /// Окружение агента пространства (папка аккаунта, git профиля).
+    pub fn env(&self) -> Vec<(String, String)> {
+        crate::profile::env(&self.profile_name(), self.account().as_ref())
+    }
 }
 
 fn dir() -> PathBuf {
-    let base = std::env::var("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|_| home().join(".local/share"));
-    base.join("nest/workspaces")
+    crate::util::data_dir().join("workspaces")
 }
 
 fn path(name: &str) -> PathBuf {
@@ -34,7 +56,7 @@ pub fn load(name: &str) -> Option<Ws> {
     let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
     Some(Ws { name: s("name"), dir: s("dir"), created: n("created"), agent: s("agent"), session: s("session"),
               task: s("task"), touched: n("touched"), title: s("title"),
-              bot: v.get("bot").and_then(Value::as_bool).unwrap_or(false) })
+              bot: v.get("bot").and_then(Value::as_bool).unwrap_or(false), profile: s("profile"), account: s("account") })
 }
 
 pub fn save(w: &Ws) {
@@ -46,7 +68,8 @@ pub fn save(w: &Ws) {
         .filter(Value::is_object).unwrap_or_else(|| json!({}));
     for (k, x) in [("name", json!(w.name)), ("dir", json!(w.dir)), ("created", json!(w.created)),
                    ("agent", json!(w.agent)), ("session", json!(w.session)), ("task", json!(w.task)),
-                   ("touched", json!(w.touched)), ("title", json!(w.title)), ("bot", json!(w.bot))] {
+                   ("touched", json!(w.touched)), ("title", json!(w.title)), ("bot", json!(w.bot)),
+                   ("profile", json!(w.profile)), ("account", json!(w.account))] {
         v[k] = x;
     }
     let tmp = p.with_extension("tmp");

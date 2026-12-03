@@ -1,5 +1,5 @@
-// `nest hook [claude|codex]` — вызывается агентом на события: Claude Code (хуки в
-// ~/.claude/settings.json) или Codex (~/.codex/hooks.json). У обоих одинаковые имена событий
+// `nest hook [claude|codex] [--account <имя>]` — вызывается агентом на события: Claude Code (хуки в
+// settings.json аккаунта, стандартный — ~/.claude) или Codex (hooks.json аккаунта, стандартный — ~/.codex). У обоих одинаковые имена событий
 // и поля (session_id, cwd, prompt, tool_name, last_assistant_message).
 // Только наблюдает: ничего не печатает в stdout и всегда выходит с кодом 0 —
 // так хук не может ни заблокировать, ни изменить работу агента.
@@ -62,8 +62,11 @@ fn close_notice(a: &mut Agent) {
     }
 }
 
-pub fn run(kind_arg: &str) {
+/// account — чей хук: в settings.json каждого аккаунта своя команда `nest hook <агент> --account <имя>`
+/// (у стандартных ~/.claude и ~/.codex — без него).
+pub fn run(kind_arg: &str, account: &str) {
     let kind = crate::agents::Kind::parse(kind_arg);
+    let account = if account.is_empty() { crate::profile::default_for(&kind.key()).to_string() } else { account.to_string() };
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
     let Ok(v) = serde_json::from_str::<Value>(&input) else { return };
@@ -94,7 +97,9 @@ pub fn run(kind_arg: &str) {
         task: String::new(),
         msg: String::new(),
         nid: 0,
+        account: account.clone(),
     });
+    a.account = account.clone();
     // Папка проекта — та, где лежит история разговора (её ищет claude --resume). Рабочая папка
     // сессии может уйти в подпапку, поэтому сверяем с каталогом истории:
     // ~/.claude/projects/<путь, где всё кроме букв и цифр заменено на «-»>/<id>.jsonl
@@ -162,7 +167,7 @@ pub fn run(kind_arg: &str) {
         "Stop" => {
             // лимиты подписки Codex — из его истории (у Claude — через строку статуса)
             if kind == crate::agents::Kind::Codex {
-                crate::limits::from_codex_transcript(&s("transcript_path"));
+                crate::limits::from_codex_transcript(&s("transcript_path"), &account);
             }
             a.msg = clip(&s("last_assistant_message"), 600);
             state::touch(&mut a, St::Done);

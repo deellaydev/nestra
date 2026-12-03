@@ -3,8 +3,9 @@
 //   nest                         — экран (Win+O)
 //   nest new <имя> [папка] [--wt] [-- задача]  — новое пространство
 //   nest open|wake|sleep|kill <имя> · nest ls
-//   nest setup [--remove]        — подключить/убрать хуки в ~/.claude/settings.json
+//   nest setup [--remove]        — подключить/убрать хуки в settings.json каждого аккаунта
 //   nest hook                    — вызывается Claude Code (не вручную)
+//   nest profile … · nest account …  — профили и аккаунты (profile.rs)
 //   nest bar                     — строка для polybar
 mod agents;
 mod bots;
@@ -12,6 +13,7 @@ mod inbox;
 mod limits;
 mod history;
 mod hook;
+mod profile;
 mod reg;
 mod review;
 mod state;
@@ -38,8 +40,9 @@ fn main() {
             Ok(()) => 0,
             Err(e) => { eprintln!("nest: {e}"); 1 }
         },
-        ["hook"] => { hook::run("claude"); 0 }
-        ["hook", kind] => { hook::run(kind); 0 }
+        ["hook"] => { hook::run("claude", ""); 0 }
+        ["hook", kind] => { hook::run(kind, ""); 0 }
+        ["hook", kind, "--account", acc] => { hook::run(kind, acc); 0 }
         ["bar"] => { bar(); 0 }
         ["ls"] => { ls(); 0 }
         ["setup"] => setup(false),
@@ -53,15 +56,21 @@ fn main() {
         ["kill", name] => { ws::forget(name); hook::bar_refresh(); 0 }
         ["new", name, rest @ ..] => new(name, rest),
         ["toggle"] => { toggle(); 0 }
-        ["statusline"] => { limits::statusline(); 0 }
+        ["statusline"] => { limits::statusline(""); 0 }
+        ["statusline", "--account", acc] => { limits::statusline(acc); 0 }
+        ["profile", "list"] | ["profiles"] => { profile_list(); 0 }
+        ["profile", "new", name, rest @ ..] => profile_set(name, rest, true),
+        ["profile", "set", name, rest @ ..] => profile_set(name, rest, false),
+        ["account", "list"] | ["accounts"] => { account_list(); 0 }
+        ["account", "add", name, rest @ ..] => account_add(name, rest),
+        ["account", "login", name] => account_login(name),
         ["quick", rest @ ..] => quick(rest),
         ["send", name, text @ ..] if !text.is_empty() => send(name, &text.join(" ")),
         ["wait", name] => wait(name, 3600),
         ["wait", name, "--timeout", t] => wait(name, t.parse().unwrap_or(3600)),
         ["last", name] => last(name),
         // боты
-        ["bot", "new", name] => bot_new(name, "claude"),
-        ["bot", "new", name, "--agent", a] => bot_new(name, a),
+        ["bot", "new", name, rest @ ..] => bot_new(name, rest),
         ["bot", "every", bot, when, task @ ..] if !task.is_empty() => match bots::every(bot, when, &task.join(" ")) {
             Ok(m) => { println!("{m}"); 0 }
             Err(e) => { eprintln!("nest: {e}"); 1 }
@@ -78,7 +87,8 @@ fn main() {
         },
         ["bot", "list"] | ["bots"] => {
             for w in reg::all().into_iter().filter(|w| w.bot) {
-                println!("{:<16} {:<8} задач: {}  {}", w.name, agents::Kind::parse(&w.agent).title(), bots::jobs(&w.name).len(), w.dir);
+                println!("{:<16} {:<10} {:<8} {:<12} задач: {}  {}", w.name, w.profile_name(), agents::Kind::parse(&w.agent).title(),
+                         w.account_name(), bots::jobs(&w.name).len(), w.dir);
             }
             0
         }
@@ -103,16 +113,29 @@ fn help() {
 
   nest                              экран: список, превью, управление
   nest toggle                       Win+O: показать экран / спрятать, если он уже в фокусе
-  nest quick [--agent codex] [папка] Win+C: агент сразу пространством nest, имя по времени
-  nest new <имя> [папка] [--wt] [--agent claude|codex|«команда»] [-- задача]
+  nest quick [--agent codex] [--profile П] [папка]
+                                    Win+C: агент сразу пространством nest, имя по времени
+  nest new <имя> [папка] [--wt] [--agent claude|codex|«команда»] [--profile П] [--account А] [-- задача]
                                     новое пространство: агент в tmux-сессии (по умолчанию Claude);
-                                    --wt — в отдельном git worktree (ветка nest/<имя>)
+                                    --wt — в отдельном git worktree (ветка nest/<имя>);
+                                    папка по умолчанию — папка проектов профиля
   nest open <имя>                   окно пространства (спящее — поднять и продолжить разговор)
   nest wake <имя>                   поднять спящее в фоне, не открывая окно
   nest sleep <имя>                  усыпить: агент закрыт, память свободна, разговор сохранён
   nest kill <имя>                   удалить из списка (папка и worktree остаются)
   nest ls                           список и статусы
-  nest setup [--remove]             подключить/убрать хуки статуса (Claude и Codex)
+  nest setup [--remove]             подключить/убрать хуки статуса (у каждого аккаунта Claude и Codex)
+
+профили (свои боты, проекты, пространства и git; работают все сразу) и аккаунты (логин агента):
+  nest profile list
+  nest profile new <имя> [--color green] [--projects папка] [--bots папка]
+                         [--git-name «Имя»] [--git-email почта] [--ssh-key ~/.ssh/ключ]
+  nest profile set <имя> …                те же ключи — поменять (git профиля: GIT_CONFIG_GLOBAL у
+                                          агентов nest, includeIf по папке проектов в ~/.gitconfig)
+  nest account list
+  nest account add <имя> [--agent codex] [--profile П]   папка аккаунта + хуки, затем вход
+  nest account login <имя>                войти заново (агент в папке аккаунта)
+  (профиль по умолчанию — {def}: ~/projects, ~/bots, аккаунты claude = ~/.claude, codex = ~/.codex)
 
 оркестрация (агент может раздавать задачи другим агентам):
   nest send <имя> <текст>           написать агенту пространства (как будто набрал в его окне)
@@ -121,24 +144,21 @@ fn help() {
   nest last <имя>                   последний ответ агента
 
 боты (папка ~/bots/<имя>: роль SOUL.md, память MEMORY.md, журнал, расписание):
-  nest bot new <имя> [--agent codex]      новый бот; в первом разговоре он спросит, чем заниматься
+  nest bot new <имя> [--agent codex] [--profile П] [--account А]
+                                          новый бот; в первом разговоре он спросит, чем заниматься
   nest bot every <бот> «когда» <задача>   по расписанию: «будни 09:00», «ежедневно 21:00», «каждый час»
   nest bot jobs <бот> · nest bot off <бот> <номер> · nest bot list
   nest run <бот> <номер|задача>            запустить сейчас без окна (ответ — в журнал и «Нужно тебе»)
-  nest inbox                               сообщения ботов («Нужно тебе»)");
+  nest inbox                               сообщения ботов («Нужно тебе»)", def = profile::DEFAULT);
 }
 
 /// Win+C: агент сразу как пространство nest (переживёт перезагрузку, есть история и ревью).
 /// Имя — по времени: claude-0312-1650; переименовать — `r` в экране.
-///   nest quick [--agent codex] [папка]   (папка по умолчанию ~/projects)
+///   nest quick [--agent codex] [--profile П] [папка]   (папка по умолчанию — проекты профиля)
 fn quick(rest: &[&str]) -> i32 {
-    let mut agent = "claude".to_string();
-    let mut dir = "~/projects".to_string();
-    let mut i = 0;
-    while i < rest.len() {
-        if rest[i] == "--agent" && i + 1 < rest.len() { agent = rest[i + 1].to_string(); i += 1; } else { dir = rest[i].to_string(); }
-        i += 1;
-    }
+    let o = Opts::parse(rest);
+    let agent = o.agent.clone();
+    let dir = o.dir.clone();
     let kind = agents::Kind::parse(&agent);
     let stamp = String::from_utf8_lossy(&std::process::Command::new("date").arg("+%d%m-%H%M").output()
         .map(|o| o.stdout).unwrap_or_default()).trim().to_string();
@@ -149,14 +169,15 @@ fn quick(rest: &[&str]) -> i32 {
         name = format!("{base}-{n}");
         n += 1;
     }
-    match ws::create(&name, &dir, false, "", &kind) {
+    match ws::create(&name, &dir, false, "", &kind, &o.profile, &o.account) {
         Ok(_) => { ws::open(&name); 0 }
         Err(e) => { util::fire("notify-send", &["-a", "nest", "nest", &e]); eprintln!("nest: {e}"); 1 }
     }
 }
 
-fn bot_new(name: &str, agent: &str) -> i32 {
-    match bots::create(name, &agents::Kind::parse(agent)) {
+fn bot_new(name: &str, rest: &[&str]) -> i32 {
+    let o = Opts::parse(rest);
+    match bots::create(name, &agents::Kind::parse(&o.agent), &o.profile, &o.account) {
         Ok(dir) => { println!("бот «{name}» создан: {}\nпоговорить: nest open {name}", dir.display()); 0 }
         Err(e) => { eprintln!("nest: {e}"); 1 }
     }
@@ -232,22 +253,34 @@ fn toggle() {
     }
 }
 
-fn new(name: &str, rest: &[&str]) -> i32 {
-    let mut dir = "~/projects".to_string();
-    let mut wt = false;
-    let mut prompt = String::new();
-    let mut agent = "claude".to_string();
-    let mut i = 0;
-    while i < rest.len() {
-        match rest[i] {
-            "--wt" | "--worktree" => wt = true,
-            "--agent" if i + 1 < rest.len() => { agent = rest[i + 1].to_string(); i += 1; }
-            "--" => { prompt = rest[i + 1..].join(" "); break; }
-            d => dir = d.to_string(),
+/// Общие ключи команд: папка, --wt, --agent, --profile, --account, -- задача.
+/// Профиль по умолчанию — того агента, который вызвал nest (NEST_PROFILE), иначе deellay.
+struct Opts { dir: String, wt: bool, prompt: String, agent: String, profile: String, account: String }
+
+impl Opts {
+    fn parse(rest: &[&str]) -> Opts {
+        let mut o = Opts { dir: String::new(), wt: false, prompt: String::new(), agent: "claude".into(),
+                           profile: profile::current(), account: String::new() };
+        let mut i = 0;
+        while i < rest.len() {
+            let next = rest.get(i + 1).map(|s| s.to_string());
+            match (rest[i], next) {
+                ("--wt" | "--worktree", _) => o.wt = true,
+                ("--agent", Some(v)) => { o.agent = v; i += 1; }
+                ("--profile", Some(v)) => { o.profile = v; i += 1; }
+                ("--account", Some(v)) => { o.account = v; i += 1; }
+                ("--", _) => { o.prompt = rest[i + 1..].join(" "); break; }
+                (d, _) => o.dir = d.to_string(),
+            }
+            i += 1;
         }
-        i += 1;
+        o
     }
-    match ws::create(name, &dir, wt, &prompt, &agents::Kind::parse(&agent)) {
+}
+
+fn new(name: &str, rest: &[&str]) -> i32 {
+    let o = Opts::parse(rest);
+    match ws::create(name, &o.dir, o.wt, &o.prompt, &agents::Kind::parse(&o.agent), &o.profile, &o.account) {
         Ok(path) => { println!("«{name}» создано: {path}\nоткрыть: nest open {name}"); 0 }
         Err(e) => { eprintln!("nest: {e}"); 1 }
     }
@@ -260,13 +293,14 @@ fn ls() {
         let a = agents.iter().find(|a| a.ws.as_deref() == Some(s.name.as_str()));
         let st = a.map(|a| a.state.label()).unwrap_or("оболочка");
         let since = a.map(|a| a.since).unwrap_or(s.created);
-        println!("{:<20} {:<10} {:>4}  {}", s.name, st, age(since), clip(&s.path, 60));
+        let prof = reg::load(&s.name).map(|w| w.profile_name()).unwrap_or_else(|| profile::DEFAULT.into());
+        println!("{:<20} {:<10} {:<10} {:>4}  {}", s.name, clip(&prof, 10), st, age(since), clip(&s.path, 60));
     }
     for w in reg::all().iter().filter(|w| !sessions.iter().any(|s| s.name == w.name)) {
-        println!("{:<20} {:<10} {:>4}  {}", w.name, "спит", age(w.touched.max(w.created)), clip(&w.dir, 60));
+        println!("{:<20} {:<10} {:<10} {:>4}  {}", w.name, clip(&w.profile_name(), 10), "спит", age(w.touched.max(w.created)), clip(&w.dir, 60));
     }
     for a in agents.iter().filter(|a| a.ws.as_ref().map(|w| !sessions.iter().any(|s| &s.name == w)).unwrap_or(true)) {
-        println!("{:<20} {:<10} {:>4}  {} (обычный терминал)", clip(&a.name(), 20), a.state.label(), age(a.since), clip(&a.cwd, 60));
+        println!("{:<20} {:<10} {:<10} {:>4}  {} (обычный терминал)", clip(&a.name(), 20), clip(&a.profile(), 10), a.state.label(), age(a.since), clip(&a.cwd, 60));
     }
 }
 
@@ -295,42 +329,166 @@ fn bar() {
     println!("{}", out.trim_start());
 }
 
-/// Хуки статуса в ~/.claude/settings.json. Наши записи узнаём по «nest hook» в команде;
-/// повторный запуск заменяет их (путь мог поменяться), чужие хуки не трогает.
+/// Хуки статуса в settings.json (Claude) и hooks.json (Codex) каждого аккаунта. Наши записи узнаём
+/// по «nest hook» в команде; повторный запуск заменяет их (путь мог поменяться), чужие не трогает.
 fn setup(remove: bool) -> i32 {
-    let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "nest".into());
-    let mut code = setup_file(&home().join(".claude/settings.json"), &HOOK_EVENTS, &format!("{exe} hook"), 5, remove);
-    claude_statusline(&exe, remove);
-    // Codex: только если он установлен (иначе не создаём ~/.codex). При первом запуске Codex
-    // сам попросит просмотреть и одобрить новые хуки — это его защита, обходить её не будем.
-    let codex_home = home().join(".codex");
-    let codex_bin = std::env::var("PATH").unwrap_or_default().split(':')
-        .any(|d| std::path::Path::new(d).join("codex").is_file());
-    if codex_bin || codex_home.is_dir() {
-        // 3 с: больше Codex не даёт для SessionEnd и предупреждает при каждом запуске
-        code |= setup_file(&codex_home.join("hooks.json"), &CODEX_EVENTS, &format!("{exe} hook codex"), 3, remove);
+    let mut code = 0;
+    for acc in profile::accounts() {
+        code |= setup_account(&acc, remove);
     }
     code
+}
+
+/// Хуки (и строку статуса Claude) одного аккаунта. У стандартных (~/.claude, ~/.codex) команда
+/// прежняя, без --account — уже подключённые хуки остаются как были.
+fn setup_account(acc: &profile::Account, remove: bool) -> i32 {
+    let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "nest".into());
+    let flag = if acc.dir.is_some() { format!(" --account {}", acc.name) } else { String::new() };
+    let conf = acc.config_dir();
+    if acc.agent == "claude" {
+        let settings = conf.join("settings.json");
+        let code = setup_file(&settings, &HOOK_EVENTS, &format!("{exe} hook claude{flag}"), 5, remove);
+        claude_statusline(&settings, &format!("{exe} statusline{flag}"), remove);
+        return code;
+    }
+    // Codex: стандартный — только если он установлен (иначе не создаём ~/.codex). При первом запуске
+    // Codex сам попросит просмотреть и одобрить новые хуки — это его защита, обходить её не будем.
+    let codex_bin = std::env::var("PATH").unwrap_or_default().split(':')
+        .any(|d| std::path::Path::new(d).join("codex").is_file());
+    if codex_bin || conf.is_dir() {
+        // 3 с: больше Codex не даёт для SessionEnd и предупреждает при каждом запуске
+        return setup_file(&conf.join("hooks.json"), &CODEX_EVENTS, &format!("{exe} hook codex{flag}"), 3, remove);
+    }
+    0
 }
 
 /// Строка статуса Claude Code = `nest statusline`: только через неё Claude отдаёт лимиты подписки
 /// (5 часов / неделя). Свою строку статуса владельца не трогаем — ставим, только если её нет
 /// или она уже наша (тогда обновляем путь); `--remove` убирает только нашу.
-fn claude_statusline(exe: &str, remove: bool) {
-    let path = home().join(".claude/settings.json");
-    let Ok(text) = std::fs::read_to_string(&path) else { return };
+fn claude_statusline(path: &std::path::Path, command: &str, remove: bool) {
+    let Ok(text) = std::fs::read_to_string(path) else { return };
     let Ok(mut v) = serde_json::from_str::<Value>(&text) else { return };
     let ours = v["statusLine"]["command"].as_str().map(|c| c.contains("nest statusline")).unwrap_or(false);
     let free = v.get("statusLine").map(Value::is_null).unwrap_or(true);
     if remove {
         if ours { if let Some(o) = v.as_object_mut() { o.remove("statusLine"); } } else { return; }
     } else if ours || free {
-        v["statusLine"] = json!({ "type": "command", "command": format!("{exe} statusline"), "padding": 0 });
+        v["statusLine"] = json!({ "type": "command", "command": command, "padding": 0 });
     } else {
-        println!("у Claude уже своя строка статуса — лимиты Claude на дашборде не появятся (её не трогаю)");
+        println!("у Claude ({}) уже своя строка статуса — лимиты этого аккаунта на дашборде не появятся (её не трогаю)", path.display());
         return;
     }
-    let _ = std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap() + "\n");
+    let _ = std::fs::write(path, serde_json::to_string_pretty(&v).unwrap() + "\n");
+}
+
+// ---------- профили и аккаунты ----------
+
+fn profile_list() {
+    let accs = profile::accounts();
+    for p in profile::all() {
+        let mine: Vec<String> = accs.iter().filter(|a| a.profile == p.name)
+            .map(|a| format!("{} ({})", a.name, agents::Kind::parse(&a.agent).title())).collect();
+        let git = if p.git_email.is_empty() && p.ssh_key.is_empty() { "git общий".to_string() }
+                  else { format!("git {} {}", p.git_email, p.ssh_key) };
+        println!("{:<12} {:<8} проекты {}  боты {}  {}\n             аккаунты: {}", p.name, p.color, p.projects, p.bots, git,
+                 if mine.is_empty() { "—".into() } else { mine.join(", ") });
+    }
+}
+
+/// nest profile new|set <имя> [--color c] [--projects d] [--bots d] [--git-name n] [--git-email e] [--ssh-key k]
+fn profile_set(name: &str, rest: &[&str], create: bool) -> i32 {
+    if !ws::valid_name(name) {
+        eprintln!("nest: имя профиля — буквы, цифры, «-» и «_»");
+        return 1;
+    }
+    if create && profile::exists(name) && name != profile::DEFAULT {
+        eprintln!("nest: профиль «{name}» уже есть (поменять: nest profile set {name} …)");
+        return 1;
+    }
+    if !create && !profile::exists(name) {
+        eprintln!("nest: нет профиля «{name}» (nest profile new {name})");
+        return 1;
+    }
+    let mut p = profile::get(name);
+    if create && name != profile::DEFAULT {
+        let n = profile::all().len();
+        p.color = profile::COLORS[n % profile::COLORS.len()].into();
+    }
+    let mut i = 0;
+    while i + 1 < rest.len() {
+        let v = rest[i + 1].to_string();
+        match rest[i] {
+            "--color" => p.color = v,
+            "--projects" => p.projects = v,
+            "--bots" => p.bots = v,
+            "--git-name" => p.git_name = v,
+            "--git-email" => p.git_email = v,
+            "--ssh-key" => p.ssh_key = v,
+            k => { eprintln!("nest: не знаю ключ {k}"); return 2; }
+        }
+        i += 2;
+    }
+    if i < rest.len() {
+        eprintln!("nest: у {} нет значения", rest[i]);
+        return 2;
+    }
+    if !p.ssh_key.is_empty() && !util::expand(&p.ssh_key).is_file() {
+        println!("внимание: ключа {} пока нет — создай его сам (ssh-keygen -t ed25519 -f {})", p.ssh_key, p.ssh_key);
+    }
+    for d in [&p.projects, &p.bots] {
+        let _ = std::fs::create_dir_all(util::expand(d));
+    }
+    match profile::save(&p) {
+        Ok(()) => {
+            println!("профиль «{name}»: проекты {}, боты {}", p.projects, p.bots);
+            if create && profile::accounts().iter().all(|a| a.profile != name) {
+                println!("аккаунта у него пока нет: nest account add {name}-claude --profile {name}");
+            }
+            0
+        }
+        Err(e) => { eprintln!("nest: {e}"); 1 }
+    }
+}
+
+fn account_list() {
+    for a in profile::accounts() {
+        let logged = match (a.agent.as_str(), &a.dir) {
+            ("claude", _) => a.config_dir().join(".credentials.json").is_file(),
+            (_, _) => a.config_dir().join("auth.json").is_file(),
+        };
+        let dir = a.config_dir().to_string_lossy().replace(&home().to_string_lossy().to_string(), "~");
+        println!("{:<16} {:<7} профиль {:<12} {}{}", a.name, agents::Kind::parse(&a.agent).title(), a.profile, dir,
+                 if logged { "" } else { "  (вход не выполнен?)" });
+    }
+}
+
+/// nest account add <имя> [--agent codex] [--profile П]: папка аккаунта, хуки и строка статуса в ней,
+/// потом вход — агент запускается прямо здесь, в папке аккаунта (логин и пароль вводит владелец).
+fn account_add(name: &str, rest: &[&str]) -> i32 {
+    let o = Opts::parse(rest);
+    let kind = agents::Kind::parse(&o.agent);
+    let acc = match profile::add_account(name, &kind, &o.profile) {
+        Ok(a) => a,
+        Err(e) => { eprintln!("nest: {e}"); return 1; }
+    };
+    setup_account(&acc, false);
+    println!("аккаунт «{name}» ({}) профиля «{}»: {}", kind.title(), acc.profile, acc.config_dir().display());
+    account_login(name)
+}
+
+fn account_login(name: &str) -> i32 {
+    let Some(acc) = profile::account(name) else { eprintln!("nest: нет аккаунта «{name}»"); return 1; };
+    let (bin, args): (&str, &[&str]) = if acc.agent == "codex" { ("codex", &["login"]) } else { ("claude", &[]) };
+    println!("вход: {bin} в папке аккаунта (Claude спросит тему и предложит войти); когда войдёшь — выйди (Claude: /exit)");
+    let st = std::process::Command::new(bin).args(args)
+        .current_dir(util::expand(&profile::get(&acc.profile).projects))
+        .envs(acc.env())
+        .status();
+    match st {
+        Ok(s) if s.success() => 0,
+        Ok(_) => 1,
+        Err(e) => { eprintln!("nest: {bin}: {e}"); 1 }
+    }
 }
 
 /// Хуки nest в одном файле настроек агента (у Claude и Codex формат одинаковый:

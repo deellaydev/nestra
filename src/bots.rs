@@ -1,5 +1,5 @@
 // Боты: постоянные помощники с ролью, памятью и расписанием (как боты Orca, но без демона).
-// Бот = папка ~/bots/<имя>/ + пространство nest (с пометкой bot) — окно, статусы, история, сон
+// Бот = папка <боты профиля>/<имя>/ (у deellay — ~/bots) + пространство nest (с пометкой bot) — окно, статусы, история, сон
 // работают как у любого пространства.
 //   SOUL.md   — кто он и что ему нельзя (пишет владелец или бот в первом разговоре)
 //   MEMORY.md — память: строка = факт с датой; подробности — memory/<тема>.md
@@ -10,14 +10,15 @@
 // Папка — git-репозиторий: каждое изменение памяти видно и откатывается.
 use crate::agents::Kind;
 use crate::reg::{self, Ws};
-use crate::util::{clip, fire, home, now, trust};
+use crate::util::{clip, expand, fire, home, now, trust};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-pub fn bots_dir() -> PathBuf {
-    home().join("bots")
+/// Папка ботов профиля.
+pub fn bots_dir(profile: &str) -> PathBuf {
+    expand(&crate::profile::get(profile).bots)
 }
 
 const STARTER_SOUL: &str = "Опиши здесь, для чего этот бот, как он работает и чего ему нельзя.";
@@ -69,14 +70,19 @@ fn git(dir: &PathBuf, args: &[&str]) {
 }
 
 /// Новый бот: папка с заготовками, git, пространство nest. Возвращает папку.
-pub fn create(name: &str, kind: &Kind) -> Result<PathBuf, String> {
+/// Бот — в папке ботов профиля, агент — от аккаунта профиля (account пусто — подходящий).
+pub fn create(name: &str, kind: &Kind, profile: &str, account: &str) -> Result<PathBuf, String> {
+    if !crate::profile::exists(profile) {
+        return Err(format!("нет профиля «{profile}»"));
+    }
+    let acc = crate::profile::pick(profile, kind, account)?.ok_or("бот — только Claude или Codex")?;
     if !crate::ws::valid_name(name) {
         return Err("имя бота: буквы, цифры, «-» и «_»".into());
     }
     if reg::load(name).is_some() || crate::tmux::exists(name) {
         return Err(format!("«{name}» уже есть"));
     }
-    let dir = bots_dir().join(name);
+    let dir = bots_dir(profile).join(name);
     for sub in ["memory", "journal", "jobs", ".claude"] {
         fs::create_dir_all(dir.join(sub)).map_err(|e| e.to_string())?;
     }
@@ -97,12 +103,14 @@ pub fn create(name: &str, kind: &Kind) -> Result<PathBuf, String> {
     }
     let d = dir.to_string_lossy().into_owned();
     // папку и её .claude/settings.json создал сам nest, разрешения в них урезанные
-    trust(&d);
-    reg::save(&Ws { name: name.into(), dir: d.clone(), created: now(), agent: kind.key(), session: String::new(),
-                    task: String::new(), touched: now(), title: String::new(), bot: true });
+    trust(&d, &acc);
+    let w = Ws { name: name.into(), dir: d.clone(), created: now(), agent: kind.key(), session: String::new(),
+                 task: String::new(), touched: now(), title: String::new(), bot: true,
+                 profile: profile.into(), account: acc.name.clone() };
+    reg::save(&w);
     // первый разговор: бот здоровается и спрашивает, чем будет заниматься (см. AGENTS.md)
     let cmd = format!("{}; exec bash", kind.start("Ты только что создан. Поздоровайся и спроси, чем будешь заниматься."));
-    crate::tmux::new_session(name, &d, &cmd)?;
+    crate::tmux::new_session(name, &d, &cmd, &w.env())?;
     Ok(dir)
 }
 
@@ -216,10 +224,13 @@ pub fn run(bot: &str, job: &str) -> Result<(), String> {
     let stamp = String::from_utf8_lossy(&Command::new("date").arg("+%F %H:%M").output().map(|o| o.stdout).unwrap_or_default()).trim().to_string();
     let prompt = format!("[Плановый запуск, {stamp}] Задача: {task}\nОтветь коротко: что нашёл и что нужно от владельца. Если сказать нечего — ровно [тихо].");
     let kind = Kind::parse(&w.agent);
+    // от аккаунта своего профиля (его логин и лимиты), с git профиля
+    let env = w.env();
     let out = match kind {
-        Kind::Claude => Command::new("claude").args(["-p", &prompt, "--output-format", "text"]).current_dir(&w.dir).output(),
+        Kind::Claude => Command::new("claude").args(["-p", &prompt, "--output-format", "text"]).current_dir(&w.dir)
+            .envs(env.iter().map(|(k, v)| (k, v))).output(),
         Kind::Codex => Command::new("codex").args(["exec", "--no-daemon", "--sandbox", "read-only", "--skip-git-repo-check", &prompt])
-            .current_dir(&w.dir).output(),
+            .current_dir(&w.dir).envs(env.iter().map(|(k, v)| (k, v))).output(),
         Kind::Cmd(_) => return Err("плановые запуски — только для Claude и Codex".into()),
     }.map_err(|e| e.to_string())?;
     let mut answer = String::from_utf8_lossy(&out.stdout).trim().to_string();

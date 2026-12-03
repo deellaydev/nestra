@@ -4,8 +4,10 @@
 //            rate_limits.five_hour / seven_day {used_percentage, resets_at}
 //   Codex  — его история: события token_count → rate_limits.primary/secondary
 //            {used_percent, window_minutes, resets_at} (пишет хук nest на Stop)
-// Файл ~/.local/state/nest/limits — строки «агент⇥окно⇥процент⇥сброс⇥обновлено»: его читает
-// дашборд (conky/Lua), поэтому формат простой, без JSON.
+// Лимиты — у каждого аккаунта свои. Файл ~/.local/state/nest/limits — строки
+// «профиль⇥аккаунт⇥агент⇥окно⇥процент⇥сброс⇥обновлено»: его читает дашборд (conky/Lua), поэтому
+// формат простой, без JSON. Строки прежнего вида «агент⇥окно⇥…» (до профилей) заменяются при
+// первом обновлении стандартного аккаунта.
 use crate::util::{now, state_dir};
 use serde_json::Value;
 use std::fs;
@@ -20,15 +22,21 @@ fn path() -> std::path::PathBuf {
     state_dir().join("limits")
 }
 
-/// Заменить строки одного агента (остальных не трогаем).
-fn save(agent: &str, wins: &[Window]) {
+/// Заменить строки одного аккаунта (остальных не трогаем).
+fn save(agent: &str, account: &str, wins: &[Window]) {
     if wins.is_empty() {
         return;
     }
+    let profile = crate::profile::account(account).map(|a| a.profile).unwrap_or_else(|| crate::profile::DEFAULT.into());
+    let default = crate::profile::default_for(agent) == account;
     let old = fs::read_to_string(path()).unwrap_or_default();
-    let mut out: Vec<String> = old.lines().filter(|l| !l.starts_with(&format!("{agent}\t"))).map(str::to_string).collect();
+    let mut out: Vec<String> = old.lines().filter(|l| {
+        let f: Vec<&str> = l.split('\t').collect();
+        let mine = (f.len() == 7 && f[1] == account) || (f.len() == 5 && default && f[0] == agent);
+        !mine
+    }).map(str::to_string).collect();
     for w in wins {
-        out.push(format!("{agent}\t{}\t{:.1}\t{}\t{}", w.name, w.used, w.resets, now()));
+        out.push(format!("{profile}\t{account}\t{agent}\t{}\t{:.1}\t{}\t{}", w.name, w.used, w.resets, now()));
     }
     let _ = fs::create_dir_all(state_dir());
     let tmp = path().with_extension("tmp");
@@ -47,7 +55,7 @@ fn window_name(minutes: u64) -> String {
 }
 
 /// Claude: из JSON строки статуса.
-pub fn from_claude_status(v: &Value) {
+pub fn from_claude_status(v: &Value, account: &str) {
     let mut wins = Vec::new();
     for (key, name) in [("five_hour", "5 часов"), ("seven_day", "неделя")] {
         let w = &v["rate_limits"][key];
@@ -55,11 +63,11 @@ pub fn from_claude_status(v: &Value) {
             wins.push(Window { name: name.into(), used, resets });
         }
     }
-    save("claude", &wins);
+    save("claude", account, &wins);
 }
 
 /// Codex: последние rate_limits из файла его разговора (читаем с конца — нужен самый свежий).
-pub fn from_codex_transcript(path: &str) {
+pub fn from_codex_transcript(path: &str, account: &str) {
     let Ok(text) = fs::read_to_string(path) else { return };
     let Some(v) = text.lines().rev().filter(|l| l.contains("\"rate_limits\""))
         .find_map(|l| serde_json::from_str::<Value>(l).ok()) else { return };
@@ -72,16 +80,16 @@ pub fn from_codex_transcript(path: &str) {
         }
     }
     wins.sort_by_key(|w| w.resets); // короткое окно — первым
-    save("codex", &wins);
+    save("codex", account, &wins);
 }
 
-/// Строка статуса Claude Code (`statusLine` в ~/.claude/settings.json): запоминает лимиты и
+/// Строка статуса Claude Code (`statusLine` в settings.json аккаунта): запоминает лимиты и
 /// печатает короткую строку внизу окна Claude: модель · контекст · лимиты. Должна быть быстрой.
-pub fn statusline() {
+pub fn statusline(account: &str) {
     let mut input = String::new();
     let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
     let Ok(v) = serde_json::from_str::<Value>(&input) else { return };
-    from_claude_status(&v);
+    from_claude_status(&v, if account.is_empty() { "claude" } else { account });
     let mut parts = Vec::new();
     if let Some(m) = v.pointer("/model/display_name").and_then(Value::as_str) {
         parts.push(m.to_string());

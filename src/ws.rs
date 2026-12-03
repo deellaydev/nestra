@@ -42,7 +42,14 @@ use crate::agents::{sh_quote, Kind};
 /// Создать пространство: tmux-сессия, в ней агент (Claude через ccs, Codex через cxs — с лимитом
 /// памяти, или своя команда); после выхода агента остаётся обычный bash в той же папке.
 /// prompt — первое сообщение агенту (для своей команды — не нужен).
-pub fn create(name: &str, dir: &str, use_worktree: bool, prompt: &str, kind: &Kind) -> Result<String, String> {
+/// profile — чьё пространство; account — аккаунт агента (пусто — подходящий из профиля);
+/// dir пусто — папка проектов профиля.
+pub fn create(name: &str, dir: &str, use_worktree: bool, prompt: &str, kind: &Kind, profile: &str, account: &str) -> Result<String, String> {
+    if !crate::profile::exists(profile) {
+        return Err(format!("нет профиля «{profile}»"));
+    }
+    let acc = crate::profile::pick(profile, kind, account)?;
+    let dir = if dir.trim().is_empty() { crate::profile::get(profile).projects } else { dir.to_string() };
     if !valid_name(name) {
         return Err("имя: буквы, цифры, «-» и «_», до 40 символов".into());
     }
@@ -67,13 +74,14 @@ pub fn create(name: &str, dir: &str, use_worktree: bool, prompt: &str, kind: &Ki
     } else {
         String::new()
     };
-    // папку (и новый worktree) Claude должен знать как доверенную — иначе воркер стоит на вопросе
-    if matches!(kind, Kind::Claude) { trust(&dir); }
+    // папку (и новый worktree) Claude аккаунта должен знать как доверенную — иначе воркер стоит на вопросе
+    if let Some(a) = &acc { trust(&dir, a); }
     let cmd = format!("{setup}{}; exec bash", kind.start(prompt));
-    tmux::new_session(name, &dir, &cmd)?;
+    tmux::new_session(name, &dir, &cmd, &crate::profile::env(profile, acc.as_ref()))?;
     let task = if matches!(kind, Kind::Cmd(_)) { String::new() } else { prompt.trim().to_string() };
     reg::save(&Ws { name: name.into(), dir: dir.clone(), created: now(), agent: kind.key(), session: String::new(),
-                    task, touched: now(), title: String::new(), bot: false });
+                    task, touched: now(), title: String::new(), bot: false, profile: profile.into(),
+                    account: acc.map(|a| a.name).unwrap_or_default() });
     Ok(dir)
 }
 
@@ -91,7 +99,11 @@ pub fn wake(name: &str) -> Result<(), String> {
         return Err(format!("папки {} больше нет", w.dir));
     }
     let kind = Kind::parse(&w.agent);
-    if matches!(kind, Kind::Claude) { trust(&w.dir); } // пространства, созданные до этой правки
+    let acc = w.account();
+    if kind.has_hooks() && acc.is_none() {
+        return Err(format!("аккаунта «{}» больше нет (nest account list)", w.account_name()));
+    }
+    if let Some(a) = &acc { trust(&w.dir, a); } // пространства, созданные до этой правки
     let cmd = match kind.resume(&w.session) {
         // большая история грузится заметно долго — сразу сказать, что происходит
         Some(resume) => format!("printf '\\n  Поднимаю разговор «%s»… большая история загружается несколько секунд.\\n' {}; \
@@ -99,7 +111,7 @@ pub fn wake(name: &str) -> Result<(), String> {
         // разговор неизвестен (агент так и не ответил) или своя команда — запустить заново
         None => format!("{}; exec bash", kind.start("")),
     };
-    tmux::new_session(name, &w.dir, &cmd)
+    tmux::new_session(name, &w.dir, &cmd, &w.env())
 }
 
 /// Взять под nest агента из обычного терминала: записать его разговор в реестр.
@@ -117,14 +129,17 @@ pub fn adopt(a: &crate::state::Agent) -> Result<String, String> {
         name = format!("{base}-{i}");
         i += 1;
     }
+    let account = a.account_name();
+    let profile = crate::profile::account(&account).map(|x| x.profile).unwrap_or_default();
     reg::save(&Ws { name: name.clone(), dir: a.cwd.clone(), created: now(), agent: a.kind.clone(), session: a.session.clone(),
-                    task: a.task.clone(), touched: now(), title: String::new(), bot: false });
+                    task: a.task.clone(), touched: now(), title: String::new(), bot: false, profile, account });
     Ok(name)
 }
 
 /// Открыть прошлый разговор из истории в новом пространстве «<имя>-<начало id>» — текущее
 /// пространство не трогаем. Если такое уже есть (открывали раньше) — просто открыть его.
-pub fn open_past(base: &str, kind: &Kind, dir: &str, session: &str) -> Result<String, String> {
+/// Профиль и аккаунт — те же, что у пространства, из которого открыли историю.
+pub fn open_past(base: &str, kind: &Kind, dir: &str, session: &str, profile: &str, account: &str) -> Result<String, String> {
     if let Some(w) = reg::all().into_iter().find(|w| w.session == session) {
         open(&w.name);
         return Ok(w.name);
@@ -135,7 +150,8 @@ pub fn open_past(base: &str, kind: &Kind, dir: &str, session: &str) -> Result<St
         return Err(format!("не получилось имя «{name}»"));
     }
     reg::save(&Ws { name: name.clone(), dir: dir.to_string(), created: now(), agent: kind.key(),
-                    session: session.to_string(), task: String::new(), touched: now(), title: String::new(), bot: false });
+                    session: session.to_string(), task: String::new(), touched: now(), title: String::new(), bot: false,
+                    profile: profile.into(), account: account.into() });
     open(&name);
     Ok(name)
 }

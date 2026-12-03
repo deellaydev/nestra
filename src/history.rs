@@ -1,12 +1,13 @@
 // История разговоров агента в папке: список прошлых сессий, чтобы открыть любую (`h` в экране).
 // Читаем только начало каждого файла — до первого запроса пользователя, — так что даже история
 // в десятки мегабайт открывается мгновенно.
+// Папки — аккаунта (у стандартного ~/.claude и ~/.codex).
 //   Claude: ~/.claude/projects/<путь, где всё кроме букв и цифр → «-»>/<id>.jsonl,
 //           запрос — строка {"type":"user","message":{"content": "…" | [{"type":"text","text":"…"}]}}
 //   Codex:  ~/.codex/sessions/ГГГГ/ММ/ДД/rollout-…-<id>.jsonl, первая строка session_meta
 //           (payload.id, payload.cwd), запрос — response_item role=user, content[].text
 use crate::agents::Kind;
-use crate::util::home;
+use crate::profile::Account;
 use serde_json::Value;
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -21,10 +22,11 @@ pub struct Item {
 
 const SCAN_LINES: usize = 400;
 
-pub fn list(kind: &Kind, dir: &str) -> Vec<Item> {
+pub fn list(kind: &Kind, dir: &str, acc: Option<&Account>) -> Vec<Item> {
+    let Some(acc) = acc else { return vec![] };
     let mut out = match kind {
-        Kind::Claude => claude(dir),
-        Kind::Codex => codex(dir),
+        Kind::Claude => claude(dir, &acc.config_dir()),
+        Kind::Codex => codex(dir, &acc.config_dir()),
         Kind::Cmd(_) => vec![],
     };
     out.sort_by_key(|i| std::cmp::Reverse(i.when));
@@ -54,9 +56,9 @@ fn text_of(content: &Value) -> Option<String> {
     }
 }
 
-fn claude(dir: &str) -> Vec<Item> {
+fn claude(dir: &str, conf: &Path) -> Vec<Item> {
     let key: String = dir.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-    let Ok(rd) = fs::read_dir(home().join(".claude/projects").join(key)) else { return vec![] };
+    let Ok(rd) = fs::read_dir(conf.join("projects").join(key)) else { return vec![] };
     rd.flatten()
         .map(|e| e.path())
         .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("jsonl"))
@@ -74,10 +76,10 @@ fn claude(dir: &str) -> Vec<Item> {
         .collect()
 }
 
-fn codex(dir: &str) -> Vec<Item> {
+fn codex(dir: &str, conf: &Path) -> Vec<Item> {
     // свежие файлы — последние по дате папки; смотрим не больше 300, этого хватает с запасом
     let mut files: Vec<PathBuf> = Vec::new();
-    walk(&home().join(".codex/sessions"), &mut files, 0);
+    walk(&conf.join("sessions"), &mut files, 0);
     files.sort();
     files.reverse();
     files.truncate(300);

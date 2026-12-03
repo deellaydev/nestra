@@ -17,6 +17,12 @@ pub fn state_dir() -> PathBuf {
     base.join("nest")
 }
 
+/// ~/.local/share/nest — реестр пространств, «Нужно тебе», профили, аккаунты
+pub fn data_dir() -> PathBuf {
+    let base = std::env::var("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|_| home().join(".local/share"));
+    base.join("nest")
+}
+
 pub fn agents_dir() -> PathBuf {
     state_dir().join("agents")
 }
@@ -125,14 +131,15 @@ pub fn clip(s: &str, n: usize) -> String {
     }
 }
 
-/// Отметить папку доверенной для Claude Code в ~/.claude.json (как claude-term делает с ~/projects),
+/// Отметить папку доверенной для Claude Code в .claude.json аккаунта (стандартный — ~/.claude.json) (как claude-term делает с ~/projects),
 /// иначе агент в окне tmux стоит на вопросе «Do you trust the files in this folder?», а nest видит
 /// просто «оболочку». Только эта папка, не родительские. Папку выбрал сам владелец (или её создал nest:
 /// бот, worktree его же репозитория). Битый или отсутствующий ~/.claude.json не трогаем — тогда
 /// Claude просто спросит сам.
-pub fn trust(dir: &str) {
+pub fn trust(dir: &str, acc: &crate::profile::Account) {
     use serde_json::{json, Value};
-    let path = home().join(".claude.json");
+    if acc.agent != "claude" { return; }
+    let path = acc.claude_json();
     let Ok(text) = fs::read_to_string(&path) else { return };
     let Ok(mut v) = serde_json::from_str::<Value>(&text) else { return };
     if v["projects"][dir]["hasTrustDialogAccepted"] == json!(true) { return; }

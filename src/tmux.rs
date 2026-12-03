@@ -74,11 +74,18 @@ pub fn attached(name: &str) -> bool {
     sessions().iter().any(|s| s.name == name && s.attached)
 }
 
-/// Новая сессия: в папке dir выполняется shell-команда cmd; NEST_WS=<имя> видят claude и хуки.
-pub fn new_session(name: &str, dir: &str, cmd: &str) -> Result<(), String> {
-    let env = format!("NEST_WS={name}");
-    let out = tmux(&["new-session", "-d", "-s", name, "-c", dir, "-e", &env, "-x", "200", "-y", "50", cmd])
-        .ok_or("tmux не запускается")?;
+/// Новая сессия: в папке dir выполняется shell-команда cmd; NEST_WS=<имя> видят claude и хуки,
+/// env — окружение профиля и аккаунта (CLAUDE_CONFIG_DIR / CODEX_HOME, GIT_CONFIG_GLOBAL…).
+pub fn new_session(name: &str, dir: &str, cmd: &str, env: &[(String, String)]) -> Result<(), String> {
+    let mut args: Vec<String> = ["new-session", "-d", "-s", name, "-c", dir, "-e"].map(String::from).to_vec();
+    args.push(format!("NEST_WS={name}"));
+    for (k, v) in env {
+        args.push("-e".into());
+        args.push(format!("{k}={v}"));
+    }
+    args.extend(["-x", "200", "-y", "50", cmd].map(String::from));
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = tmux(&a).ok_or("tmux не запускается")?;
     if out.status.success() {
         Ok(())
     } else {

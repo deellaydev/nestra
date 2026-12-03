@@ -51,6 +51,7 @@ pub struct Agent {
     pub task: String, // последний запрос пользователя
     pub msg: String,  // что ждёт / последний ответ
     pub nid: u32,     // номер уведомления «ждёт тебя» — закрыть, когда ожидание снято
+    pub account: String, // аккаунт (его хук прислал событие); пусто — стандартный
 }
 
 impl Agent {
@@ -60,6 +61,13 @@ impl Agent {
             && fs::read_to_string(format!("/proc/{}/comm", self.pid))
                 .map(|c| c.trim() == want)
                 .unwrap_or(false)
+    }
+    pub fn account_name(&self) -> String {
+        if self.account.is_empty() { crate::profile::default_for(&self.kind).into() } else { self.account.clone() }
+    }
+    /// Профиль — по аккаунту.
+    pub fn profile(&self) -> String {
+        crate::profile::account(&self.account_name()).map(|a| a.profile).unwrap_or_else(|| crate::profile::DEFAULT.into())
     }
     pub fn name(&self) -> String {
         self.ws.clone().unwrap_or_else(|| {
@@ -95,6 +103,7 @@ fn from_json(v: &Value) -> Option<Agent> {
         task: s("task"),
         msg: s("msg"),
         nid: v.get("nid").and_then(Value::as_u64).unwrap_or(0) as u32,
+        account: s("account"),
     })
 }
 
@@ -103,6 +112,8 @@ pub fn save(a: &Agent) {
     let v = json!({
         "session": a.session, "ws": a.ws, "cwd": a.cwd, "kind": a.kind, "pid": a.pid,
         "state": a.state.key(), "since": a.since, "task": a.task, "msg": a.msg, "nid": a.nid,
+        // профиль — для дашборда (Lua не знает, чей аккаунт)
+        "account": a.account, "profile": a.profile(),
     });
     // атомарно: tmp → rename, чтобы TUI не прочитал половину файла
     let p = path(&a.session);

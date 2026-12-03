@@ -1,5 +1,6 @@
 // Экран nest: слева рабочие пространства и агенты, справа — что происходит в выбранном.
 // Данные перечитываются раз в секунду, только пока экран открыт.
+// Профили работают все сразу; Tab меняет только вид (все → deellay → …), «Нужно тебе» видно всегда.
 use crate::reg::{self, Ws};
 use crate::state::{self, Agent, St};
 use crate::tmux::{self, Session};
@@ -24,6 +25,8 @@ struct Row {
     title: String,             // название (r); пусто — показываем имя
     bot: bool,                 // бот (~/bots/<имя>) — пурпурная плашка «бот»
     note: Option<crate::inbox::Item>, // сообщение бота в «Нужно тебе» (строка-сообщение, не пространство)
+    profile: String,           // чьё: профиль (плашка его цвета)
+    account: String,           // аккаунт агента (пусто — своя команда)
 }
 
 impl Row {
@@ -52,9 +55,14 @@ fn rows() -> Vec<Row> {
         let w = reg::load(&s.name);
         let kind = w.as_ref().map(|w| crate::agents::Kind::parse(&w.agent)).unwrap_or(crate::agents::Kind::Claude);
         let bot = w.as_ref().map(|w| w.bot).unwrap_or(false);
+        let (profile, account) = match (&w, &agent) {
+            (Some(w), _) => (w.profile_name(), w.account_name()),
+            (None, Some(a)) => (a.profile(), a.account_name()),
+            _ => (crate::profile::DEFAULT.to_string(), String::new()),
+        };
         let title = w.map(|w| w.title).unwrap_or_default();
         let since = agent.as_ref().map(|a| a.since).unwrap_or(s.created);
-        out.push(Row { name: s.name.clone(), dir: s.path.clone(), session: Some(s), sleep: None, agent, since, kind, title, bot, note: None });
+        out.push(Row { name: s.name.clone(), dir: s.path.clone(), session: Some(s), sleep: None, agent, since, kind, title, bot, note: None, profile, account });
     }
     for w in reg::all() {
         if !out.iter().any(|r| r.name == w.name) {
@@ -64,17 +72,22 @@ fn rows() -> Vec<Row> {
             let kind = crate::agents::Kind::parse(&w.agent);
             let title = w.title.clone();
             let bot = w.bot;
-            out.push(Row { name: w.name.clone(), dir: w.dir.clone(), session: None, since, agent, sleep: Some(w), kind, title, bot, note: None });
+            let (profile, account) = (w.profile_name(), w.account_name());
+            out.push(Row { name: w.name.clone(), dir: w.dir.clone(), session: None, since, agent, sleep: Some(w), kind, title, bot, note: None, profile, account });
         }
     }
     for a in agents {
         let kind = crate::agents::Kind::parse(&a.kind);
-        out.push(Row { name: a.name(), dir: a.cwd.clone(), session: None, sleep: None, since: a.since, agent: Some(a), kind, title: String::new(), bot: false, note: None });
+        let (profile, account) = (a.profile(), a.account_name());
+        out.push(Row { name: a.name(), dir: a.cwd.clone(), session: None, sleep: None, since: a.since, agent: Some(a), kind, title: String::new(), bot: false, note: None, profile, account });
     }
     for n in crate::inbox::all() {
-        let kind = reg::load(&n.bot).map(|w| crate::agents::Kind::parse(&w.agent)).unwrap_or(crate::agents::Kind::Claude);
+        let w = reg::load(&n.bot);
+        let kind = w.as_ref().map(|w| crate::agents::Kind::parse(&w.agent)).unwrap_or(crate::agents::Kind::Claude);
+        let profile = w.as_ref().map(|w| w.profile_name()).unwrap_or_else(|| crate::profile::DEFAULT.into());
+        let account = w.map(|w| w.account_name()).unwrap_or_default();
         out.push(Row { name: n.bot.clone(), dir: String::new(), session: None, sleep: None, agent: None, since: n.ts,
-                       kind, title: String::new(), bot: true, note: Some(n) });
+                       kind, title: String::new(), bot: true, note: Some(n), profile, account });
     }
     out.sort_by(|a, b| a.rank().cmp(&b.rank()).then(a.name.cmp(&b.name)));
     out
@@ -82,16 +95,36 @@ fn rows() -> Vec<Row> {
 
 enum Mode {
     List,
-    // поля: 0 имя · 1 папка · 2 агент (agents::CHOICES) · 3 worktree · 4 задача / команда
-    New { field: usize, name: String, dir: String, agent: usize, wt: bool, prompt: String },
+    // поля: 0 имя · 1 профиль · 2 агент (agents::CHOICES) · 3 аккаунт · 4 папка · 5 worktree · 6 задача / команда
+    New { field: usize, name: String, profile: usize, agent: usize, account: usize, dir: String, wt: bool, prompt: String },
     Send(String),
     Kill,
     Search(String),                       // `/` — фильтр списка
     Rename(String),                       // `r` — название в списке
-    History { items: Vec<crate::history::Item>, sel: usize, base: String, kind: crate::agents::Kind, dir: String },
+    History { items: Vec<crate::history::Item>, sel: usize, base: String, kind: crate::agents::Kind, dir: String, profile: String, account: String },
     Actions(usize),                       // `p` — быстрые поручения агенту
     Review(Box<crate::review::Review>),   // `d` — дифф, замечания к строкам → агенту
-    NewBot { name: String, codex: bool }, // `b` — новый бот
+    // `b` — новый бот; поля: 0 имя · 1 профиль · 2 агент · 3 аккаунт
+    NewBot { field: usize, name: String, profile: usize, codex: bool, account: usize },
+}
+
+/// Агент по номеру в форме `n` (своя команда — с текстом команды).
+fn kind_at(i: usize, cmd: &str) -> crate::agents::Kind {
+    match i {
+        0 => crate::agents::Kind::Claude,
+        1 => crate::agents::Kind::Codex,
+        _ => crate::agents::Kind::Cmd(cmd.trim().to_string()),
+    }
+}
+
+/// Имена аккаунтов профиля для агента (для выбора в формах).
+fn acc_names(profile: &str, kind: &crate::agents::Kind) -> Vec<String> {
+    crate::profile::of(profile, kind).into_iter().map(|a| a.name).collect()
+}
+
+/// Сдвиг выбора по кругу (n вариантов; пусто — 0).
+fn step(i: &mut usize, n: usize, fwd: bool) {
+    if n > 0 { *i = if fwd { (*i + 1) % n } else { (*i + n - 1) % n }; }
 }
 
 /// Быстрые поручения (`p`). Свои — в ~/.config/nest/actions: строки «Название | текст поручения».
@@ -130,18 +163,24 @@ struct App {
     status: String,
     c: Colors,
     filter: String, // поиск: показываем только строки, где есть эта подстрока
+    profiles: Vec<crate::profile::Profile>,
+    view: Option<String>, // вид: только этот профиль; None — все
 }
 
 impl App {
     fn refresh(&mut self) {
         let keep = self.rows.get(self.sel).map(|r| r.name.clone());
+        self.profiles = crate::profile::all();
         self.rows = rows();
+        if let Some(v) = &self.view {
+            self.rows.retain(|r| r.note.is_some() || &r.profile == v); // «Нужно тебе» — из всех профилей
+        }
         if !self.filter.is_empty() {
             let f = self.filter.to_lowercase();
             self.rows.retain(|r| {
                 let task = r.agent.as_ref().map(|a| a.task.as_str())
                     .or(r.sleep.as_ref().map(|w| w.task.as_str())).unwrap_or("");
-                [r.name.as_str(), r.title.as_str(), r.dir.as_str(), task, r.kind.title()]
+                [r.name.as_str(), r.title.as_str(), r.dir.as_str(), task, r.kind.title(), r.profile.as_str(), r.account.as_str()]
                     .iter().any(|s| s.to_lowercase().contains(&f))
             });
         }
@@ -163,10 +202,22 @@ impl App {
     fn current(&self) -> Option<&Row> {
         self.rows.get(self.sel)
     }
+    /// Профиль для новых пространств и ботов: тот, что сейчас на виду (в виде «все» — deellay).
+    fn view_index(&self) -> usize {
+        self.view.as_ref().and_then(|v| self.profiles.iter().position(|p| &p.name == v)).unwrap_or(0)
+    }
+    fn profile_at(&self, i: usize) -> crate::profile::Profile {
+        self.profiles.get(i).cloned().unwrap_or_else(|| crate::profile::get(crate::profile::DEFAULT))
+    }
+    fn profile_color(&self, name: &str) -> Color {
+        let key = self.profiles.iter().find(|p| p.name == name).map(|p| p.color.clone()).unwrap_or_else(|| "accent".into());
+        self.col(&key)
+    }
 }
 
 pub fn run() -> std::io::Result<()> {
-    let mut app = App { rows: vec![], sel: 0, screen: String::new(), mode: Mode::List, status: String::new(), c: Colors::load(), filter: String::new() };
+    let mut app = App { rows: vec![], sel: 0, screen: String::new(), mode: Mode::List, status: String::new(), c: Colors::load(),
+                        filter: String::new(), profiles: vec![], view: None };
     app.refresh();
     let mut terminal = ratatui::init();
     let mut last = Instant::now();
@@ -212,6 +263,20 @@ fn key(app: &mut App, code: KeyCode) -> bool {
             KeyCode::Esc if !app.filter.is_empty() => { app.filter.clear(); app.status.clear(); }
             KeyCode::Char('q') | KeyCode::Esc => return true,
             KeyCode::Char('/') => app.mode = Mode::Search(app.filter.clone()),
+            KeyCode::Tab | KeyCode::BackTab => {
+                // вид: все → профиль → … → все (только вид — агенты других профилей работают дальше)
+                let names: Vec<String> = app.profiles.iter().map(|p| p.name.clone()).collect();
+                if names.len() < 2 {
+                    app.status = "профиль один — новый: nest profile new <имя>".into();
+                } else {
+                    let cur = app.view.as_ref().and_then(|v| names.iter().position(|n| n == v));
+                    let n = names.len() + 1; // + «все»
+                    let i = cur.map(|i| i + 1).unwrap_or(0);
+                    let next = if code == KeyCode::Tab { (i + 1) % n } else { (i + n - 1) % n };
+                    app.view = (next > 0).then(|| names[next - 1].clone());
+                    app.status.clear();
+                }
+            }
             KeyCode::Char('r') => match app.current() {
                 Some(r) if r.session.is_some() || r.sleep.is_some() => {
                     let cur = if r.title.is_empty() { r.name.clone() } else { r.title.clone() };
@@ -220,13 +285,14 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                 _ => app.status = "переименовать можно пространство nest (не агента из обычного терминала)".into(),
             },
             KeyCode::Char('h') => {
-                let pick = app.current().map(|r| (r.name.clone(), r.kind.clone(), r.dir.clone()));
-                if let Some((base, kind, dir)) = pick {
-                    let items = crate::history::list(&kind, &dir);
+                let pick = app.current().map(|r| (r.name.clone(), r.kind.clone(), r.dir.clone(), r.profile.clone(), r.account.clone()));
+                if let Some((base, kind, dir, profile, account)) = pick {
+                    // история — из папки аккаунта этого агента
+                    let items = crate::history::list(&kind, &dir, crate::profile::account(&account).as_ref());
                     if items.is_empty() {
-                        app.status = format!("в {dir} нет прошлых разговоров {}", kind.title());
+                        app.status = format!("в {dir} нет прошлых разговоров {} ({account})", kind.title());
                     } else {
-                        app.mode = Mode::History { items, sel: 0, base, kind, dir };
+                        app.mode = Mode::History { items, sel: 0, base, kind, dir, profile, account };
                     }
                 }
             }
@@ -259,7 +325,7 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                 crate::hook::bar_refresh();
                 app.status = "сообщение убрано".into();
             }
-            KeyCode::Char('b') => app.mode = Mode::NewBot { name: String::new(), codex: false },
+            KeyCode::Char('b') => app.mode = Mode::NewBot { field: 0, name: String::new(), profile: app.view_index(), codex: false, account: 0 },
             KeyCode::Enter => match app.current() {
                 Some(Row { sleep: Some(_), agent: Some(_), name, .. }) => {
                     app.status = format!("«{name}» сейчас открыт в обычном терминале — после его закрытия Enter продолжит здесь");
@@ -285,7 +351,9 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                 }
             }
             KeyCode::Char('n') => {
-                app.mode = Mode::New { field: 0, name: String::new(), dir: "~/projects".into(), agent: 0, wt: false, prompt: String::new() };
+                let p = app.view_index();
+                app.mode = Mode::New { field: 0, name: String::new(), profile: p, agent: 0, account: 0,
+                                       dir: app.profile_at(p).projects, wt: false, prompt: String::new() };
                 app.status.clear();
             }
             KeyCode::Char('i') if matches!(app.current(), Some(Row { session: Some(_), .. })) => app.mode = Mode::Send(String::new()),
@@ -327,13 +395,13 @@ fn key(app: &mut App, code: KeyCode) -> bool {
             KeyCode::Char(c) => t.push(c),
             _ => {}
         },
-        Mode::History { items, sel, base, kind, dir } => match code {
+        Mode::History { items, sel, base, kind, dir, profile, account } => match code {
             KeyCode::Esc | KeyCode::Char('q') => app.mode = Mode::List,
             KeyCode::Down | KeyCode::Char('j') => *sel = (*sel + 1).min(items.len().saturating_sub(1)),
             KeyCode::Up | KeyCode::Char('k') => *sel = sel.saturating_sub(1),
             KeyCode::Enter => {
                 if let Some(it) = items.get(*sel) {
-                    match ws::open_past(base, kind, dir, &it.id) {
+                    match ws::open_past(base, kind, dir, &it.id, profile, account) {
                         Ok(_) => return true,
                         Err(e) => { app.status = e; app.mode = Mode::List; }
                     }
@@ -411,26 +479,40 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                 _ => {}
             }
         }
-        Mode::NewBot { name, codex } => match code {
-            KeyCode::Esc => app.mode = Mode::List,
-            KeyCode::Tab | KeyCode::Down | KeyCode::Up => *codex = !*codex,
-            KeyCode::Enter => {
-                let kind = if *codex { crate::agents::Kind::Codex } else { crate::agents::Kind::Claude };
-                let n = name.trim().to_string();
-                match crate::bots::create(&n, &kind) {
-                    Ok(dir) => {
-                        app.status = format!("бот «{n}» создан в {} — Enter, чтобы поговорить: он спросит, чем заниматься", dir.display());
-                        app.mode = Mode::List;
-                        app.refresh();
-                        if let Some(i) = app.rows.iter().position(|r| r.name == n && r.note.is_none()) { app.sel = i; }
+        Mode::NewBot { field, name, profile, codex, account } => {
+            let pname = app.profiles.get(*profile).map(|p| p.name.clone()).unwrap_or_else(|| crate::profile::DEFAULT.into());
+            let kind = if *codex { crate::agents::Kind::Codex } else { crate::agents::Kind::Claude };
+            let accs = acc_names(&pname, &kind);
+            match code {
+                KeyCode::Esc => app.mode = Mode::List,
+                KeyCode::Tab | KeyCode::Down => *field = (*field + 1) % 4,
+                KeyCode::BackTab | KeyCode::Up => *field = (*field + 3) % 4,
+                KeyCode::Char(' ') | KeyCode::Right | KeyCode::Left if *field > 0 => {
+                    let fwd = code != KeyCode::Left;
+                    match *field {
+                        1 => { step(profile, app.profiles.len(), fwd); *account = 0; }
+                        2 => { *codex = !*codex; *account = 0; }
+                        _ => step(account, accs.len(), fwd),
                     }
-                    Err(e) => app.status = e,
                 }
+                KeyCode::Enter => {
+                    let n = name.trim().to_string();
+                    let acc = accs.get(*account).cloned().unwrap_or_default();
+                    match crate::bots::create(&n, &kind, &pname, &acc) {
+                        Ok(dir) => {
+                            app.status = format!("бот «{n}» создан в {} — Enter, чтобы поговорить: он спросит, чем заниматься", dir.display());
+                            app.mode = Mode::List;
+                            app.refresh();
+                            if let Some(i) = app.rows.iter().position(|r| r.name == n && r.note.is_none()) { app.sel = i; }
+                        }
+                        Err(e) => app.status = e,
+                    }
+                }
+                KeyCode::Backspace if *field == 0 => { name.pop(); }
+                KeyCode::Char(c) if *field == 0 => name.push(c),
+                _ => {}
             }
-            KeyCode::Backspace => { name.pop(); }
-            KeyCode::Char(c) => name.push(c),
-            _ => {}
-        },
+        }
         Mode::Kill => {
             let row = app.current().map(|r| (r.name.clone(), r.session.is_some()));
             if let Some((n, live)) = row {
@@ -466,39 +548,55 @@ fn key(app: &mut App, code: KeyCode) -> bool {
             KeyCode::Char(ch) => text.push(ch),
             _ => {}
         },
-        Mode::New { field, name, dir, agent, wt, prompt } => match code {
-            KeyCode::Esc => app.mode = Mode::List,
-            KeyCode::Tab | KeyCode::Down => *field = (*field + 1) % 5,
-            KeyCode::BackTab | KeyCode::Up => *field = (*field + 4) % 5,
-            KeyCode::Enter => {
-                // своя команда — текст последнего поля и есть команда; иначе это первое сообщение
-                let (kind, first) = match *agent {
-                    0 => (crate::agents::Kind::Claude, prompt.as_str()),
-                    1 => (crate::agents::Kind::Codex, prompt.as_str()),
-                    _ => (crate::agents::Kind::Cmd(prompt.trim().to_string()), ""),
-                };
-                match ws::create(name.trim(), dir, *wt, first, &kind) {
-                    Ok(path) => {
-                        app.status = format!("«{}» создано в {path} — Enter, чтобы открыть", name.trim());
-                        let n = name.trim().to_string();
-                        app.mode = Mode::List;
-                        app.refresh();
-                        if let Some(i) = app.rows.iter().position(|r| r.name == n) {
-                            app.sel = i;
+        Mode::New { field, name, profile, agent, account, dir, wt, prompt } => {
+            let pname = app.profiles.get(*profile).map(|p| p.name.clone()).unwrap_or_else(|| crate::profile::DEFAULT.into());
+            let kind = kind_at(*agent, prompt);
+            let accs = acc_names(&pname, &kind);
+            match code {
+                KeyCode::Esc => app.mode = Mode::List,
+                KeyCode::Tab | KeyCode::Down => *field = (*field + 1) % 7,
+                KeyCode::BackTab | KeyCode::Up => *field = (*field + 6) % 7,
+                KeyCode::Enter => {
+                    // своя команда — текст последнего поля и есть команда; иначе это первое сообщение
+                    let first = if kind.has_hooks() { prompt.as_str() } else { "" };
+                    let acc = accs.get(*account).cloned().unwrap_or_default();
+                    match ws::create(name.trim(), dir, *wt, first, &kind, &pname, &acc) {
+                        Ok(path) => {
+                            app.status = format!("«{}» создано в {path} — Enter, чтобы открыть", name.trim());
+                            let n = name.trim().to_string();
+                            app.mode = Mode::List;
+                            app.refresh();
+                            if let Some(i) = app.rows.iter().position(|r| r.name == n) {
+                                app.sel = i;
+                            }
                         }
+                        Err(e) => app.status = e,
                     }
-                    Err(e) => app.status = e,
                 }
+                KeyCode::Char(' ') | KeyCode::Right | KeyCode::Left if matches!(*field, 1 | 2 | 3) => {
+                    let fwd = code != KeyCode::Left;
+                    match *field {
+                        1 => {
+                            // папка — проектов нового профиля, если её не меняли руками
+                            let old = app.profiles.get(*profile).map(|p| p.projects.clone()).unwrap_or_default();
+                            step(profile, app.profiles.len(), fwd);
+                            if *dir == old {
+                                *dir = app.profiles.get(*profile).map(|p| p.projects.clone()).unwrap_or(old);
+                            }
+                            *account = 0;
+                        }
+                        2 => { step(agent, crate::agents::CHOICES.len(), fwd); *account = 0; }
+                        _ => step(account, accs.len(), fwd),
+                    }
+                }
+                KeyCode::Char(' ') if *field == 5 => *wt = !*wt,
+                KeyCode::Backspace => {
+                    match field { 0 => { name.pop(); } 4 => { dir.pop(); } 6 => { prompt.pop(); } _ => {} }
+                }
+                KeyCode::Char(ch) => match field { 0 => name.push(ch), 4 => dir.push(ch), 6 => prompt.push(ch), _ => {} },
+                _ => {}
             }
-            KeyCode::Char(' ') | KeyCode::Right if *field == 2 => *agent = (*agent + 1) % crate::agents::CHOICES.len(),
-            KeyCode::Left if *field == 2 => *agent = (*agent + crate::agents::CHOICES.len() - 1) % crate::agents::CHOICES.len(),
-            KeyCode::Char(' ') if *field == 3 => *wt = !*wt,
-            KeyCode::Backspace => {
-                match field { 0 => { name.pop(); } 1 => { dir.pop(); } 4 => { prompt.pop(); } _ => {} }
-            }
-            KeyCode::Char(ch) => match field { 0 => name.push(ch), 1 => dir.push(ch), 4 => prompt.push(ch), _ => {} },
-            _ => {}
-        },
+        }
     }
     false
 }
@@ -521,6 +619,7 @@ fn draw(f: &mut Frame, app: &App) {
 
     // --- список ---
     let w = left.width.saturating_sub(4) as usize;
+    let many = app.profiles.len() > 1;
     let items: Vec<ListItem> = app.rows.iter().enumerate().map(|(idx, r)| {
         let st = r.agent.as_ref().map(|a| a.state);
         let (dot, color) = state_style(app, st);
@@ -539,12 +638,14 @@ fn draw(f: &mut Frame, app: &App) {
         // плашка агента: цветной фон — Claude оранжевая, Codex бирюзовая, своя команда серая
         let tag = format!(" {} ", r.kind.title());
         let bot_tag = if r.bot { " бот " } else { "" };
+        // плашка профиля — только когда профилей больше одного (иначе она ничего не говорит)
+        let prof_tag = if many { format!(" {} ", clip(&r.profile, 10)) } else { String::new() };
         let shown = match &r.note {
             Some(n) => format!("{}: {}", r.name, n.task),
             None if r.title.is_empty() => r.name.clone(),
             None => r.title.clone(),
         };
-        let badges = tag.chars().count() + bot_tag.chars().count();
+        let badges = tag.chars().count() + bot_tag.chars().count() + prof_tag.chars().count();
         let name = clip(&format!("{shown}{ext}"), w.saturating_sub(tail.chars().count() + badges + 4));
         let pad = w.saturating_sub(name.chars().count() + badges + tail.chars().count() + 3);
         // выбранную строку подсвечиваем сами, кроме плашки агента: подсветка List закрасила бы
@@ -554,6 +655,7 @@ fn draw(f: &mut Frame, app: &App) {
             Span::styled(format!("{dot} "), sel.fg(color)),
             Span::styled(name, sel),
             Span::styled(" ", sel),
+            Span::styled(prof_tag, Style::new().fg(app.col("bg")).bg(app.profile_color(&r.profile))),
             Span::styled(bot_tag, Style::new().fg(app.col("bg")).bg(app.col("magenta")).add_modifier(Modifier::BOLD)),
             Span::styled(tag, Style::new().fg(app.col("bg")).bg(app.col(r.kind.color_key())).add_modifier(Modifier::BOLD)),
             Span::styled(" ".repeat(pad + 1), sel),
@@ -561,8 +663,15 @@ fn draw(f: &mut Frame, app: &App) {
         ]))
     }).collect();
     let empty = app.rows.is_empty();
+    // заголовок: какой профиль на виду (Tab — следующий)
+    let list_title = match &app.view {
+        Some(v) => Line::from(vec![Span::styled(" агенты и пространства · ", title),
+                                   Span::styled(format!("{v} "), title.fg(app.profile_color(v)))]),
+        None if many => Line::from(Span::styled(" агенты и пространства · все профили ", title)),
+        None => Line::from(Span::styled(" агенты и пространства ", title)),
+    };
     let list = List::new(items)
-        .block(Block::bordered().border_type(BorderType::Rounded).border_style(border).title(Span::styled(" агенты и пространства ", title)))
+        .block(Block::bordered().border_type(BorderType::Rounded).border_style(border).title(list_title))
         .highlight_style(Style::new());
     let mut ls = ListState::default().with_selected((!empty).then_some(app.sel));
     f.render_stateful_widget(list, left, &mut ls);
@@ -593,7 +702,8 @@ fn draw(f: &mut Frame, app: &App) {
         lines.push(Line::raw(""));
         lines.push(Line::styled("Enter — открыть разговор с ботом (он помнит контекст) · x — убрать", Style::new().fg(app.col("muted"))));
     } else if let Some(r) = app.current() {
-        head = format!(" {} · {} · {} ", r.name, r.kind.title(), r.dir.replace(&crate::util::home().to_string_lossy().to_string(), "~"));
+        let who = if r.account.is_empty() { r.profile.clone() } else { format!("{} / {}", r.profile, r.account) };
+        head = format!(" {} · {} · {} · {} ", r.name, r.kind.title(), who, r.dir.replace(&crate::util::home().to_string_lossy().to_string(), "~"));
         if let Some(a) = &r.agent {
             let (_, color) = state_style(app, Some(a.state));
             lines.push(Line::from(vec![
@@ -669,15 +779,15 @@ fn draw(f: &mut Frame, app: &App) {
     let hint = match app.mode {
         Mode::List if app.current().map(|r| r.note.is_some()).unwrap_or(false) =>
             "Enter — открыть разговор с ботом · x — убрать сообщение · b новый бот · q спрятать",
-        Mode::List => "Enter открыть · n новое · b бот · d ревью · h история · p действия · / поиск · r имя · i написать · y разрешить · x усыпить · q",
-        Mode::NewBot { .. } => "печатай имя · Tab — Claude/Codex · Enter — создать · Esc — отмена",
+        Mode::List => "Enter открыть · n новое · b бот · Tab профиль · d ревью · h история · p действия · / поиск · r имя · i написать · y разрешить · x усыпить · q",
+        Mode::NewBot { .. } => "Tab — поле · Пробел/←→ — профиль, агент, аккаунт · Enter — создать · Esc — отмена",
         Mode::Search(_) => "печатай — список сужается · Enter — оставить фильтр · Esc — сбросить",
         Mode::Rename(_) => "Enter — сохранить название (пусто — вернуть имя) · Esc — отмена",
         Mode::History { .. } => "↑↓ — выбрать · Enter — открыть этот разговор в отдельном пространстве · Esc — назад",
         Mode::Actions(_) => "↑↓ или цифра — выбрать · Enter — поручить агенту · Esc — отмена · свои: ~/.config/nest/actions",
         Mode::Review(ref rv) if rv.input.is_some() => "пиши замечание · Enter — сохранить · Esc — отмена",
         Mode::Review(_) => "↑↓ строка · Пробел/b страница · ]/[ файл · c замечание · x убрать · s отправить агенту · Esc закрыть",
-        Mode::New { .. } => "Tab — поле · Пробел — агент / worktree · Enter — создать · Esc — отмена",
+        Mode::New { .. } => "Tab — поле · Пробел/←→ — профиль, агент, аккаунт, worktree · Enter — создать · Esc — отмена",
         Mode::Send(_) => "Enter — отправить агенту · Esc — отмена",
         Mode::Kill if app.current().map(|r| r.sleep.is_some()).unwrap_or(false) =>
             "d — удалить из списка (папка останется) · другая — отмена",
@@ -691,32 +801,34 @@ fn draw(f: &mut Frame, app: &App) {
 
     // --- окна поверх ---
     match &app.mode {
-        Mode::New { field, name, dir, agent, wt, prompt } => {
-            let area = centered(f.area(), 70, 14);
+        Mode::New { field, name, profile, agent, account, dir, wt, prompt } => {
+            let area = centered(f.area(), 74, 18);
             f.render_widget(Clear, area);
             let b = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(app.col("accent"))).title(Span::styled(" новое пространство ", title));
             let own = *agent == 2;
+            let pr = app.profile_at(*profile);
+            let accs = acc_names(&pr.name, &kind_at(*agent, prompt));
             let choice: String = crate::agents::CHOICES.iter().enumerate()
                 .map(|(i, c)| if i == *agent { format!("[{c}]") } else { c.to_string() })
                 .collect::<Vec<_>>().join("  ");
             let agent_color = app.col(match *agent { 0 => "accent2", 1 => "cyan", _ => "muted" });
+            let acc_text = if own { "— (своя команда)".to_string() } else { pick_text(&accs, *account, "нет — nest account add") };
             let fields = [
-                ("имя", name.clone()),
-                ("папка", dir.clone()),
-                ("агент", choice),
-                ("worktree", if *wt { "да — отдельная копия репо и ветка nest/<имя>".into() } else { "нет — прямо в папке".into() }),
-                (if own { "команда" } else { "задача" }, prompt.clone()),
+                ("имя", name.clone(), Style::new()),
+                ("профиль", pick_text(&app.profiles.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), *profile, ""), Style::new().fg(app.col(&pr.color))),
+                ("агент", choice, Style::new().fg(agent_color)),
+                ("аккаунт", acc_text, Style::new()),
+                ("папка", dir.clone(), Style::new()),
+                ("worktree", if *wt { "да — отдельная копия репо и ветка nest/<имя>".into() } else { "нет — прямо в папке".into() }, Style::new()),
+                (if own { "команда" } else { "задача" }, prompt.clone(), Style::new()),
             ];
             let mut l = vec![Line::raw("")];
-            for (i, (k, v)) in fields.iter().enumerate() {
+            for (i, (k, v, st)) in fields.iter().enumerate() {
                 let on = i == *field;
-                let cursor = if on && i != 2 && i != 3 { "▏" } else { "" };
+                let cursor = if on && matches!(i, 0 | 4 | 6) { "▏" } else { "" };
                 l.push(Line::from(vec![
                     Span::styled(format!(" {:>9}  ", k), Style::new().fg(if on { app.col("accent") } else { app.col("muted") })),
-                    Span::styled(format!("{v}{cursor}"), {
-                        let st = if i == 2 { Style::new().fg(agent_color) } else { Style::new() };
-                        if on { st.add_modifier(Modifier::BOLD) } else { st }
-                    }),
+                    Span::styled(format!("{v}{cursor}"), if on { st.add_modifier(Modifier::BOLD) } else { *st }),
                 ]));
                 l.push(Line::raw(""));
             }
@@ -767,17 +879,24 @@ fn draw(f: &mut Frame, app: &App) {
             f.render_widget(Paragraph::new(l).block(b), area);
         }
         Mode::Review(rv) => draw_review(f, app, rv, title),
-        Mode::NewBot { name, codex } => {
-            let area = centered(f.area(), 64, 8);
+        Mode::NewBot { field, name, profile, codex, account } => {
+            let area = centered(f.area(), 66, 12);
             f.render_widget(Clear, area);
             let b = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(app.col("magenta"))).title(Span::styled(" новый бот ", title));
-            let (agent, ac) = if *codex { ("Codex", "cyan") } else { ("Claude", "accent2") };
+            let pr = app.profile_at(*profile);
+            let (agent, ac, kind) = if *codex { ("Codex", "cyan", crate::agents::Kind::Codex) } else { ("Claude", "accent2", crate::agents::Kind::Claude) };
+            let accs = acc_names(&pr.name, &kind);
+            let names: Vec<String> = app.profiles.iter().map(|p| p.name.clone()).collect();
+            let label = |i: usize, k: &str| Span::styled(format!(" {:>8}  ", k), Style::new().fg(if i == *field { app.col("accent") } else { app.col("muted") }));
+            let bold = |i: usize| if i == *field { Modifier::BOLD } else { Modifier::empty() };
             let l = vec![
                 Line::raw(""),
-                Line::from(vec![Span::styled("   имя  ", Style::new().fg(app.col("muted"))), Span::styled(format!("{name}▏"), Style::new().add_modifier(Modifier::BOLD))]),
-                Line::from(vec![Span::styled(" агент  ", Style::new().fg(app.col("muted"))), Span::styled(format!(" {agent} "), Style::new().fg(app.col("bg")).bg(app.col(ac)).add_modifier(Modifier::BOLD))]),
+                Line::from(vec![label(0, "имя"), Span::styled(format!("{name}{}", if *field == 0 { "▏" } else { "" }), Style::new().add_modifier(bold(0)))]),
+                Line::from(vec![label(1, "профиль"), Span::styled(pick_text(&names, *profile, ""), Style::new().fg(app.col(&pr.color)).add_modifier(bold(1)))]),
+                Line::from(vec![label(2, "агент"), Span::styled(format!(" {agent} "), Style::new().fg(app.col("bg")).bg(app.col(ac)).add_modifier(bold(2)))]),
+                Line::from(vec![label(3, "аккаунт"), Span::styled(pick_text(&accs, *account, "нет — nest account add"), Style::new().add_modifier(bold(3)))]),
                 Line::raw(""),
-                Line::styled(" папка ~/bots/<имя>: роль, память, журнал. В первом разговоре", Style::new().fg(app.col("muted"))),
+                Line::styled(format!(" папка {}/<имя>: роль, память, журнал. В первом разговоре", pr.bots), Style::new().fg(app.col("muted"))),
                 Line::styled(" бот спросит, чем ему заниматься, и сам запишет свою роль.", Style::new().fg(app.col("muted"))),
             ];
             f.render_widget(Paragraph::new(l).block(b), area);
@@ -844,6 +963,14 @@ fn draw_review(f: &mut Frame, app: &App, rv: &crate::review::Review, title: Styl
     let from = at.saturating_sub(h / 3).min(rows.len().saturating_sub(h));
     let view: Vec<Line> = rows.into_iter().skip(from).take(h).map(|(_, l)| l).collect();
     f.render_widget(Paragraph::new(view), inner);
+}
+
+/// Выбор из списка: «a  [b]  c»; пусто — подсказка.
+fn pick_text(list: &[String], i: usize, empty: &str) -> String {
+    if list.is_empty() {
+        return empty.to_string();
+    }
+    list.iter().enumerate().map(|(j, x)| if j == i { format!("[{x}]") } else { x.clone() }).collect::<Vec<_>>().join("  ")
 }
 
 fn centered(r: Rect, w: u16, h: u16) -> Rect {

@@ -1,6 +1,6 @@
 // «Нужно тебе»: сообщения ботов владельцу. Файл на сообщение в ~/.local/share/nest/inbox/,
 // в экране nest — сверху списка; Enter — открыть разговор с ботом, x — убрать.
-use crate::util::{home, now};
+use crate::util::now;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
@@ -15,8 +15,7 @@ pub struct Item {
 }
 
 fn dir() -> PathBuf {
-    let base = std::env::var("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|_| home().join(".local/share"));
-    base.join("nest/inbox")
+    crate::util::data_dir().join("inbox")
 }
 
 pub fn add(bot: &str, task: &str, text: &str) {
