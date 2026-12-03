@@ -9,7 +9,7 @@ use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
 use std::time::{Duration, Instant};
 
@@ -283,7 +283,7 @@ fn draw(f: &mut Frame, app: &App) {
     }).collect();
     let empty = app.rows.is_empty();
     let list = List::new(items)
-        .block(Block::bordered().border_style(border).title(Span::styled(" агенты и пространства ", title)))
+        .block(Block::bordered().border_type(BorderType::Rounded).border_style(border).title(Span::styled(" агенты и пространства ", title)))
         .highlight_style(Style::new().bg(app.col("surface")).add_modifier(Modifier::BOLD));
     let mut ls = ListState::default().with_selected((!empty).then_some(app.sel));
     f.render_stateful_widget(list, left, &mut ls);
@@ -330,7 +330,7 @@ fn draw(f: &mut Frame, app: &App) {
             lines.push(Line::styled("открыт в обычном терминале — здесь только статус · a — взять под nest (переживёт перезагрузку)", Style::new().fg(app.col("muted"))));
         }
     }
-    let block = Block::bordered().border_style(border).title(Span::styled(head, title));
+    let block = Block::bordered().border_type(BorderType::Rounded).border_style(border).title(Span::styled(head, title));
     let inner = block.inner(right);
     f.render_widget(block, right);
     let info_h = if lines.is_empty() { 0 } else { (lines.len() as u16 + 3).min(inner.height / 2) };
@@ -389,7 +389,7 @@ fn draw(f: &mut Frame, app: &App) {
         Mode::New { field, name, dir, wt, prompt } => {
             let area = centered(f.area(), 64, 12);
             f.render_widget(Clear, area);
-            let b = Block::bordered().border_style(Style::new().fg(app.col("accent"))).title(Span::styled(" новое пространство ", title));
+            let b = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(app.col("accent"))).title(Span::styled(" новое пространство ", title));
             let fields = [
                 ("имя", name.clone()),
                 ("папка", dir.clone()),
@@ -412,7 +412,7 @@ fn draw(f: &mut Frame, app: &App) {
         Mode::Send(t) => {
             let area = centered(f.area(), 70, 3);
             f.render_widget(Clear, area);
-            let b = Block::bordered().border_style(Style::new().fg(app.col("accent"))).title(Span::styled(" написать агенту ", title));
+            let b = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(app.col("accent"))).title(Span::styled(" написать агенту ", title));
             f.render_widget(Paragraph::new(format!("{t}▏")).block(b), area);
         }
         _ => {}
