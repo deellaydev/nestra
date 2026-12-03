@@ -2,7 +2,8 @@
 use crate::reg::{self, Ws};
 use crate::tmux;
 use crate::util::{expand, fire, now};
-use std::process::Command;
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
 
 /// Имя пойдёт в tmux и в имя ветки: буквы, цифры, «-», «_».
 pub fn valid_name(name: &str) -> bool {
@@ -136,7 +137,9 @@ pub fn open(name: &str) {
         }
     }
     let crit = format!("[class=\"^nest-ws$\" title=\"^nest: {name}$\"] focus");
-    let focused = Command::new("i3-msg").arg("-q").arg(&crit).status().map(|s| s.success()).unwrap_or(false);
+    let focused = Command::new("i3-msg").arg("-q").arg(&crit)
+        .stdout(Stdio::null()).stderr(Stdio::null()) // «No window matches» не сыпать в экран nest
+        .status().map(|s| s.success()).unwrap_or(false);
     if focused {
         return;
     }
@@ -144,6 +147,11 @@ pub fn open(name: &str) {
     let mut args: Vec<String> = vec!["-f".into(), "alacritty".into(), "--class".into(), "nest-ws".into(),
         "--title".into(), title, "-e".into()];
     args.extend(tmux::attach_argv(name));
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    fire("setsid", &refs);
+    // Своя группа процессов с первой же секунды. Экран nest закрывается сразу после Enter, его
+    // терминал при этом шлёт SIGHUP своей группе — и успевал убить только что запущенный
+    // `setsid`, пока тот не отцепился («Enter — и ничего»). Из своей группы сигнал не долетает.
+    let _ = Command::new("setsid").args(&args)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .process_group(0)
+        .spawn();
 }
