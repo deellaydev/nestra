@@ -278,7 +278,7 @@ fn draw(f: &mut Frame, app: &App) {
 
     // --- список ---
     let w = left.width.saturating_sub(4) as usize;
-    let items: Vec<ListItem> = app.rows.iter().map(|r| {
+    let items: Vec<ListItem> = app.rows.iter().enumerate().map(|(idx, r)| {
         let st = r.agent.as_ref().map(|a| a.state);
         let (dot, color) = state_style(app, st);
         let asleep = r.sleep.is_some() && r.agent.is_none();
@@ -292,21 +292,26 @@ fn draw(f: &mut Frame, app: &App) {
             else { st.map(|s| s.label()).unwrap_or("оболочка") };
         let tail = format!("{label} {:>3}", age(r.since));
         let ext = if r.session.is_none() && (r.sleep.is_none() || r.agent.is_some()) { " ↗" } else { "" };
-        let tag = format!(" {}", r.kind.tag());
-        let name = clip(&format!("{}{ext}", r.name), w.saturating_sub(tail.chars().count() + tag.chars().count() + 3));
-        let pad = w.saturating_sub(name.chars().count() + tag.chars().count() + tail.chars().count() + 2);
+        // плашка агента: цветной фон — Claude оранжевая, Codex бирюзовая, своя команда серая
+        let tag = format!(" {} ", r.kind.title());
+        let name = clip(&format!("{}{ext}", r.name), w.saturating_sub(tail.chars().count() + tag.chars().count() + 4));
+        let pad = w.saturating_sub(name.chars().count() + tag.chars().count() + tail.chars().count() + 3);
+        // выбранную строку подсвечиваем сами, кроме плашки агента: подсветка List закрасила бы
+        // и её фон (плашка Claude на выбранной строке пропадала)
+        let sel = if idx == app.sel { Style::new().bg(app.col("surface")).add_modifier(Modifier::BOLD) } else { Style::new() };
         ListItem::new(Line::from(vec![
-            Span::styled(format!("{dot} "), Style::new().fg(color)),
-            Span::raw(name),
-            Span::styled(tag, Style::new().fg(app.col("muted"))),
-            Span::raw(" ".repeat(pad)),
-            Span::styled(tail, Style::new().fg(color)),
+            Span::styled(format!("{dot} "), sel.fg(color)),
+            Span::styled(name, sel),
+            Span::styled(" ", sel),
+            Span::styled(tag, Style::new().fg(app.col("bg")).bg(app.col(r.kind.color_key())).add_modifier(Modifier::BOLD)),
+            Span::styled(" ".repeat(pad + 1), sel),
+            Span::styled(tail, sel.fg(color)),
         ]))
     }).collect();
     let empty = app.rows.is_empty();
     let list = List::new(items)
         .block(Block::bordered().border_type(BorderType::Rounded).border_style(border).title(Span::styled(" агенты и пространства ", title)))
-        .highlight_style(Style::new().bg(app.col("surface")).add_modifier(Modifier::BOLD));
+        .highlight_style(Style::new());
     let mut ls = ListState::default().with_selected((!empty).then_some(app.sel));
     f.render_stateful_widget(list, left, &mut ls);
     if empty {
@@ -322,7 +327,7 @@ fn draw(f: &mut Frame, app: &App) {
     let mut lines: Vec<Line> = Vec::new();
     let mut head = String::from(" nest ");
     if let Some(r) = app.current() {
-        head = format!(" {} · {} ", r.name, r.dir.replace(&crate::util::home().to_string_lossy().to_string(), "~"));
+        head = format!(" {} · {} · {} ", r.name, r.kind.title(), r.dir.replace(&crate::util::home().to_string_lossy().to_string(), "~"));
         if let Some(a) = &r.agent {
             let (_, color) = state_style(app, Some(a.state));
             lines.push(Line::from(vec![
@@ -416,6 +421,7 @@ fn draw(f: &mut Frame, app: &App) {
             let choice: String = crate::agents::CHOICES.iter().enumerate()
                 .map(|(i, c)| if i == *agent { format!("[{c}]") } else { c.to_string() })
                 .collect::<Vec<_>>().join("  ");
+            let agent_color = app.col(match *agent { 0 => "accent2", 1 => "cyan", _ => "muted" });
             let fields = [
                 ("имя", name.clone()),
                 ("папка", dir.clone()),
@@ -429,7 +435,10 @@ fn draw(f: &mut Frame, app: &App) {
                 let cursor = if on && i != 2 && i != 3 { "▏" } else { "" };
                 l.push(Line::from(vec![
                     Span::styled(format!(" {:>9}  ", k), Style::new().fg(if on { app.col("accent") } else { app.col("muted") })),
-                    Span::styled(format!("{v}{cursor}"), if on { Style::new().add_modifier(Modifier::BOLD) } else { Style::new() }),
+                    Span::styled(format!("{v}{cursor}"), {
+                        let st = if i == 2 { Style::new().fg(agent_color) } else { Style::new() };
+                        if on { st.add_modifier(Modifier::BOLD) } else { st }
+                    }),
                 ]));
                 l.push(Line::raw(""));
             }

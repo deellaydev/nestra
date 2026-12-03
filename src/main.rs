@@ -159,14 +159,15 @@ fn bar() {
 /// повторный запуск заменяет их (путь мог поменяться), чужие хуки не трогает.
 fn setup(remove: bool) -> i32 {
     let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "nest".into());
-    let mut code = setup_file(&home().join(".claude/settings.json"), &HOOK_EVENTS, &format!("{exe} hook"), remove);
+    let mut code = setup_file(&home().join(".claude/settings.json"), &HOOK_EVENTS, &format!("{exe} hook"), 5, remove);
     // Codex: только если он установлен (иначе не создаём ~/.codex). При первом запуске Codex
     // сам попросит просмотреть и одобрить новые хуки — это его защита, обходить её не будем.
     let codex_home = home().join(".codex");
     let codex_bin = std::env::var("PATH").unwrap_or_default().split(':')
         .any(|d| std::path::Path::new(d).join("codex").is_file());
     if codex_bin || codex_home.is_dir() {
-        code |= setup_file(&codex_home.join("hooks.json"), &CODEX_EVENTS, &format!("{exe} hook codex"), remove);
+        // 3 с: больше Codex не даёт для SessionEnd и предупреждает при каждом запуске
+        code |= setup_file(&codex_home.join("hooks.json"), &CODEX_EVENTS, &format!("{exe} hook codex"), 3, remove);
     }
     code
 }
@@ -174,7 +175,7 @@ fn setup(remove: bool) -> i32 {
 /// Хуки nest в одном файле настроек агента (у Claude и Codex формат одинаковый:
 /// {"hooks": {"Событие": [{"hooks": [{"type": "command", "command": …}]}]}}).
 /// Наши записи узнаём по «nest hook» в команде; повторный запуск заменяет их, чужие не трогает.
-fn setup_file(path: &std::path::Path, events: &[&str], command: &str, remove: bool) -> i32 {
+fn setup_file(path: &std::path::Path, events: &[&str], command: &str, timeout: u32, remove: bool) -> i32 {
     let text = std::fs::read_to_string(path).unwrap_or_else(|_| "{}".into());
     let mut v: Value = match serde_json::from_str(&text) {
         Ok(v) => v,
@@ -194,7 +195,7 @@ fn setup_file(path: &std::path::Path, events: &[&str], command: &str, remove: bo
         let mut groups: Vec<Value> = v["hooks"][*ev].as_array().cloned().unwrap_or_default();
         groups.retain(|g| !ours(g));
         if !remove {
-            groups.push(json!({ "hooks": [{ "type": "command", "command": command, "timeout": 5 }] }));
+            groups.push(json!({ "hooks": [{ "type": "command", "command": command, "timeout": timeout }] }));
         }
         if groups.is_empty() {
             if let Some(h) = v["hooks"].as_object_mut() { h.remove(*ev); }

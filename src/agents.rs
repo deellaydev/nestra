@@ -31,12 +31,20 @@ impl Kind {
             Kind::Cmd(c) => format!("cmd:{c}"),
         }
     }
-    /// Короткая метка в списке.
-    pub fn tag(&self) -> &str {
+    /// Как называть агента человеку: в плашке списка и в заголовке.
+    pub fn title(&self) -> &str {
         match self {
-            Kind::Claude => "claude",
-            Kind::Codex => "codex",
-            Kind::Cmd(_) => "cmd",
+            Kind::Claude => "Claude",
+            Kind::Codex => "Codex",
+            Kind::Cmd(_) => "команда",
+        }
+    }
+    /// Цвет плашки агента (ключ из ~/.config/nest/colors): сразу видно, где кто.
+    pub fn color_key(&self) -> &'static str {
+        match self {
+            Kind::Claude => "accent2",
+            Kind::Codex => "cyan",
+            Kind::Cmd(_) => "muted",
         }
     }
     /// Имя процесса агента (/proc/<pid>/comm) — по нему хук находит агента и проверяет, жив ли он.
