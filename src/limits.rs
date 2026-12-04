@@ -89,7 +89,14 @@ pub fn statusline(account: &str) {
     let mut input = String::new();
     let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
     let Ok(v) = serde_json::from_str::<Value>(&input) else { return };
-    from_claude_status(&v, if account.is_empty() { "claude" } else { account });
+    let acc = if account.is_empty() { "claude" } else { account };
+    from_claude_status(&v, acc);
+    if let Some(w) = exhausted(acc) {
+        // чьё окно: агент этой сессии (в пространстве nest — тогда можно предложить другой аккаунт)
+        let sid = v["session_id"].as_str().unwrap_or("");
+        let ws = crate::state::load(sid).and_then(|a| a.ws);
+        alert(acc, ws.as_deref(), &format!("{} {:.0}%", w.name, w.used));
+    }
     let mut parts = Vec::new();
     if let Some(m) = v.pointer("/model/display_name").and_then(Value::as_str) {
         parts.push(m.to_string());
@@ -144,4 +151,48 @@ pub fn headroom(account: &str) -> Option<f64> {
     of(account).iter()
         .map(|w| if w.resets != 0 && w.resets <= now() { 100.0 } else { 100.0 - w.used })
         .reduce(f64::min)
+}
+
+/// Лимит аккаунта кончился (Claude: StopFailure с rate_limit или строка статуса ≥ 100 %; Codex: его
+/// rate_limits ≥ 100 %). Владелец решил: СПРАШИВАТЬ, а не переключать самим — запись в «Нужно тебе»
+/// «лимит <аккаунт> исчерпан — продолжить <пространство> на <другой>?», y — переключить.
+/// Один раз на исчерпание: помним до сброса окна (нет сброса — час) в ~/.local/state/nest/limit-alerts/<аккаунт>.
+pub fn alert(account: &str, ws: Option<&str>, why: &str) {
+    let mark = state_dir().join("limit-alerts").join(account);
+    let until: u64 = fs::read_to_string(&mark).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0);
+    if until > now() { return; }
+    let resets = exhausted(account).map(|w| w.resets).filter(|r| *r > now()).unwrap_or(now() + 3600);
+    let _ = fs::create_dir_all(mark.parent().unwrap());
+    let _ = fs::write(&mark, resets.to_string());
+    let when = crate::util::stamp(resets);
+    let Some(ws) = ws else {
+        crate::util::fire("notify-send", &["-a", "nest", "-u", "normal", &format!("лимит {account} исчерпан"), &format!("{why}\nсброс ≈ {when}")]);
+        return;
+    };
+    let Some(w) = crate::reg::load(ws) else { return };
+    let kind = crate::agents::Kind::parse(&w.agent);
+    let next = best(&w.profile_name(), &kind, Some(account));
+    let task = "лимит";
+    match next {
+        Some(other) => {
+            let text = format!("лимит {account} исчерпан ({}; сброс ≈ {when}) — продолжить {ws} на {other}? y — да, x — нет", crate::util::clip(why, 120));
+            crate::inbox::add_switch(ws, task, &text, &other);
+        }
+        None => crate::inbox::append(ws, task, &format!("лимит {account} исчерпан ({}; сброс ≈ {when}); других аккаунтов {} с запасом у профиля нет",
+            crate::util::clip(why, 120), kind.title())),
+    }
+    crate::util::fire("notify-send", &["-a", "nest", "-i", "mail-unread", "-u", "normal", &format!("{ws}: лимит {account} исчерпан"), "nest → «Нужно тебе»"]);
+    crate::hook::bar_refresh();
+}
+
+/// Аккаунт профиля для агента с наибольшим остатком лимита: с входом и не исчерпанный; без данных о
+/// лимитах — после тех, у кого остаток известен (кроме except). None — подходящих нет.
+pub fn best(profile: &str, kind: &crate::agents::Kind, except: Option<&str>) -> Option<String> {
+    let mut list: Vec<(f64, String)> = crate::profile::of(profile, kind).into_iter()
+        .filter(|a| Some(a.name.as_str()) != except)
+        .filter(|a| crate::accinfo::get(a).logged && exhausted(&a.name).is_none())
+        .map(|a| (headroom(&a.name).unwrap_or(-1.0), a.name))
+        .collect();
+    list.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    list.into_iter().next().map(|(_, n)| n)
 }

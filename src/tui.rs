@@ -92,11 +92,12 @@ fn rows() -> Vec<Row> {
     }
     for n in crate::inbox::all() {
         let w = reg::load(&n.bot);
+        let w_bot = w.as_ref().map(|w| w.bot).unwrap_or(n.switch.is_none());
         let kind = w.as_ref().map(|w| crate::agents::Kind::parse(&w.agent)).unwrap_or(crate::agents::Kind::Claude);
         let profile = w.as_ref().map(|w| w.profile_name()).unwrap_or_else(|| crate::profile::DEFAULT.into());
         let account = w.map(|w| w.account_name()).unwrap_or_default();
         out.push(Row { name: n.bot.clone(), dir: String::new(), session: None, sleep: None, agent: None, since: n.ts,
-                       kind, title: String::new(), bot: true, note: Some(n), profile, account,
+                       kind, title: String::new(), bot: w_bot, note: Some(n), profile, account,
                        parent: String::new(), depth: 0, last: false, kids: [0; 4] });
     }
     out
@@ -451,6 +452,16 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                     return true;
                 }
                 app.status = format!("бота «{bot}» уже нет — сообщение убрано");
+            }
+            KeyCode::Char('y') if app.current().and_then(|r| r.note.as_ref()).map(|n| n.switch.is_some()).unwrap_or(false) => {
+                // «лимит исчерпан — продолжить на другом аккаунте?» — да
+                let n = app.current().unwrap().note.clone().unwrap();
+                let (w, a) = n.switch.clone().unwrap();
+                app.status = match ws::switch_account(&w, &a) {
+                    Ok(m) => { crate::inbox::remove(&n.id); m }
+                    Err(e) => e,
+                };
+                crate::hook::bar_refresh();
             }
             KeyCode::Char('x') if app.current().map(|r| r.note.is_some()).unwrap_or(false) => {
                 let id = app.current().unwrap().note.as_ref().unwrap().id.clone();
@@ -995,7 +1006,7 @@ fn draw(f: &mut Frame, app: &App) {
     let mut full = false; // сообщение бота — на всю панель (экрана агента под ним нет)
     if let Some(n) = app.current().and_then(|r| r.note.as_ref()) {
         full = true;
-        head = format!(" сообщение · бот {} ", n.bot);
+        head = if n.switch.is_some() { format!(" сообщение · {} ", n.bot) } else { format!(" сообщение · бот {} ", n.bot) };
         lines.push(Line::from(vec![
             Span::styled(format!("{} назад · ", age(n.ts)), Style::new().fg(app.col("muted"))),
             Span::styled(format!("задача: {}", n.task), Style::new().fg(app.col("magenta"))),
@@ -1005,7 +1016,9 @@ fn draw(f: &mut Frame, app: &App) {
             lines.push(Line::raw(l.to_string()));
         }
         lines.push(Line::raw(""));
-        lines.push(Line::styled("Enter — открыть разговор с ботом (он помнит контекст) · x — убрать", Style::new().fg(app.col("muted"))));
+        let how = if n.switch.is_some() { "y — продолжить на другом аккаунте (тот же разговор) · Enter — открыть пространство · x — убрать" }
+                  else { "Enter — открыть разговор с ботом (он помнит контекст) · x — убрать" };
+        lines.push(Line::styled(how, Style::new().fg(app.col("muted"))));
     } else if let Some(r) = app.current() {
         let who = if r.account.is_empty() { r.profile.clone() } else { format!("{} / {}", r.profile, r.account) };
         head = format!(" {} · {} · {} · {} ", r.name, r.kind.title(), who, r.dir.replace(&crate::util::home().to_string_lossy().to_string(), "~"));
@@ -1082,6 +1095,8 @@ fn draw(f: &mut Frame, app: &App) {
 
     // --- подсказка / статус ---
     let hint = match app.mode {
+        Mode::List if app.current().and_then(|r| r.note.as_ref()).map(|n| n.switch.is_some()).unwrap_or(false) =>
+            "y — продолжить на другом аккаунте · Enter — открыть пространство · x — убрать · q спрятать",
         Mode::List if app.current().map(|r| r.note.is_some()).unwrap_or(false) =>
             "Enter — открыть разговор с ботом · x — убрать сообщение · b новый бот · q спрятать",
         Mode::List => "Enter открыть · n новое · b бот · Tab вид · u профили · d ревью · h история · p действия · / поиск · r имя · c аккаунт · i написать · y разрешить · x усыпить · ? все клавиши · q",

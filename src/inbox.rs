@@ -12,6 +12,8 @@ pub struct Item {
     pub task: String,
     pub text: String,
     pub ts: u64,
+    /// действие одной клавишей (y): Some((пространство, аккаунт)) — продолжить его на этом аккаунте
+    pub switch: Option<(String, String)>,
 }
 
 fn dir() -> PathBuf {
@@ -22,6 +24,16 @@ pub fn add(bot: &str, task: &str, text: &str) {
     let _ = fs::create_dir_all(dir());
     let id = format!("{}-{bot}", now());
     let v = json!({ "bot": bot, "task": task, "text": text, "ts": now() });
+    let _ = fs::write(dir().join(format!("{id}.json")), v.to_string());
+}
+
+/// Сообщение с действием «продолжить пространство ws на аккаунте account» (y в экране nest).
+/// От имени пространства: Enter открывает его, как сообщение бота. Такое же непрочитанное уже есть — заменяем.
+pub fn add_switch(ws: &str, task: &str, text: &str, account: &str) {
+    for i in all().into_iter().filter(|i| i.bot == ws && i.task == task) { remove(&i.id); }
+    let _ = fs::create_dir_all(dir());
+    let id = format!("{}-{ws}", now());
+    let v = json!({ "bot": ws, "task": task, "text": text, "ts": now(), "action": "switch", "ws": ws, "account": account });
     let _ = fs::write(dir().join(format!("{id}.json")), v.to_string());
 }
 
@@ -42,7 +54,8 @@ pub fn all() -> Vec<Item> {
         let id = p.file_stem()?.to_str()?.to_string();
         let v: Value = serde_json::from_str(&fs::read_to_string(&p).ok()?).ok()?;
         let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-        Some(Item { id, bot: s("bot"), task: s("task"), text: s("text"), ts: v.get("ts").and_then(Value::as_u64).unwrap_or(0) })
+        let switch = (s("action") == "switch").then(|| (s("ws"), s("account")));
+        Some(Item { id, bot: s("bot"), task: s("task"), text: s("text"), ts: v.get("ts").and_then(Value::as_u64).unwrap_or(0), switch })
     }).collect();
     out.sort_by_key(|i| std::cmp::Reverse(i.ts));
     out

@@ -31,8 +31,9 @@ use util::{age, clip, home, Colors};
 // Codex: те же имена событий, но без Notification (уведомление о разрешении шлём сами)
 const CODEX_EVENTS: [&str; 6] =
     ["SessionStart", "UserPromptSubmit", "PermissionRequest", "PostToolUse", "Stop", "SessionEnd"];
-const HOOK_EVENTS: [&str; 7] =
-    ["SessionStart", "UserPromptSubmit", "PermissionRequest", "PostToolUse", "Notification", "Stop", "SessionEnd"];
+// StopFailure — вместо Stop, если ход оборвала ошибка API (так Claude Code сообщает о кончившемся лимите)
+const HOOK_EVENTS: [&str; 8] =
+    ["SessionStart", "UserPromptSubmit", "PermissionRequest", "PostToolUse", "Notification", "Stop", "StopFailure", "SessionEnd"];
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

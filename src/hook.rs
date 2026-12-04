@@ -8,7 +8,8 @@
 // "additionalContext": "…"}}: агент получает их вместе с сообщением владельца (Claude и Codex).
 // Событие → состояние:
 //   SessionStart → свободен · UserPromptSubmit → работает · PermissionRequest → ждёт тебя
-//   PostToolUse → работает (разрешили, продолжил) · Stop → готово · SessionEnd → файл удалён
+//   PostToolUse → работает (разрешили, продолжил) · Stop → готово · StopFailure (ошибка API) → готово с
+//   ошибкой, а лимит подписки — запись «лимит исчерпан» в «Нужно тебе» · SessionEnd → файл удалён
 //   Notification: permission_prompt (не ответил ~6 с) / вопрос → уведомление
 use crate::reg;
 use crate::state::{self, Agent, St};
@@ -185,12 +186,28 @@ pub fn run(kind_arg: &str, account: &str) {
             }
             a.msg = clip(&s("last_assistant_message"), 600);
             state::touch(&mut a, St::Done);
+            if kind == crate::agents::Kind::Codex {
+                if let Some(w) = crate::limits::exhausted(&account) {
+                    crate::limits::alert(&account, a.ws.as_deref(), &format!("{} {:.0}%", w.name, w.used));
+                }
+            }
             // агент в фоне (окно закрыто) — сообщить, что готово
             if let Some(ws) = &a.ws {
                 if !tmux::attached(ws) {
                     let m = clip(&a.msg, 200);
                     notify(&mut a, "готово", &m, false);
                 }
+            }
+        }
+        // Claude: ход оборвала ошибка API (вместо Stop). error = rate_limit, overloaded, authentication_failed…
+        // Лимит подписки — rate_limit с текстом «You've hit your … limit» (просто 429 от перегрузки — не он)
+        "StopFailure" => {
+            let err = s("error");
+            let text = s("last_assistant_message");
+            a.msg = clip(&format!("ошибка: {err} — {text}"), 600);
+            state::touch(&mut a, St::Done);
+            if err == "rate_limit" && text.contains("hit your") && !text.contains("spend limit") {
+                crate::limits::alert(&account, a.ws.as_deref(), &clip(&text, 120));
             }
         }
         _ => return,
