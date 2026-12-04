@@ -59,10 +59,23 @@ impl Kind {
     pub fn has_hooks(&self) -> bool {
         !matches!(self, Kind::Cmd(_))
     }
-    /// Команда для нового разговора; prompt — первое сообщение (для своей команды не нужен).
-    pub fn start(&self, prompt: &str) -> String {
+    /// Флаги «auto mode» — для воркеров ботов (правило владельца): агент работает сам, опасное всё
+    /// равно останавливается. Claude — классификатор auto mode; Codex — песочница workspace-write и
+    /// одобрение по запросу (так раньше раскрывался --full-auto, в 0.174 его уже нет). Пропуск
+    /// разрешений (bypassPermissions, --dangerously-bypass-…, --yolo) — никогда.
+    fn auto_flags(&self) -> &'static str {
+        match self {
+            Kind::Claude => " --permission-mode auto",
+            Kind::Codex => " --sandbox workspace-write --ask-for-approval on-request",
+            Kind::Cmd(_) => "",
+        }
+    }
+    /// Команда для нового разговора; prompt — первое сообщение (для своей команды не нужен);
+    /// auto — в auto mode (воркер бота).
+    pub fn start(&self, prompt: &str, auto: bool) -> String {
+        let flags = if auto { self.auto_flags() } else { "" };
         let with = |bin: &str| {
-            if prompt.trim().is_empty() { bin.to_string() } else { format!("{bin} {}", sh_quote(prompt.trim())) }
+            if prompt.trim().is_empty() { format!("{bin}{flags}") } else { format!("{bin}{flags} {}", sh_quote(prompt.trim())) }
         };
         match self {
             Kind::Claude => with("ccs"),
@@ -71,11 +84,14 @@ impl Kind {
         }
     }
     /// Команда, чтобы продолжить тот же разговор; None — продолжить нельзя (своя команда).
-    pub fn resume(&self, session: &str) -> Option<String> {
+    /// Режим разрешений при --resume не наследуется — у воркера его надо передать снова.
+    pub fn resume(&self, session: &str, auto: bool) -> Option<String> {
         let safe = !session.is_empty() && session.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+        let flags = if auto { self.auto_flags() } else { "" };
         match self {
-            Kind::Claude if safe => Some(format!("ccs --resume {session}")),
-            Kind::Codex if safe => Some(format!("cxs resume {session}")),
+            Kind::Claude if safe => Some(format!("ccs{flags} --resume {session}")),
+            // cxs resume … → codex resume --no-daemon …: флаги — после resume
+            Kind::Codex if safe => Some(format!("cxs resume{flags} {session}")),
             _ => None,
         }
     }
