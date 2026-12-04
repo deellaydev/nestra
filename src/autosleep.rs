@@ -91,11 +91,13 @@ fn blocked(w: &reg::Ws, agents: &[state::Agent], limit: u64, t: u64) -> Option<S
     None
 }
 
-/// nest autosleep [--dry-run]
+/// nest autosleep [--now] [--dry-run]. --now — без порога простоя (game-mode on из extras/gaming):
+/// усыпить всех «готово»/«свободен» сразу; остальные проверки blocked() — те же.
 pub fn cli(args: &[&str]) -> i32 {
-    let dry = matches!(args, ["--dry-run"] | ["-n"]);
-    if !dry && !args.is_empty() { eprintln!("nest autosleep [--dry-run]"); return 2; }
-    let limit = after();
+    let dry = args.iter().any(|a| matches!(*a, "--dry-run" | "-n"));
+    let now_ = args.contains(&"--now");
+    if args.iter().any(|a| !matches!(*a, "--dry-run" | "-n" | "--now")) { eprintln!("nest autosleep [--now] [--dry-run]"); return 2; }
+    let limit = if now_ { 1 } else { after() };
     if limit == 0 { if dry { println!("автосон выключен (nest config sleep-after 30m)"); } return 0; }
     let agents = state::all();
     let t = now();
@@ -119,7 +121,8 @@ pub fn cli(args: &[&str]) -> i32 {
         }
     }
     if !slept.is_empty() {
-        let msg = format!("усыпил: {} (простой {}+ мин)", slept.join(", "), limit / 60);
+        let msg = if now_ { format!("усыпил: {}", slept.join(", ")) }
+            else { format!("усыпил: {} (простой {}+ мин)", slept.join(", "), limit / 60) };
         crate::util::fire("notify-send", &["-a", "nest", "-u", "low", "-i", "utilities-terminal", "nest", &msg]);
         crate::hook::bar_refresh();
         println!("{msg}");
