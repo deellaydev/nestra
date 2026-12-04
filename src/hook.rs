@@ -1,8 +1,11 @@
 // `nest hook [claude|codex] [--account <имя>]` — вызывается агентом на события: Claude Code (хуки в
 // settings.json аккаунта, стандартный — ~/.claude) или Codex (hooks.json аккаунта, стандартный — ~/.codex). У обоих одинаковые имена событий
 // и поля (session_id, cwd, prompt, tool_name, last_assistant_message).
-// Только наблюдает: ничего не печатает в stdout и всегда выходит с кодом 0 —
-// так хук не может ни заблокировать, ни изменить работу агента.
+// Наблюдает: всегда выходит с кодом 0 и ничего не печатает в stdout — так хук не может ни
+// заблокировать, ни изменить работу агента. ОДНО исключение: UserPromptSubmit у бота, для которого
+// накопились строки «[nest] воркер …» (окно было открыто, печатать в него нельзя, см. watch.rs) —
+// тогда в stdout JSON {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
+// "additionalContext": "…"}}: агент получает их вместе с сообщением владельца (Claude и Codex).
 // Событие → состояние:
 //   SessionStart → свободен · UserPromptSubmit → работает · PermissionRequest → ждёт тебя
 //   PostToolUse → работает (разрешили, продолжил) · Stop → готово · SessionEnd → файл удалён
@@ -199,6 +202,15 @@ pub fn run(kind_arg: &str, account: &str) {
     if let Some(ws) = &a.ws {
         let task = (event == "UserPromptSubmit").then_some(a.task.as_str());
         reg::note(ws, &session, task);
+        // единственный случай, когда хук пишет в stdout: строки от воркеров, накопленные, пока окно
+        // бота было открыто, — вместе с этим сообщением владельца
+        if event == "UserPromptSubmit" {
+            if let Some(ctx) = crate::watch::take(ws) {
+                let out = serde_json::json!({ "hookSpecificOutput": {
+                    "hookEventName": "UserPromptSubmit", "additionalContext": ctx } });
+                println!("{out}");
+            }
+        }
     }
     if a.state != before {
         bar_refresh();

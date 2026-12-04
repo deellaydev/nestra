@@ -1,12 +1,17 @@
 // Бот следит за своими агентами. Агент бота — полноценное пространство nest, заведённое `nest new`
 // из сессии бота (в реестре parent = имя бота). Когда у него меняется статус (готово / ждёт /
-// закрылся / упал), nest сообщает боту одной строкой «[nest] воркер <имя>: …»:
-//   бот жив и не ждёт тебя — прямо в его окно (tmux send; если он занят, Claude/Codex поставят
-//     сообщение в очередь);
-//   бот спит (или его агент закрыт) — запись в ~/.local/share/nest/pending/<бот>.txt (её отдаст
-//     хук бота при его следующем SessionStart/Stop) и строка в «Нужно тебе» от имени бота;
-//   бот сам ждёт разрешения/ответа — только запись: Enter в окне сейчас ответил бы на ЕГО вопрос
-//     (а разрешение по умолчанию — «да»), так что в окно не печатаем.
+// закрылся / упал), nest сообщает боту одной строкой «[nest] воркер <имя>: …».
+// Печатать в окно бота (tmux send + Enter) можно ТОЛЬКО когда окно закрыто — к tmux-сессии бота
+// не подключён ни один клиент: иначе владелец, может быть, как раз набирает боту сообщение, и его
+// недописанный текст ушёл бы вместе с нашей строкой (так и случилось на живом боте).
+//   окно закрыто, бот жив и не ждёт тебя — прямо в окно (вместе со всем, что накопилось);
+//   окно открыто — запись в ~/.local/share/nest/pending/<бот>.txt и обычное уведомление владельцу;
+//     запись бот получит вместе со СЛЕДУЮЩИМ сообщением владельца: хук UserPromptSubmit отдаёт её
+//     как additionalContext (у Claude и у Codex формат одинаковый — hookSpecificOutput);
+//   бот спит (или его агент закрыт) — запись + строка в «Нужно тебе» от имени бота;
+//   бот сам ждёт разрешения/ответа — только запись: Enter в окне сейчас ответил бы на ЕГО вопрос.
+// Накопленное отдаёт и хук бота, когда он свободен (SessionStart/Stop), — но тоже только при
+// закрытом окне.
 // Только смена статуса, не каждое событие хука: зовут из hook.rs при before != after.
 use crate::reg;
 use crate::state::{self, St};
@@ -37,9 +42,19 @@ pub fn report(ws: &str, what: &str) {
 fn tell(bot: &str, line: &str) {
     let agent = state::all().into_iter().find(|a| a.ws.as_deref() == Some(bot));
     match agent {
-        Some(a) if tmux::exists(bot) && a.state != St::Waiting => tmux::send(bot, line),
-        Some(_) => keep(bot, line), // ждёт тебя — подождёт и сообщение
-        None => {
+        Some(a) if tmux::exists(bot) => {
+            keep(bot, line);
+            if tmux::attached(bot) {
+                // окно открыто — не печатаем (владелец может набирать текст); отдаст хук
+                // UserPromptSubmit со следующим сообщением владельца
+                crate::util::fire("notify-send", &["-a", "nest", "-i", "utilities-terminal", "-u", "normal",
+                    &format!("{bot}: от воркера"), &format!("{line}\nбот узнает со следующим твоим сообщением")]);
+            } else if a.state != St::Waiting {
+                flush(bot); // окно закрыто и бот не ждёт тебя — можно печатать
+            }
+            // ждёт тебя — подождёт и сообщение
+        }
+        _ => {
             keep(bot, line);
             crate::inbox::append(bot, INBOX_TASK, line);
             crate::hook::bar_refresh();
@@ -56,20 +71,38 @@ fn keep(bot: &str, line: &str) {
     let _ = fs::write(p, t);
 }
 
-/// Из хука бота, когда он свободен (SessionStart после пробуждения, Stop): отдать накопленное
-/// одной строкой — перевод строки в поле ввода агента означал бы «отправить» посреди текста.
+/// Накопленное одной строкой — перевод строки в поле ввода агента означал бы «отправить» посреди текста.
+fn joined(t: &str) -> Option<String> {
+    let lines: Vec<&str> = t.lines().filter(|l| !l.trim().is_empty()).collect();
+    match lines.len() {
+        0 => None,
+        1 => Some(lines[0].to_string()),
+        _ => Some(format!("[nest] пока тебя не было: {}",
+            lines.iter().map(|l| l.trim_start_matches("[nest] ")).collect::<Vec<_>>().join(" · "))),
+    }
+}
+
+/// Из хука бота, когда он свободен (SessionStart после пробуждения, Stop), и из tell: напечатать
+/// накопленное в окно — только если к сессии не подключён ни один клиент (окно закрыто).
 pub fn flush(bot: &str) {
     let p = pending(bot);
+    if !p.is_file() || !tmux::exists(bot) || tmux::attached(bot) {
+        return; // окно открыто — отдаст UserPromptSubmit вместе с сообщением владельца
+    }
     let Ok(t) = fs::read_to_string(&p) else { return };
     let _ = fs::remove_file(&p);
-    let lines: Vec<&str> = t.lines().filter(|l| !l.trim().is_empty()).collect();
-    if lines.is_empty() || !tmux::exists(bot) {
-        return;
+    if let Some(msg) = joined(&t) {
+        tmux::send(bot, &msg);
     }
-    let msg = if lines.len() == 1 { lines[0].to_string() } else {
-        format!("[nest] пока тебя не было: {}", lines.iter().map(|l| l.trim_start_matches("[nest] ")).collect::<Vec<_>>().join(" · "))
-    };
-    tmux::send(bot, &msg);
+}
+
+/// Из хука UserPromptSubmit бота: забрать накопленное, чтобы отдать агенту как additionalContext
+/// вместе с сообщением владельца (None — ничего не накопилось).
+pub fn take(bot: &str) -> Option<String> {
+    let p = pending(bot);
+    let t = fs::read_to_string(&p).ok()?;
+    let _ = fs::remove_file(&p);
+    joined(&t)
 }
 
 /// Подпись к смене статуса агента (None — об этом боту не сообщаем: «работает», «свободен»).
