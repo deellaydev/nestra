@@ -7,12 +7,15 @@
 //   nest hook                    — вызывается Claude Code (не вручную)
 //   nest profile … · nest account …  — профили и аккаунты (profile.rs)
 //   nest gc [--dry-run]          — убрать отработавшие worktree (gc.rs; ещё таймер и хук)
+//   nest autosleep [--dry-run]   — усыпить простаивающих (autosleep.rs; таймер раз в 5 мин)
+//   nest config sleep-after 30m  — порог автосна (0 — выключен)
 //   nest docker [--profile П]    — Docker профилей: демон, контейнеры, память (docker.rs)
 //   nest board [имя]             — доски профиля: Excalidraw в окне Chrome (boards.rs)
 //   nest bar                     — строка для polybar
 mod accinfo;
 mod agents;
 mod atlas;
+mod autosleep;
 mod boards;
 mod bots;
 mod chain;
@@ -73,6 +76,8 @@ fn main() {
         ["settings", rest @ ..] => settings::cli(rest),
         ["docker", rest @ ..] => docker::cli(rest),
         ["gc", rest @ ..] => gc::cli(rest),
+        ["autosleep", rest @ ..] => autosleep::cli(rest),
+        ["config", rest @ ..] => autosleep::config_cli(rest),
         ["board", rest @ ..] | ["boards", rest @ ..] => boards::cli(rest),
         ["plugins", rest @ ..] => skills::plugins_cli(rest),
         ["side", rest @ ..] => side::cli(rest),

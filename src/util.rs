@@ -58,6 +58,15 @@ pub fn age(since: u64) -> String {
     }
 }
 
+/// Строка с отметкой времени в журнал ~/.local/state/nest/<file>.
+pub fn log(file: &str, line: &str) {
+    use std::io::Write;
+    let _ = fs::create_dir_all(state_dir());
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(state_dir().join(file)) {
+        let _ = writeln!(f, "{}\t{line}", stamp(now()));
+    }
+}
+
 /// Запустить и не ждать вывода; ошибки не важны (уведомления, polybar).
 pub fn fire(cmd: &str, args: &[&str]) {
     let _ = Command::new(cmd)

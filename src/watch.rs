@@ -32,16 +32,26 @@ pub fn parent_of(ws: &str) -> Option<String> {
     (!p.is_empty() && reg::load(&p).map(|b| b.bot).unwrap_or(false)).then_some(p)
 }
 
+/// Есть ли незабранное для пространства (строки воркеров, nest send при открытом окне).
+pub fn has_pending(ws: &str) -> bool {
+    fs::metadata(pending(ws)).map(|m| m.len() > 0).unwrap_or(false)
+}
+
 /// Сообщить боту-хозяину пространства ws, что с ним случилось.
 pub fn report(ws: &str, what: &str) {
     if let Some(bot) = parent_of(ws) {
-        // последнее событие воркера — панели бота (side.rs): живого агента уже нет, а «упал» или
-        // «закрылся» видно только отсюда
-        let p = crate::util::state_dir().join("events").join(ws);
-        let _ = fs::create_dir_all(p.parent().unwrap());
-        let _ = fs::write(p, format!("{}\t{}", crate::util::now(), what.replace('\n', " ")));
+        event(ws, what);
         tell(&bot, &format!("[nest] воркер {ws}: {}", clip(what, 160)));
     }
+}
+
+/// Последнее событие воркера — панели бота (side.rs): живого агента уже нет, а «упал» или
+/// «закрылся» видно только отсюда.
+pub fn event(ws: &str, what: &str) {
+    if parent_of(ws).is_none() { return; }
+    let p = crate::util::state_dir().join("events").join(ws);
+    let _ = fs::create_dir_all(p.parent().unwrap());
+    let _ = fs::write(p, format!("{}\t{}", crate::util::now(), what.replace('\n', " ")));
 }
 
 fn tell(bot: &str, line: &str) {

@@ -15,7 +15,7 @@
 // или «убираю».
 use crate::reg::{self, Ws};
 use crate::state::{self, St};
-use crate::util::{now, state_dir};
+use crate::util::state_dir;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -176,14 +176,6 @@ pub fn check(w: &Ws) -> Option<Check> {
     Some(c)
 }
 
-fn log(line: &str) {
-    use std::io::Write;
-    let _ = fs::create_dir_all(state_dir());
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(state_dir().join("gc.log")) {
-        let _ = writeln!(f, "{}\t{line}", crate::util::stamp(now()));
-    }
-}
-
 /// Убрать: агент, worktree, ветку, запись. Err — что помешало (пространство тогда остаётся, может уснуть).
 fn remove(c: &Check) -> Result<String, String> {
     set_mark(&c.ws, Some("убираю"));
@@ -246,12 +238,12 @@ pub fn cli(args: &[&str]) -> i32 {
             match remove(&c) {
                 Ok(br) => {
                     let msg = format!("убрал worktree {} ({}); {br}", c.dir, c.how);
-                    log(&format!("{}\t{msg}", c.ws));
+                    crate::util::log("gc.log", &format!("{}\t{msg}", c.ws));
                     crate::util::fire("notify-send", &["-a", "nest", "-i", "user-trash", &format!("nest: {}", c.ws), &msg]);
                     done.push(format!("  {:<20} {msg}", c.ws));
                 }
                 Err(e) => {
-                    log(&format!("{}\tне убран: {e}", c.ws));
+                    crate::util::log("gc.log", &format!("{}\tне убран: {e}", c.ws));
                     left.push(format!("  {:<20} {} — осталось: {e}", c.ws, c.branch));
                 }
             }

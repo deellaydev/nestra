@@ -195,6 +195,15 @@ pub fn sleep(name: &str) {
     crate::gc::spawn(name); // worktree отработал и ветка влита — убрать
 }
 
+/// Автосон по простою (autosleep.rs): как sleep, но боту-хозяину строку не печатаем — она начала бы
+/// его ход ради «воркер уснул»; событие видно в его панели, а nest send спящему подскажет nest wake.
+pub fn sleep_quiet(name: &str) {
+    tmux::kill(name);
+    crate::state::forget_ws(name);
+    crate::watch::event(name, "усыплён по простою (nest wake — поднять)");
+    crate::gc::spawn(name);
+}
+
 /// Удалить из списка совсем. Папка и worktree на диске остаются; агенты бота — тоже.
 pub fn forget(name: &str) {
     crate::watch::report(name, "удалён из nest");
