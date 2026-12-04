@@ -1,7 +1,8 @@
 // tmux на своём сокете (-L nest): сессия = рабочее пространство, агент живёт в ней в фоне.
-// У бота окно делится: слева агент, справа панель `nest side` (side.rs). Поэтому всё, что пишет в
-// агента или читает его экран (send, capture), адресует ПАНЕЛЬ АГЕНТА явно (agent_pane), а не сессию:
-// цель «=имя:» — активная панель, а ею после клика бывает и панель side.
+// У бота окно делится на три: слева навигация по профилю (`nest side --left`), в центре агент, справа
+// панель бота (`nest side`) — side.rs. Поэтому всё, что пишет в агента или читает его экран (send,
+// capture, накопленное боту), адресует ПАНЕЛЬ АГЕНТА явно (agent_pane, метка @nest_agent), а не сессию:
+// цель «=имя:» — активная панель, а ею после клика или Ctrl+B ← → бывает и боковая.
 use crate::util::state_dir;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
@@ -21,6 +22,7 @@ fn conf_path() -> PathBuf {
     let p = state_dir().join("tmux.conf");
     let exe = std::env::current_exe().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|_| "nest".into());
     let text = CONF.replace("@NEST@", &exe).replace("@SOCK@", &socket());
+    let text = colorize(&text);
     if std::fs::read_to_string(&p).map(|t| t != text).unwrap_or(true) {
         let _ = std::fs::create_dir_all(state_dir());
         if std::fs::write(&p, &text).is_ok() {
@@ -30,6 +32,28 @@ fn conf_path() -> PathBuf {
     }
     p
 }
+
+/// Цвета темы в конфиг: неактивные панели чуть темнее и тише активной (фон — между bg темы и
+/// чёрным, текст по умолчанию — между fg и bg), рамка активной — accent. Свои цвета программ
+/// (Claude, Codex) не меняются: приглушается только «цвет по умолчанию».
+fn colorize(text: &str) -> String {
+    let c = crate::util::Colors::load();
+    let mix = |a: (u8, u8, u8), b: (u8, u8, u8), t: f32| {
+        let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+        format!("#{:02x}{:02x}{:02x}", m(a.0, b.0), m(a.1, b.1), m(a.2, b.2))
+    };
+    let (bg, fg) = (c.rgb("bg"), c.rgb("fg"));
+    // светлая тема (таких пока нет): затемнять фон к чёрному нельзя — тёмный текст потеряется
+    let light = bg.0 as u32 + bg.1 as u32 + bg.2 as u32 > 3 * 160;
+    text.replace("@DIM_BG@", &mix(bg, (0, 0, 0), if light { DIM_BG / 4.0 } else { DIM_BG }))
+        .replace("@DIM_FG@", &mix(fg, bg, DIM_FG))
+        .replace("@BORDER@", &c.hex("surface"))
+        .replace("@BORDER_ON@", &c.hex("accent"))
+}
+
+/// Насколько темнее фон неактивной панели (доля к чёрному) и тише её текст (доля к фону).
+const DIM_BG: f32 = 0.28;
+const DIM_FG: f32 = 0.22;
 
 fn tmux(args: &[&str]) -> Option<Output> {
     tmux_env(args, None)
@@ -121,8 +145,16 @@ pub fn kill(name: &str) {
     let _ = tmux(&["kill-session", "-t", &format!("={name}")]);
 }
 
-/// Панели сессии: (id, это агент, это side). Порядок — как у tmux (окна, потом панели).
-pub fn panes(name: &str) -> Vec<(String, bool, bool)> {
+/// Панель сессии. side: "" — не боковая, "left" — навигация, "right" — панель бота
+/// (у сессий прошлой версии метка «1» — это правая).
+pub struct Pane {
+    pub id: String,
+    pub agent: bool,
+    pub side: String,
+}
+
+/// Панели сессии. Порядок — как у tmux (окна, потом панели).
+pub fn panes(name: &str) -> Vec<Pane> {
     let Some(out) = tmux(&["list-panes", "-s", "-t", &format!("={name}"), "-F", "#{pane_id}\t#{@nest_agent}\t#{@nest_side}"]) else {
         return vec![];
     };
@@ -131,15 +163,19 @@ pub fn panes(name: &str) -> Vec<(String, bool, bool)> {
     }
     String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| {
         let f: Vec<&str> = l.split('\t').collect();
-        (f.len() == 3).then(|| (f[0].to_string(), !f[1].is_empty(), !f[2].is_empty()))
+        (f.len() == 3).then(|| Pane {
+            id: f[0].to_string(),
+            agent: !f[1].is_empty(),
+            side: match f[2] { "" => String::new(), "left" => "left".into(), _ => "right".into() },
+        })
     }).collect()
 }
 
 /// Цель для send/capture: панель агента. Помеченная @nest_agent (её метит new_session и side перед
-/// делением окна); у старых сессий — первая панель, которая не side; нет и такой — сессия (как раньше).
+/// делением окна); у старых сессий — первая панель, которая не боковая; нет и такой — сессия (как раньше).
 pub fn agent_pane(name: &str) -> String {
     let p = panes(name);
-    p.iter().find(|x| x.1).or_else(|| p.iter().find(|x| !x.2)).map(|x| x.0.clone())
+    p.iter().find(|x| x.agent).or_else(|| p.iter().find(|x| x.side.is_empty())).map(|x| x.id.clone())
         .unwrap_or_else(|| format!("={name}:"))
 }
 

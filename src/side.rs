@@ -1,16 +1,21 @@
-// Панель бота: окно бота (tmux-сессия) делится — слева агент (~65%), справа `nest side <бот>`:
-// его воркеры (пространства с parent = бот) со статусом, временем и строкой ответа/задачи, внизу
-// лимиты аккаунта бота и его MCP. Enter или клик по воркеру — открыть его окно.
+// Окно бота — три панели tmux: СЛЕВА навигация по профилю (`nest side --left <бот>`, nav.rs): боты
+// профиля и его агенты без бота; В ЦЕНТРЕ чат агента бота; СПРАВА всё о боте (`nest side <бот>`):
+// воркеры (пространства с parent = бот), джобы (задачи по расписанию: итог прошлого запуска, когда
+// следующий), внизу аккаунт, лимиты и MCP. Enter или клик по боту / агенту / воркеру — открыть его окно,
+// по джобе — её последний ответ (всплывающее окно tmux), r на джобе — запустить сейчас.
 //
-// Панель живёт, только пока окно бота открыто: её ставит и убирает `nest side fit <сессия>` из хуков
-// tmux (client-attached / -resized / -detached, pane-exited — tmux.conf). Окно уже 100 колонок —
-// панели нет. Выключить у бота: Ctrl+B S, q в самой панели или `nest side off <бот>` (поле side_off).
+// Панели живут, только пока окно бота открыто: их ставит и убирает `nest side fit <сессия>` из хуков
+// tmux (client-attached / -resized / -detached, pane-exited — tmux.conf). Чат главный: при узком окне
+// сначала уходит левая, потом правая (plan). Выключить у бота: Ctrl+B B (левая) / Ctrl+B S (правая),
+// q в самой панели, `nest side off [--left|--right] <бот>` — запоминается (реестр: left_off, side_off);
+// возвращаются теми же клавишами или `nest side on`.
 //
-// Агентская панель помечена @nest_agent, панель side — @nest_side: send/capture адресуют агента
-// явно (tmux::agent_pane), иначе текст мог бы уйти в панель side, если в фокусе она.
+// Агентская панель помечена @nest_agent, боковые — @nest_side (left / right): send/capture адресуют
+// агента явно (tmux::agent_pane), иначе текст мог бы уйти в боковую, если в фокусе она.
 // Обновление: раз в 2 с сверяет время изменения файлов состояния (агенты, реестр, события воркеров,
-// лимиты, файлы MCP) и перечитывает данные, только если что-то поменялось (и раз в 30 с — на всякий
-// случай). Агентов, сети и tmux на каждом шаге не зовёт.
+// джобы, «Нужно тебе», лимиты, файлы MCP) и перечитывает данные, только если что-то поменялось (и раз
+// в 30 с — на всякий случай). Время следующего запуска джоб — один `systemctl --user show` не чаще
+// раза в 60 с. Агентов, сети и tmux на каждом шаге не зовёт.
 use crate::reg::{self, Ws};
 use crate::state::{self, St};
 use crate::tmux;
@@ -22,55 +27,108 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
-/// Уже этого — без панели (чату агента нужно место).
-const MIN_COLS: u32 = 100;
-/// Доля окна под панель.
-const SIDE_PCT: &str = "35%";
+/// Сколько колонок должно остаться чату: с правой панелью и с обеими (левая уходит первой).
+const CHAT_MIN: u32 = 65;
+const CHAT_MIN_LEFT: u32 = 80;
 
 /// Бот: отмечен в реестре или лежит в папке ботов своего профиля.
 pub fn is_bot(w: &Ws) -> bool {
     w.bot || (!w.dir.is_empty() && Path::new(&w.dir).starts_with(crate::bots::bots_dir(&w.profile_name())))
 }
 
+/// Ширина панелей (левая, правая) для окна шириной width.
+fn widths(width: u32) -> (u32, u32) {
+    ((width * 17 / 100).clamp(24, 30), (width * 28 / 100).clamp(34, 46))
+}
+
+/// Какие панели ставить (ширина или None): правая — если чату остаётся CHAT_MIN, левая — если после
+/// неё и правой остаётся CHAT_MIN_LEFT. При 140×… — только правая, от ~150 — обе, уже 100 — ни одной.
+fn plan(width: u32, left: bool, right: bool) -> (Option<u32>, Option<u32>) {
+    let (lw, rw) = widths(width);
+    let right = right && width >= rw + 1 + CHAT_MIN;
+    let left = left && width >= lw + 1 + if right { rw + 1 } else { 0 } + CHAT_MIN_LEFT;
+    (left.then_some(lw), right.then_some(rw))
+}
+
 pub fn cli(rest: &[&str]) -> i32 {
     match rest {
         ["fit", name] => { fit(name); 0 }
-        ["toggle", name] => switch(name, None),
-        ["on", name] => switch(name, Some(true)),
-        ["off", name] => switch(name, Some(false)),
-        [bot] => match run(bot) {
-            Ok(()) => 0,
-            Err(e) => { eprintln!("nest: {e}"); 1 }
-        },
-        _ => {
-            eprintln!("nest side <бот>                панель (её ставит tmux в окне бота)\n\
-                       nest side on|off|toggle <бот>  панель в окне бота: включить / выключить");
-            2
+        [op @ ("on" | "off" | "toggle"), args @ ..] => {
+            let left = args.contains(&"--left");
+            let right = args.contains(&"--right");
+            let names: Vec<&&str> = args.iter().filter(|a| !a.starts_with("--")).collect();
+            let [name] = names.as_slice() else { return usage() };
+            // без флага — обе
+            let (l, r) = if left || right { (left, right) } else { (true, true) };
+            switch(name, l, r, match *op { "on" => Some(true), "off" => Some(false), _ => None })
         }
+        ["--left", bot] => report(crate::nav::run(bot)),
+        ["--right", bot] | [bot] => report(run(bot)),
+        _ => usage(),
     }
 }
 
-/// Включить / выключить панель у бота (None — наоборот) и сразу поправить открытое окно.
-fn switch(name: &str, on: Option<bool>) -> i32 {
-    let Some(mut w) = reg::load(name) else {
+fn usage() -> i32 {
+    eprintln!("nest side [--left] <бот>                        панель (их ставит tmux в окне бота)\n\
+               nest side on|off|toggle [--left|--right] <бот>  панели в окне бота: включить / выключить\n\
+                                                               (без флага — обе)");
+    2
+}
+
+fn report(r: std::io::Result<()>) -> i32 {
+    match r {
+        Ok(()) => 0,
+        Err(e) => { eprintln!("nest: {e}"); 1 }
+    }
+}
+
+/// Включена ли панель у бота.
+fn shown(w: &Ws, left: bool) -> bool {
+    if left { !reg::flag(&w.name, "left_off") } else { !w.side_off }
+}
+
+/// Выключить или включить панель (левая и/или правая) у бота навсегда: q в панели, Ctrl+B B / S.
+pub fn set_shown(name: &str, left: bool, on: bool) {
+    if left {
+        reg::set_flag(name, "left_off", !on);
+    } else if let Some(mut w) = reg::load(name) {
+        w.side_off = !on;
+        reg::save(&w);
+    }
+}
+
+/// Включить / выключить панели (None — наоборот; для двух сразу: хоть одна есть — убрать обе)
+/// и сразу поправить открытое окно.
+fn switch(name: &str, left: bool, right: bool, on: Option<bool>) -> i32 {
+    let Some(w) = reg::load(name) else {
         eprintln!("nest: нет пространства «{name}»");
         return 1;
     };
     if !is_bot(&w) {
-        eprintln!("nest: «{name}» — не бот, панели у него нет");
+        eprintln!("nest: «{name}» — не бот, панелей у него нет");
         return 1;
     }
-    w.side_off = !on.unwrap_or(w.side_off);
-    reg::save(&w);
+    let any = (left && shown(&w, true)) || (right && shown(&w, false));
+    let on = on.unwrap_or(!any);
+    if left { set_shown(name, true, on); }
+    if right { set_shown(name, false, on); }
+    // включил сам — защита «упала сразу после запуска» (5 с) не мешает вернуть только что убранную
+    for t in ["@nest_left_t", "@nest_side_t"] {
+        let _ = tmux::run(&["set-option", "-u", "-t", &format!("={name}"), t]);
+    }
     fit(name);
-    println!("панель бота «{name}»: {}", if w.side_off { "выключена" } else { "включена" });
+    let w = reg::load(name).unwrap_or(w);
+    let word = |b: bool| if b { "включена" } else { "выключена" };
+    println!("бот «{name}»: левая панель {}, правая {}", word(shown(&w, true)), word(shown(&w, false)));
     0
 }
 
-/// Поставить или убрать панель по обстоятельствам. Зовут хуки tmux — бывает по два сразу
+/// Поставить или убрать панели по обстоятельствам. Зовут хуки tmux — бывает по два сразу
 /// (attached + resized), поэтому под замком: иначе панелей стало бы две.
 pub fn fit(name: &str) {
     let lock = crate::util::state_dir().join(format!("side-{name}.lock"));
@@ -78,119 +136,105 @@ pub fn fit(name: &str) {
     let Ok(f) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock) else { return };
     if f.lock().is_err() { return; }
     let panes = tmux::panes(name);
-    let sides: Vec<&(String, bool, bool)> = panes.iter().filter(|p| p.2).collect();
-    let agents: Vec<&(String, bool, bool)> = panes.iter().filter(|p| !p.2).collect();
     if panes.is_empty() { return; }
-    let kill = |sides: &[&(String, bool, bool)]| for s in sides { let _ = tmux::run(&["kill-pane", "-t", &s.0]); };
+    let of = |k: &str| panes.iter().filter(|p| p.side == k).map(|p| p.id.clone()).collect::<Vec<_>>();
+    let (lefts, rights) = (of("left"), of("right"));
+    let agents: Vec<&tmux::Pane> = panes.iter().filter(|p| p.side.is_empty()).collect();
+    let kill = |ids: &[String]| for id in ids { let _ = tmux::run(&["kill-pane", "-t", id]); };
     if agents.is_empty() {
-        kill(&sides); // агент и его оболочка ушли — панель одна держала бы сессию «живой»
+        // агент и его оболочка ушли — панели одни держали бы сессию «живой»
+        kill(&lefts);
+        kill(&rights);
         return;
     }
-    let info = tmux::run(&["display-message", "-p", "-t", &format!("={name}:"), "#{window_width}\t#{session_attached}\t#{@nest_side_t}"])
-        .unwrap_or_default();
-    let f: Vec<&str> = info.trim().split('\t').collect();
-    let width: u32 = f.first().and_then(|x| x.parse().ok()).unwrap_or(0);
-    let attached: u32 = f.get(1).and_then(|x| x.parse().ok()).unwrap_or(0);
-    let made: u64 = f.get(2).and_then(|x| x.parse().ok()).unwrap_or(0);
-    let want = reg::load(name).map(|w| is_bot(&w) && !w.side_off).unwrap_or(false) && attached > 0 && width >= MIN_COLS;
-    if !want {
-        kill(&sides);
-        return;
-    }
-    // панель уже есть; или её только что поставили и она сразу закрылась (упала) — не по кругу
-    if !sides.is_empty() || now().saturating_sub(made) < 5 {
-        return;
-    }
-    let agent = agents.iter().find(|p| p.1).unwrap_or(&agents[0]);
-    if !agent.1 { tmux::mark_agent(&agent.0); } // старая сессия: пометить агента, пока он один
-    let exe = std::env::current_exe().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|_| "nest".into());
-    let sock = format!("NEST_TMUX={}", tmux::socket());
-    // -d: фокус остаётся у агента; несколько аргументов — tmux запускает без shell
-    if let Some(id) = tmux::run(&["split-window", "-d", "-h", "-l", SIDE_PCT, "-t", &agent.0, "-e", &sock,
-                                  "-P", "-F", "#{pane_id}", &exe, "side", name]) {
-        let _ = tmux::run(&["set-option", "-p", "-t", id.trim(), "@nest_side", "1"]);
-        let _ = tmux::run(&["set-option", "-t", &format!("={name}"), "@nest_side_t", &now().to_string()]);
-    }
-}
-
-// ---------- сама панель ----------
-
-struct Item {
-    ws: String,   // имя пространства — по нему открываем
-    name: String, // что показываем: название (r) или имя
-    icon: &'static str,
-    label: &'static str,
-    color: &'static str,
-    since: u64,
-    line: String,
-}
-
-#[derive(Default)]
-struct Data {
-    items: Vec<Item>,
-    account: String,
-    login: (String, &'static str),
-    limits: Vec<crate::limits::Seen>,
-    mcp: Vec<String>,
-    missing: bool, // бота нет в реестре
-}
-
-fn load(bot: &str) -> Data {
-    let Some(w) = reg::load(bot) else { return Data { missing: true, ..Default::default() } };
-    let agents = state::all();
-    let live: Vec<String> = tmux::sessions().into_iter().map(|s| s.name).collect();
-    let mut items: Vec<(u8, Item)> = reg::all().into_iter().filter(|x| x.parent == bot).map(|x| {
-        let a = agents.iter().find(|a| a.ws.as_deref() == Some(x.name.as_str()));
-        let ev = crate::watch::last_event(&x.name);
-        let task = a.map(|a| a.task.clone()).filter(|t| !t.is_empty()).unwrap_or_else(|| x.task.clone());
-        let first = |s: &str| s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
-        let (rank, icon, label, color, since, line) = match a {
-            Some(a) => match a.state {
-                St::Waiting => (0, "●", "ждёт тебя", "red", a.since, first(&a.msg)),
-                St::Working => (1, "◐", "работает", "yellow", a.since, first(&task)),
-                St::Done => (2, "✓", "готово", "green", a.since, first(if a.msg.is_empty() { &task } else { &a.msg })),
-                St::Idle => (3, "○", "свободен", "muted", a.since, first(&task)),
-            },
-            None => {
-                let (ts, what) = ev.clone().unwrap_or((x.touched.max(x.created), String::new()));
-                if what.starts_with("упал") { (0, "✗", "упал", "red", ts, first(&task)) }
-                else if live.contains(&x.name) && what.starts_with("закрылся") { (4, "■", "закрылся", "muted", ts, first(&task)) }
-                else if live.contains(&x.name) { (4, "…", "запуск", "muted", x.touched.max(x.created), first(&task)) }
-                else { (5, "☾", "спит", "muted", ts, first(&task)) }
-            }
-        };
-        (rank, Item { ws: x.name.clone(), name: if x.title.is_empty() { x.name.clone() } else { x.title.clone() }, icon, label, color, since, line })
-    }).collect();
-    items.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.name.cmp(&b.1.name)));
-    let mut d = Data { items: items.into_iter().map(|x| x.1).collect(), ..Default::default() };
-    if let Some(acc) = w.account() {
-        let i = crate::accinfo::get(&acc);
-        d.account = acc.name.clone();
-        d.login = i.login_short();
-        d.limits = i.limits;
-    }
-    d.mcp = crate::mcp::for_ws(&w).into_iter().map(|(_, s)| {
-        if s.note.is_empty() { s.name } else { format!("{} ({})", s.name, s.note) }
-    }).collect();
-    d
-}
-
-/// Что поменялось с прошлого раза: самое свежее время изменения среди файлов состояния.
-fn files_of(bot: &str) -> Vec<PathBuf> {
-    let mut v = vec![crate::util::agents_dir(), crate::util::data_dir().join("workspaces"),
-                     crate::util::state_dir().join("events"), crate::util::state_dir().join("limits")];
-    if let Some(w) = reg::load(bot) {
-        let d = Path::new(&w.dir);
-        v.extend([d.join(".mcp.json"), d.join(".claude/settings.local.json"), d.join(".codex/config.toml")]);
-        if let Some(a) = w.account() {
-            v.push(a.claude_json());
-            v.push(a.config_dir().join("config.toml"));
+    let info = tmux::run(&["display-message", "-p", "-t", &format!("={name}:"),
+                           "#{window_width}\t#{session_attached}\t#{@nest_side_t}\t#{@nest_left_t}"]).unwrap_or_default();
+    let f: Vec<&str> = info.trim_end_matches('\n').split('\t').collect();
+    let num = |i: usize| f.get(i).and_then(|x| x.parse::<u64>().ok()).unwrap_or(0);
+    let (width, attached, made_r, made_l) = (num(0) as u32, num(1), num(2), num(3));
+    let w = reg::load(name).filter(is_bot);
+    let (want_l, want_r) = match &w {
+        Some(w) if attached > 0 => plan(width, shown(w, true), shown(w, false)),
+        _ => (None, None),
+    };
+    // лишние — долой (и дубли, если их всё-таки стало две)
+    for (have, want) in [(&lefts, want_l), (&rights, want_r)] {
+        match want {
+            None => kill(have),
+            Some(_) if have.len() > 1 => kill(&have[1..]),
+            _ => {}
         }
     }
-    v
+    let agent = agents.iter().find(|p| p.agent).unwrap_or(&agents[0]);
+    if (want_l.is_some() || want_r.is_some()) && !agent.agent {
+        tmux::mark_agent(&agent.id); // старая сессия: пометить агента, пока он не боковой
+    }
+    let exe = std::env::current_exe().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|_| "nest".into());
+    let sock = format!("NEST_TMUX={}", tmux::socket());
+    // недостающие: сначала правая, потом левая (-b — слева от агента). -d: фокус остаётся у агента;
+    // несколько аргументов — tmux запускает без shell. Поставили и она сразу закрылась (упала,
+    // <5 с) — не по кругу.
+    let add = |cols: u32, left: bool, made: u64| {
+        if now().saturating_sub(made) < 5 { return; }
+        let cols = cols.to_string();
+        let mut a = vec!["split-window", "-d", "-h"];
+        if left { a.push("-b"); }
+        a.extend(["-l", &cols, "-t", &agent.id, "-e", &sock, "-P", "-F", "#{pane_id}", &exe, "side"]);
+        if left { a.push("--left"); }
+        a.push(name);
+        if let Some(id) = tmux::run(&a) {
+            let _ = tmux::run(&["set-option", "-p", "-t", id.trim(), "@nest_side", if left { "left" } else { "right" }]);
+            let _ = tmux::run(&["set-option", "-t", &format!("={name}"), if left { "@nest_left_t" } else { "@nest_side_t" }, &now().to_string()]);
+        }
+    };
+    if let (Some(c), true) = (want_r, rights.is_empty()) { add(c, false, made_r); }
+    if let (Some(c), true) = (want_l, lefts.is_empty()) { add(c, true, made_l); }
+    // размеры — заново под ширину окна (tmux при изменении окна делит место пропорционально)
+    for (have, want) in [(&lefts, want_l), (&rights, want_r)] {
+        if let (Some(c), Some(id)) = (want, have.first()) {
+            let _ = tmux::run(&["resize-pane", "-t", id, "-x", &c.to_string()]);
+        }
+    }
 }
 
-fn stamp_of(files: &[PathBuf]) -> (SystemTime, usize) {
+// ---------- общее для обеих панелей ----------
+
+/// Статус пространства для панелей: порядок (срочное — меньше), значок, слово, цвет темы, с какого
+/// времени, строка (ответ или задача).
+pub struct Status {
+    pub rank: u8,
+    pub icon: &'static str,
+    pub label: &'static str,
+    pub color: &'static str,
+    pub since: u64,
+    pub line: String,
+}
+
+pub fn status(x: &Ws, agents: &[state::Agent], live: &[String]) -> Status {
+    let a = agents.iter().find(|a| a.ws.as_deref() == Some(x.name.as_str()));
+    let task = a.map(|a| a.task.clone()).filter(|t| !t.is_empty()).unwrap_or_else(|| x.task.clone());
+    let first = |s: &str| s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
+    let st = |rank, icon, label, color, since, line| Status { rank, icon, label, color, since, line };
+    match a {
+        Some(a) => match a.state {
+            St::Waiting => st(0, "●", "ждёт тебя", "red", a.since, first(&a.msg)),
+            St::Working => st(1, "◐", "работает", "yellow", a.since, first(&task)),
+            St::Done => st(2, "✓", "готово", "green", a.since, first(if a.msg.is_empty() { &task } else { &a.msg })),
+            St::Idle => st(3, "○", "свободен", "muted", a.since, first(&task)),
+        },
+        None => {
+            let ev = crate::watch::last_event(&x.name);
+            let (ts, what) = ev.unwrap_or((x.touched.max(x.created), String::new()));
+            if what.starts_with("упал") { st(0, "✗", "упал", "red", ts, first(&task)) }
+            else if live.iter().any(|l| l == &x.name) && what.starts_with("закрылся") { st(4, "■", "закрылся", "muted", ts, first(&task)) }
+            else if live.iter().any(|l| l == &x.name) { st(4, "…", "запуск", "muted", x.touched.max(x.created), first(&task)) }
+            else { st(5, "☾", "спит", "muted", ts, first(&task)) }
+        }
+    }
+}
+
+/// Самое свежее время изменения среди файлов (и содержимого папок) — по нему панели решают, перечитывать ли.
+pub fn stamp_of(files: &[PathBuf]) -> (SystemTime, usize) {
     let mut newest = SystemTime::UNIX_EPOCH;
     let mut n = 0;
     let mut see = |p: &Path| if let Ok(m) = std::fs::metadata(p).and_then(|m| m.modified()) { newest = newest.max(m); n += 1; };
@@ -203,27 +247,239 @@ fn stamp_of(files: &[PathBuf]) -> (SystemTime, usize) {
     (newest, n)
 }
 
+/// Фокус — обратно в панель агента бота.
+pub fn back(bot: &str) {
+    let _ = tmux::run(&["select-pane", "-t", &tmux::agent_pane(bot)]);
+}
+
+pub fn col(c: &Colors, k: &str) -> Color {
+    let (r, g, b) = c.rgb(k);
+    Color::Rgb(r, g, b)
+}
+
+/// Строка-заголовок раздела: « ── воркеры · 3 ───».
+pub fn section(c: &Colors, title: &str, w: usize) -> Line<'static> {
+    let t = format!(" {title} ");
+    let rest = w.saturating_sub(t.chars().count() + 1);
+    Line::from(vec![
+        Span::styled(t, Style::new().fg(col(c, "accent")).add_modifier(Modifier::BOLD)),
+        Span::styled("─".repeat(rest), Style::new().fg(col(c, "surface"))),
+    ])
+}
+
+/// Окно списка: с какой строки показывать, чтобы выбранный пункт (строки from..to) был виден.
+pub fn scroll(from: usize, to: usize, height: usize, keep: usize) -> usize {
+    if to > keep + height { to - height } else if from < keep { from } else { keep }
+}
+
+// ---------- правая панель: воркеры, джобы, аккаунт ----------
+
+struct Item {
+    ws: String,   // имя пространства — по нему открываем
+    name: String, // что показываем: название (r) или имя
+    st: Status,
+}
+
+struct Job {
+    n: u32,
+    spec: String,
+    task: String,
+    last: Option<(u64, String, String)>, // когда, quiet|answer|fail|run, ответ
+    unread: bool,                        // ответ ещё лежит в «Нужно тебе»
+}
+
+#[derive(Default)]
+struct Data {
+    items: Vec<Item>,
+    jobs: Vec<Job>,
+    account: String,
+    login: (String, &'static str),
+    limits: Vec<crate::limits::Seen>,
+    mcp: Vec<String>,
+    missing: bool, // бота нет в реестре
+}
+
+fn load(bot: &str) -> Data {
+    let Some(w) = reg::load(bot) else { return Data { missing: true, ..Default::default() } };
+    let agents = state::all();
+    let live: Vec<String> = tmux::sessions().into_iter().map(|s| s.name).collect();
+    let mut items: Vec<Item> = reg::all().into_iter().filter(|x| x.parent == bot).map(|x| Item {
+        name: if x.title.is_empty() { x.name.clone() } else { x.title.clone() },
+        st: status(&x, &agents, &live),
+        ws: x.name,
+    }).collect();
+    items.sort_by(|a, b| a.st.rank.cmp(&b.st.rank).then(a.name.cmp(&b.name)));
+    let inbox = crate::inbox::all();
+    let jobs = crate::bots::jobs(bot).into_iter().map(|(n, spec, task)| Job {
+        last: crate::bots::last(bot, n),
+        unread: inbox.iter().any(|i| i.bot == bot && i.task == task),
+        n, spec, task,
+    }).collect();
+    let mut d = Data { items, jobs, ..Default::default() };
+    if let Some(acc) = w.account() {
+        let i = crate::accinfo::get(&acc);
+        d.account = acc.name.clone();
+        d.login = i.login_short();
+        d.limits = i.limits;
+    }
+    d.mcp = crate::mcp::for_ws(&w).into_iter().map(|(_, s)| {
+        if s.note.is_empty() { s.name } else { format!("{} ({})", s.name, s.note) }
+    }).collect();
+    d
+}
+
+fn files_of(bot: &str) -> Vec<PathBuf> {
+    let mut v = vec![crate::util::agents_dir(), crate::util::data_dir().join("workspaces"),
+                     crate::util::data_dir().join("inbox"),
+                     crate::util::state_dir().join("events"), crate::util::state_dir().join("limits")];
+    if let Some(w) = reg::load(bot) {
+        let d = Path::new(&w.dir);
+        v.extend([d.join("jobs"), d.join(".mcp.json"), d.join(".claude/settings.local.json"), d.join(".codex/config.toml")]);
+        if let Some(a) = w.account() {
+            v.push(a.claude_json());
+            v.push(a.config_dir().join("config.toml"));
+        }
+    }
+    v
+}
+
+/// Когда следующий запуск джоб бота (unix-время; нет таймера или он не запланирован — нет записи):
+/// один вызов systemctl на все таймеры бота.
+fn next_runs(bot: &str, ns: &[u32]) -> HashMap<u32, u64> {
+    if ns.is_empty() { return HashMap::new(); }
+    let units: Vec<String> = ns.iter().map(|n| format!("nest-bot-{bot}-{n}.timer")).collect();
+    let out = Command::new("systemctl").args(["--user", "show", "--timestamp=unix", "-p", "Id,NextElapseUSecRealtime"])
+        .args(&units).stdin(Stdio::null()).stderr(Stdio::null()).output();
+    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    parse_next(bot, &text)
+}
+
+fn parse_next(bot: &str, text: &str) -> HashMap<u32, u64> {
+    let mut m = HashMap::new();
+    let pre = format!("nest-bot-{bot}-");
+    for block in text.split("\n\n") {
+        let get = |k: &str| block.lines().find_map(|l| l.strip_prefix(k)).unwrap_or("");
+        let n = get("Id=").strip_prefix(pre.as_str()).and_then(|x| x.strip_suffix(".timer")).and_then(|x| x.parse::<u32>().ok());
+        let t = get("NextElapseUSecRealtime=").trim_start_matches('@').parse::<u64>().ok();
+        if let (Some(n), Some(t)) = (n, t) { m.insert(n, t); }
+    }
+    m
+}
+
+/// «Mon..Fri *-*-* 09:00» → «будни 09:00» — как его задают в `nest bot every`.
+fn human_spec(spec: &str) -> String {
+    let s = spec.trim();
+    if s == "hourly" { return "каждый час".into(); }
+    let time = s.split_whitespace().last().filter(|t| t.contains(':')).unwrap_or("");
+    let days = s.split_whitespace().next().unwrap_or("");
+    let ru = [("Mon", "пн"), ("Tue", "вт"), ("Wed", "ср"), ("Thu", "чт"), ("Fri", "пт"), ("Sat", "сб"), ("Sun", "вс")];
+    let day = match days {
+        "Mon..Fri" => Some("будни".to_string()),
+        "Sat,Sun" => Some("выходные".to_string()),
+        "*-*-*" => Some("ежедневно".to_string()),
+        d => ru.iter().find(|(e, _)| *e == d).map(|(_, r)| r.to_string()),
+    };
+    match day {
+        Some(d) if !time.is_empty() => format!("{d} {time}"),
+        _ => s.to_string(),
+    }
+}
+
+/// Итог джобы: значок, слово, цвет.
+fn job_mark(j: &Job) -> (&'static str, &'static str, &'static str) {
+    match j.last.as_ref().map(|l| l.1.as_str()) {
+        Some("quiet") => ("✓", "тихо", "green"),
+        Some("answer") if j.unread => ("◐", "ответ ждёт", "yellow"),
+        Some("answer") => ("◐", "ответ", "accent"),
+        Some("fail") => ("✗", "упал", "red"),
+        // запуск идёт; дольше получаса — его оборвали (TimeoutStartSec службы — 30 мин)
+        Some("run") if j.last.as_ref().map(|l| now().saturating_sub(l.0) > 1800).unwrap_or(false) => ("✗", "прерван", "red"),
+        Some("run") => ("…", "идёт", "yellow"),
+        _ => ("·", "не было", "muted"),
+    }
+}
+
+/// `nest bot last <бот> <n>` и окно по Enter на джобе: задача, итог и ответ последнего запуска.
+pub fn job_report(bot: &str, n: u32) -> String {
+    let Some((_, spec, task)) = crate::bots::jobs(bot).into_iter().find(|j| j.0 == n) else {
+        return format!("у «{bot}» нет задачи {n}\n");
+    };
+    let mut s = format!("{bot} · задача {n} · {}\n{task}\n\n", human_spec(&spec));
+    match crate::bots::last(bot, n) {
+        None => s.push_str("ещё не запускалась (r в панели бота или nest run — запустить сейчас)\n"),
+        Some((ts, st, answer)) => {
+            let word = match st.as_str() {
+                "quiet" => "тихо — сказать нечего",
+                "answer" => "есть ответ (он же в «Нужно тебе»)",
+                "fail" => "упал",
+                "run" => "идёт сейчас",
+                _ => "?",
+            };
+            s.push_str(&format!("последний запуск: {} ({} назад) — {word}\n\n{}\n", stamp(ts), age(ts), answer.trim()));
+        }
+    }
+    s
+}
+
+/// Enter на джобе: ответ во всплывающем окне tmux поверх всего окна бота (панель узкая), q — закрыть.
+fn show_job(bot: &str, n: u32) {
+    let client = tmux::run(&["list-clients", "-t", &format!("={bot}"), "-F", "#{client_name}"])
+        .and_then(|o| o.lines().next().map(str::to_string));
+    let Some(client) = client else { return };
+    let exe = std::env::current_exe().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|_| "nest".into());
+    let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let cmd = format!("{} bot last {} {n} | less -R -Ps'q — закрыть'", q(&exe), q(bot));
+    let title = format!(" {bot} · задача {n} ");
+    // tmux-клиент команды ждёт, пока окно закроют, — не держим панель
+    std::thread::spawn(move || {
+        let _ = tmux::run(&["display-popup", "-c", &client, "-w", "80%", "-h", "70%", "-T", &title, "-E", &cmd]);
+    });
+}
+
+/// r на джобе: запустить сейчас — той же службой systemd, что и по таймеру (с её лимитом памяти);
+/// службы нет — `nest run` отдельным процессом. Итог появится в панели (jobs/<n>.last).
+fn start_job(bot: &str, n: u32) {
+    let unit = format!("nest-bot-{bot}-{n}.service");
+    if crate::bots::units_dir().join(&unit).is_file() {
+        crate::util::fire("systemctl", &["--user", "start", "--no-block", &unit]);
+        return;
+    }
+    let exe = std::env::current_exe().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|_| "nest".into());
+    let _ = Command::new("setsid").args([exe.as_str(), "run", bot, &n.to_string()])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .spawn();
+}
+
 struct App {
     bot: String,
     data: Data,
-    sel: usize,
-    top: u16,          // y первой строки списка (для клика)
-    hits: Vec<(u16, usize)>, // (y, номер воркера) — строки, по которым можно кликнуть
+    sel: usize,  // воркеры, потом джобы
+    keep: usize, // первая показанная строка списка (прокрутка)
+    hits: Vec<(u16, usize)>, // (y, пункт) — строки, по которым можно кликнуть
+    next: HashMap<u32, u64>,
     c: Colors,
 }
 
 impl App {
     fn col(&self, k: &str) -> Color {
-        let (r, g, b) = self.c.rgb(k);
-        Color::Rgb(r, g, b)
+        col(&self.c, k)
+    }
+    fn total(&self) -> usize {
+        self.data.items.len() + self.data.jobs.len()
+    }
+    fn job(&self, i: usize) -> Option<&Job> {
+        i.checked_sub(self.data.items.len()).and_then(|j| self.data.jobs.get(j))
     }
 }
 
 fn run(bot: &str) -> std::io::Result<()> {
-    let mut app = App { bot: bot.to_string(), data: load(bot), sel: 0, top: 0, hits: vec![], c: Colors::load() };
+    let mut app = App { bot: bot.to_string(), data: load(bot), sel: 0, keep: 0, hits: vec![], next: HashMap::new(), c: Colors::load() };
     let files = files_of(bot);
     let mut seen = stamp_of(&files);
     let mut loaded = Instant::now();
+    let jobs_of = |d: &Data| d.jobs.iter().map(|j| j.n).collect::<Vec<u32>>();
+    app.next = next_runs(bot, &jobs_of(&app.data));
+    let mut asked = Instant::now();
     let mut terminal = ratatui::init();
     let _ = execute!(std::io::stdout(), event::EnableMouseCapture);
     let result = loop {
@@ -231,38 +487,56 @@ fn run(bot: &str) -> std::io::Result<()> {
             break Err(e);
         }
         if event::poll(Duration::from_secs(2))? {
-            let open = match event::read()? {
+            let last = app.total().saturating_sub(1);
+            // (пункт, действие): 'o' — открыть / показать ответ, 'r' — запустить джобу
+            let act: Option<(usize, char)> = match event::read()? {
                 Event::Key(k) if k.kind == KeyEventKind::Press => match k.code {
                     KeyCode::Char('q') | KeyCode::Char('й') => {
-                        // убрать насовсем у этого бота (вернуть — Ctrl+B S или nest side on)
-                        if let Some(mut w) = reg::load(bot) { w.side_off = true; reg::save(&w); }
+                        // убрать у этого бота (вернуть — Ctrl+B S или nest side on --right)
+                        set_shown(bot, false, false);
                         break Ok(());
                     }
-                    KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('о') => { app.sel = (app.sel + 1).min(app.data.items.len().saturating_sub(1)); None }
+                    KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('о') => { app.sel = (app.sel + 1).min(last); None }
                     KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('л') => { app.sel = app.sel.saturating_sub(1); None }
-                    KeyCode::Enter => Some(app.sel),
+                    KeyCode::Home | KeyCode::Char('g') => { app.sel = 0; None }
+                    KeyCode::End | KeyCode::Char('G') => { app.sel = last; None }
+                    KeyCode::Enter => Some((app.sel, 'o')),
+                    KeyCode::Char('r') | KeyCode::Char('к') => Some((app.sel, 'r')),
                     KeyCode::Esc => { back(bot); None }
                     _ => None,
                 },
                 Event::Mouse(m) if m.kind == MouseEventKind::Down(MouseButton::Left) => {
-                    app.hits.iter().find(|(y, _)| *y == m.row).map(|(_, i)| *i)
+                    app.hits.iter().find(|(y, _)| *y == m.row).map(|(_, i)| (*i, 'o'))
                 }
-                Event::Mouse(m) if m.kind == MouseEventKind::ScrollDown => { app.sel = (app.sel + 1).min(app.data.items.len().saturating_sub(1)); None }
+                Event::Mouse(m) if m.kind == MouseEventKind::ScrollDown => { app.sel = (app.sel + 1).min(last); None }
                 Event::Mouse(m) if m.kind == MouseEventKind::ScrollUp => { app.sel = app.sel.saturating_sub(1); None }
                 _ => None,
             };
-            if let Some(i) = open {
+            if let Some((i, what)) = act {
                 app.sel = i;
-                if let Some(it) = app.data.items.get(i) { crate::ws::open(&it.ws); }
-                back(bot); // клавиатура — снова агенту бота, не панели
+                if let Some(j) = app.job(i) {
+                    match what {
+                        'r' => start_job(bot, j.n),
+                        _ => show_job(bot, j.n),
+                    }
+                } else if what == 'o' {
+                    if let Some(it) = app.data.items.get(i) { crate::ws::open(&it.ws); }
+                    back(bot); // клавиатура — снова агенту бота, не панели
+                }
             }
         }
         let now_files = stamp_of(&files);
         if now_files != seen || loaded.elapsed() >= Duration::from_secs(30) {
             seen = now_files;
+            let before = jobs_of(&app.data);
             app.data = load(bot);
-            app.sel = app.sel.min(app.data.items.len().saturating_sub(1));
+            app.sel = app.sel.min(app.total().saturating_sub(1));
             loaded = Instant::now();
+            // следующий запуск: раз в 60 с, сразу — если сменился список джоб или джоба только что отработала
+            if before != jobs_of(&app.data) || asked.elapsed() >= Duration::from_secs(60) {
+                app.next = next_runs(bot, &jobs_of(&app.data));
+                asked = Instant::now();
+            }
         }
     };
     let _ = execute!(std::io::stdout(), event::DisableMouseCapture);
@@ -270,35 +544,22 @@ fn run(bot: &str) -> std::io::Result<()> {
     result
 }
 
-/// Фокус — обратно в панель агента бота.
-fn back(bot: &str) {
-    let _ = tmux::run(&["select-pane", "-t", &tmux::agent_pane(bot)]);
-}
-
 fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
     let w = area.width as usize;
     let muted = Style::new().fg(app.col("muted"));
-    let mut lines: Vec<Line> = Vec::new();
     app.hits.clear();
     let d = &app.data;
     if d.missing {
         f.render_widget(Paragraph::new(Line::styled(format!(" бота «{}» нет в nest", app.bot), muted)), area);
         return;
     }
-    let busy = d.items.iter().filter(|i| i.label == "работает").count();
-    let wait = d.items.iter().filter(|i| i.label == "ждёт тебя" || i.label == "упал").count();
-    let mut head = vec![Span::styled(format!(" ⑂ воркеры · {}", d.items.len()), Style::new().fg(app.col("accent")).add_modifier(Modifier::BOLD))];
-    if wait > 0 { head.push(Span::styled(format!("  ●{wait}"), Style::new().fg(app.col("red")))); }
-    if busy > 0 { head.push(Span::styled(format!("  ◐{busy}"), Style::new().fg(app.col("yellow")))); }
-    lines.push(Line::from(head));
-    lines.push(Line::raw(""));
     // низ: аккаунт, лимиты, MCP, подсказка
     let mut foot: Vec<Line> = Vec::new();
-    foot.push(Line::styled(clip(&format!(" ── {} ", if d.account.is_empty() { "аккаунт".into() } else { d.account.clone() }), w), muted));
+    foot.push(section(&app.c, if d.account.is_empty() { "аккаунт" } else { &d.account }, w));
     if !d.login.0.is_empty() {
         let c = match d.login.1 { "ok" => "green", "warn" => "yellow", _ => "red" };
-        foot.push(Line::styled(clip(&format!(" {}", d.login.0), w), Style::new().fg(app.col(c))));
+        foot.push(Line::styled(format!(" {}", clip(&d.login.0, w.saturating_sub(1))), Style::new().fg(app.col(c))));
     }
     if d.limits.is_empty() && !d.account.is_empty() {
         foot.push(Line::styled(" лимиты: ещё не видел", muted));
@@ -321,38 +582,97 @@ fn draw(f: &mut Frame, app: &mut App) {
     }
     let mcp = if d.mcp.is_empty() { "нет".to_string() } else { d.mcp.join(", ") };
     foot.push(Line::from(vec![Span::styled(" MCP ", muted), Span::raw(clip(&mcp, w.saturating_sub(6)))]));
-    foot.push(Line::styled(clip(" Enter/клик открыть · q убрать", w), muted));
-    // середина: воркеры по 2 строки, выбранный — на экране
-    let room = (area.height as usize).saturating_sub(lines.len() + foot.len() + 1);
-    let per = room / 2;
+    let hint = if app.job(app.sel).is_some() { "Enter ответ · r запустить · q убрать" } else { "Enter/клик открыть · q убрать" };
+    foot.push(Line::styled(format!(" {}", clip(hint, w.saturating_sub(1))), muted));
+
+    // список: (строка, пункт) — воркеры, потом джобы
+    let mut body: Vec<(Line, Option<usize>)> = Vec::new();
+    let busy = d.items.iter().filter(|i| i.st.label == "работает").count();
+    let wait = d.items.iter().filter(|i| i.st.label == "ждёт тебя" || i.st.label == "упал").count();
+    let mut head = vec![Span::styled(format!(" ⑂ воркеры · {}", d.items.len()), Style::new().fg(app.col("accent")).add_modifier(Modifier::BOLD))];
+    if wait > 0 { head.push(Span::styled(format!("  ●{wait}"), Style::new().fg(app.col("red")))); }
+    if busy > 0 { head.push(Span::styled(format!("  ◐{busy}"), Style::new().fg(app.col("yellow")))); }
+    body.push((Line::from(head), None));
     if d.items.is_empty() {
-        lines.push(Line::styled(" пока нет — бот заводит их", muted));
-        lines.push(Line::styled(" командой nest new <имя> -- задача", muted));
+        body.push((Line::styled(" пока нет — бот заводит их", muted), None));
+        body.push((Line::styled(" командой nest new <имя> -- задача", muted), None));
     }
-    let from = if per == 0 { app.sel } else if app.sel >= per { app.sel + 1 - per } else { 0 };
-    app.top = lines.len() as u16;
-    for (i, it) in d.items.iter().enumerate().skip(from).take(per.max(1)) {
-        let on = i == app.sel;
+    let row = |on: bool, icon: &str, color: &str, name: &str, tail: String, app: &App| -> Line<'static> {
         let bg = if on { Style::new().bg(app.col("surface")) } else { Style::new() };
-        let c = Style::new().fg(app.col(it.color));
-        let tail = format!(" {} {}", it.label, age(it.since));
+        let c = Style::new().fg(app.col(color));
         let name_w = w.saturating_sub(tail.chars().count() + 4);
-        let mut l1 = vec![
+        let name = clip(name, name_w);
+        // хвост (статус и время / следующий запуск) — по правому краю
+        let gap = w.saturating_sub(3 + name.chars().count() + tail.chars().count());
+        Line::from(vec![
             Span::styled(if on { "▸" } else { " " }, bg.fg(app.col("accent"))),
-            Span::styled(format!("{} ", it.icon), bg.patch(c)),
-            Span::styled(clip(&it.name, name_w), bg.add_modifier(Modifier::BOLD)),
+            Span::styled(format!("{icon} "), bg.patch(c)),
+            Span::styled(name, bg.add_modifier(Modifier::BOLD)),
+            Span::styled(" ".repeat(gap), bg),
             Span::styled(tail, bg.patch(c)),
-        ];
-        let used: usize = l1.iter().map(|s| s.content.chars().count()).sum();
-        l1.push(Span::styled(" ".repeat(w.saturating_sub(used)), bg));
-        let y = area.y + lines.len() as u16;
-        app.hits.push((y, i));
-        app.hits.push((y + 1, i));
-        lines.push(Line::from(l1));
-        lines.push(Line::styled(format!("   {}", clip(&it.line, w.saturating_sub(4))), muted));
+        ])
+    };
+    for (i, it) in d.items.iter().enumerate() {
+        let tail = format!(" {} {}", it.st.label, age(it.st.since));
+        body.push((row(i == app.sel, it.st.icon, it.st.color, &it.name, tail, app), Some(i)));
+        body.push((Line::styled(format!("   {}", clip(&it.st.line, w.saturating_sub(4))), muted), Some(i)));
     }
-    let body_h = (area.height as usize).saturating_sub(foot.len());
-    f.render_widget(Paragraph::new(lines), Rect { height: body_h as u16, ..area });
-    let fy = area.y + body_h as u16;
-    f.render_widget(Paragraph::new(foot), Rect { y: fy, height: area.height.saturating_sub(body_h as u16), ..area });
+    body.push((Line::raw(""), None));
+    body.push((section(&app.c, &format!("⏲ джобы · {}", d.jobs.len()), w), None));
+    if d.jobs.is_empty() {
+        body.push((Line::styled(" нет — бот ставит их сам:", muted), None));
+        body.push((Line::styled(" nest bot every <бот> «когда» …", muted), None));
+    }
+    for (k, j) in d.jobs.iter().enumerate() {
+        let i = d.items.len() + k;
+        let (icon, word, color) = job_mark(j);
+        let next = app.next.get(&j.n).map(|t| format!(" → {}", stamp(*t))).unwrap_or_else(|| " без таймера".into());
+        body.push((row(i == app.sel, icon, color, &format!("{} {}", j.n, human_spec(&j.spec)), next, app), Some(i)));
+        let when = j.last.as_ref().map(|l| format!(" · {} {}", word, age(l.0))).unwrap_or_else(|| format!(" · {word}"));
+        let room = w.saturating_sub(4 + when.chars().count());
+        body.push((Line::from(vec![Span::styled(format!("   {}", clip(&j.task, room)), muted),
+                                   Span::styled(when, Style::new().fg(app.col(color)))]), Some(i)));
+    }
+
+    // прокрутка: выбранный пункт — на экране
+    let body_h = (area.height as usize).saturating_sub(foot.len() + 1);
+    let from = body.iter().position(|(_, i)| *i == Some(app.sel)).unwrap_or(0);
+    let to = body.iter().rposition(|(_, i)| *i == Some(app.sel)).map(|x| x + 1).unwrap_or(0);
+    app.keep = scroll(if from <= 1 { 0 } else { from }, to, body_h, app.keep).min(body.len().saturating_sub(body_h.min(body.len())));
+    let shown: Vec<(Line, Option<usize>)> = body.into_iter().skip(app.keep).take(body_h).collect();
+    for (y, (_, i)) in shown.iter().enumerate() {
+        if let Some(i) = i { app.hits.push((area.y + y as u16, *i)); }
+    }
+    f.render_widget(Paragraph::new(shown.into_iter().map(|x| x.0).collect::<Vec<_>>()), Rect { height: body_h as u16, ..area });
+    let fy = area.y + area.height.saturating_sub(foot.len() as u16);
+    f.render_widget(Paragraph::new(foot), Rect { y: fy, height: area.height.saturating_sub(fy - area.y), ..area });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_widths() {
+        // уже 100 колонок — ничего; 100–~146 — только правая; шире — обе; правая выключена — левая с ~105
+        assert_eq!(plan(99, true, true), (None, None));
+        assert_eq!(plan(100, true, true), (None, Some(34)));
+        assert_eq!(plan(140, true, true), (None, Some(39)));
+        assert_eq!(plan(160, true, true), (Some(27), Some(44)));
+        assert_eq!(plan(110, true, false), (Some(24), None));
+        assert_eq!(plan(200, false, true), (None, Some(46)));
+    }
+
+    #[test]
+    fn spec_and_next() {
+        assert_eq!(human_spec("Mon..Fri *-*-* 09:00"), "будни 09:00");
+        assert_eq!(human_spec("*-*-* 21:00"), "ежедневно 21:00");
+        assert_eq!(human_spec("Mon *-*-* 10:00"), "пн 10:00");
+        assert_eq!(human_spec("hourly"), "каждый час");
+        assert_eq!(human_spec("*:0/15"), "*:0/15");
+        let t = "Id=nest-bot-b-1.timer\nNextElapseUSecRealtime=@1796410800\n\nId=nest-bot-b-2.timer\nNextElapseUSecRealtime=\n";
+        let m = parse_next("b", t);
+        assert_eq!(m.get(&1), Some(&1796410800));
+        assert_eq!(m.get(&2), None);
+    }
 }

@@ -84,6 +84,23 @@ pub fn save(w: &Ws) {
     }
 }
 
+/// Флаг в записи пространства, которого нет в Ws (поля добавляются без правки всех мест, где Ws
+/// собирается): left_off — левая панель в окне бота выключена. save() его сохраняет (дописывает поверх файла).
+pub fn flag(name: &str, key: &str) -> bool {
+    fs::read_to_string(path(name)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.get(key).and_then(Value::as_bool)).unwrap_or(false)
+}
+
+pub fn set_flag(name: &str, key: &str, on: bool) {
+    let p = path(name);
+    let Some(mut v) = fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).filter(Value::is_object) else { return };
+    v[key] = json!(on);
+    let tmp = p.with_extension("tmp");
+    if fs::write(&tmp, v.to_string()).is_ok() {
+        let _ = fs::rename(tmp, p);
+    }
+}
+
 pub fn remove(name: &str) {
     let _ = fs::remove_file(path(name));
 }
