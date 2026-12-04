@@ -16,13 +16,19 @@ fn conf_path() -> PathBuf {
 }
 
 fn tmux(args: &[&str]) -> Option<Output> {
+    tmux_env(args, None)
+}
+
+/// path — PATH самому процессу tmux: new-session (tmux 3.6) игнорирует `-e PATH=…`
+/// и даёт панели PATH клиента, т.е. nest (без этого агенты профиля не видели обёрток ssh).
+fn tmux_env(args: &[&str], path: Option<&str>) -> Option<Output> {
     let conf = conf_path();
-    Command::new("tmux")
-        .args(["-L", "nest", "-f", conf.to_str()?])
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .ok()
+    let mut c = Command::new("tmux");
+    c.args(["-L", "nest", "-f", conf.to_str()?]).args(args).stdin(Stdio::null());
+    if let Some(p) = path {
+        c.env("PATH", p);
+    }
+    c.output().ok()
 }
 
 /// Аргументы для запуска клиента tmux в терминале (attach к сессии).
@@ -85,7 +91,8 @@ pub fn new_session(name: &str, dir: &str, cmd: &str, env: &[(String, String)]) -
     }
     args.extend(["-x", "200", "-y", "50", cmd].map(String::from));
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
-    let out = tmux(&a).ok_or("tmux не запускается")?;
+    let path = env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.as_str());
+    let out = tmux_env(&a, path).ok_or("tmux не запускается")?;
     if out.status.success() {
         Ok(())
     } else {
