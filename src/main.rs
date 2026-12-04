@@ -13,6 +13,7 @@ mod bots;
 mod inbox;
 mod limits;
 mod mcp;
+mod mcpsync;
 mod nav;
 mod gitinfo;
 mod history;
@@ -234,9 +235,17 @@ fn help() {
                                           Ctrl+B B (левая), Ctrl+B S (правая), q в панели; Ctrl+B ←→ —
                                           между панелями. Узкое окно: <150 колонок — без левой, <100 — без обеих
 
-MCP (подключают сами агенты: claude mcp add -s project|user, у Codex — config.toml):
-  nest mcp [--profile П]                   у кого какие MCP: аккаунты (user), боты и проекты
-                                          (.mcp.json, local); только имена, тип и имена ключей", def = profile::DEFAULT);
+MCP (общие — nest раскладывает во все аккаунты; свои бота/проекта — claude mcp add -s project в его папке):
+  nest mcp [--profile П]                   у кого какие MCP: общие и профиля, аккаунты (user), боты и проекты
+                                          (.mcp.json, local); только имена, тип и имена ключей
+  nest mcp add <имя> [--profile П] [--env KEY[=secret|=${{VAR}}|=${{file:~/путь}}]…] [-y] -- <команда> <аргументы…>
+  nest mcp add <имя> [--profile П] --url <url> [--type http|sse] [--header Имя=secret|=${{VAR}}…] [-y]
+                                          ПРОВЕРКА (команда, закреплена ли версия у npx/uvx, сеть, секреты) и вопрос,
+                                          ~/.config/nest/mcp[-П]/<имя>.json, потом во все аккаунты (Claude — -s user,
+                                          Codex — [mcp_servers] в config.toml); свои MCP аккаунта не трогает
+  nest mcp rm <имя> [--profile П]  ·  nest mcp sync
+  nest mcp secret KEY [--profile П] [--rm]  секрет профиля для ${{secret:KEY}} (вводит владелец, без эха; файл 600);
+                                          в конфиг аккаунта не попадает — сервер запускает nest mcp run", def = profile::DEFAULT);
 }
 
 /// Win+C: агент сразу как пространство nest (переживёт перезагрузку, есть история и ревью).
@@ -480,6 +489,8 @@ fn setup_account(acc: &profile::Account, remove: bool) -> i32 {
     // общие скиллы (ссылки в <аккаунт>/skills) и плагины Claude; --remove убирает то, что ставил nest
     skills::sync_print(acc, remove);
     for n in skills::sync_plugins(acc, remove) { println!("{n}"); }
+    // общие MCP-серверы (mcpServers в .claude.json / блок в config.toml); --remove убирает поставленное nest
+    mcpsync::sync_print(acc, remove);
     // общая история профиля (у стандартных аккаунтов ничего не делает)
     if !remove {
         match profile::share_history(acc) {

@@ -1394,7 +1394,7 @@ fn draw_profiles(f: &mut Frame, app: &App, sel: usize, confirm: bool, acc: usize
             if rn == 0 { Span::styled("только общие — r: свои", muted) }
             else { Span::raw(clip(&format!("{rn} строк · {rf} · r: править", ), w.saturating_sub(13))) }])));
         rows.push((i, Line::from(vec![Span::styled("     скиллы  ", muted),
-            Span::raw(clip(&format!("{} · nest skills", crate::skills::summary(&p.name)), w.saturating_sub(13)))])));
+            Span::raw(clip(&format!("{} · {} · nest skills, nest mcp", crate::skills::summary(&p.name), crate::mcpsync::summary(&p.name)), w.saturating_sub(13)))])));
         let mine: Vec<&crate::profile::Account> = accs.iter().filter(|a| a.profile == p.name).collect();
         if mine.is_empty() {
             rows.push((i, Line::from(vec![Span::styled("   аккаунты  ", muted), Span::styled("нет — a: добавить", Style::new().fg(app.col("yellow")))])));

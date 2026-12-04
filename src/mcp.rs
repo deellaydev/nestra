@@ -1,5 +1,6 @@
-// MCP-серверы агентов: только показать, у кого что подключено. Подключают сами агенты
-// (`claude mcp add`, у Codex — config.toml), обычно бот по просьбе владельца; nest ничего не пишет.
+// MCP-серверы агентов: показать, у кого что подключено. Свои подключают сами агенты
+// (`claude mcp add`, у Codex — config.toml), обычно бот по просьбе владельца. Общие (все аккаунты или профиль)
+// хранит и раскладывает nest — mcpsync.rs; здесь они видны уровнями «общие»/«профиля» и пометкой «nest».
 //   Claude, -s user    — mcpServers в .claude.json аккаунта (CLAUDE_CONFIG_DIR, у стандартного ~/.claude.json)
 //   Claude, -s local   — projects["<папка>"].mcpServers там же (только этот аккаунт и эта папка)
 //   Claude, -s project — <папка>/.mcp.json (всем, кто работает в папке; Claude спрашивает одобрения)
@@ -98,7 +99,10 @@ fn toml_path(h: &str) -> Vec<String> {
 /// [mcp_servers.<имя>] из config.toml Codex: command → stdio, url → http; env / http_headers /
 /// env_http_headers — только имена ключей; enabled = false — «выкл». Свой маленький разбор, без зависимостей.
 fn codex_servers(p: &Path) -> Vec<Server> {
-    let Ok(text) = fs::read_to_string(p) else { return vec![] };
+    fs::read_to_string(p).map(|t| codex_text(&t)).unwrap_or_default()
+}
+
+pub fn codex_text(text: &str) -> Vec<Server> {
     let mut out: Vec<Server> = Vec::new();
     let mut cur: Option<(usize, bool)> = None; // (номер сервера, это подтаблица ключей)
     for raw in text.lines() {
@@ -224,8 +228,13 @@ pub fn report(only: Option<&str>) -> Vec<String> {
         let mine: Vec<&Account> = accs.iter().filter(|a| a.profile == p.name).collect();
         let cjs: Vec<(&Account, Option<Value>)> = mine.iter().map(|a| (*a, if a.agent == "codex" { None } else { claude_json(a) })).collect();
         if mine.is_empty() { out.push("  аккаунтов нет".into()); }
+        out.extend(crate::mcpsync::levels_report(&p.name));
         for a in &mine {
-            let list = user(a);
+            let mut list = user(a);
+            let ours = crate::mcpsync::managed(a);
+            for s in list.iter_mut().filter(|s| ours.contains(&s.name)) {
+                s.note = if s.note.is_empty() { "от nest".into() } else { format!("{}, от nest", s.note) };
+            }
             out.push(format!("  аккаунт {} ({}) — -s user, у всех его агентов: {}", a.name,
                 crate::agents::Kind::parse(&a.agent).title(), if list.is_empty() { "нет" } else { "" }).trim_end().to_string());
             push(&mut out, "    ", "user", &list);
@@ -287,6 +296,11 @@ pub fn report(only: Option<&str>) -> Vec<String> {
 }
 
 pub fn cli(rest: &[&str]) -> i32 {
+    if let Some((cmd, tail)) = rest.split_first() {
+        if matches!(*cmd, "add" | "rm" | "sync" | "secret" | "run" | "headers") {
+            return crate::mcpsync::cli(cmd, tail);
+        }
+    }
     let prof = match rest {
         [] => None,
         ["--profile", p] => Some(p.to_string()),
@@ -296,7 +310,7 @@ pub fn cli(rest: &[&str]) -> i32 {
         if !crate::profile::exists(p) { eprintln!("nest: нет профиля «{p}»"); return 1; }
     }
     for l in report(prof.as_deref()) { println!("{l}"); }
-    println!("подключить: бот или проект — claude mcp add -s project … (в его папке); весь профиль — -s user; \
-              Codex — [mcp_servers] в config.toml. Значения ключей nest не показывает.");
+    println!("общий для всех аккаунтов: nest mcp add <имя> [--profile П] -- <команда> <аргументы…> (или --url); \
+              только бот или проект — claude mcp add -s project … в его папке. Значения ключей nest не показывает.");
     0
 }
