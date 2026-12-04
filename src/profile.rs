@@ -399,3 +399,98 @@ pub fn check_account(name: &str, kind: &Kind, profile: &str) -> Result<(), Strin
     }
     Ok(())
 }
+
+// ---------- общая история профиля ----------
+// У всех аккаунтов Claude одного профиля — одни разговоры, у всех Codex — тоже: разговор, начатый
+// на одном аккаунте, продолжается (--resume / codex resume) на другом. Вход, лимиты, настройки и
+// доверие папкам — у каждого аккаунта свои. Делается ссылками: <папка аккаунта>/<что> → общая папка.
+//   профиль deellay: общая — у стандартных аккаунтов (~/.claude/<что>, ~/.codex/<что>);
+//   другие профили: ~/.local/share/nest/profiles/<профиль>/claude-history/<что> и …/codex-history/<что>.
+// Что общее — всё, что Claude/Codex находят по id разговора:
+//   Claude: projects (разговоры), file-history (точки отката /rewind), todos, plans, tasks, session-env;
+//   Codex:  sessions, archived_sessions (его sqlite-индексы не трогаем — resume ищет и по файлам).
+const CLAUDE_SHARED: [&str; 6] = ["projects", "file-history", "todos", "plans", "tasks", "session-env"];
+const CODEX_SHARED: [&str; 2] = ["sessions", "archived_sessions"];
+
+/// Общая папка истории профиля для агента.
+pub fn history_base(profile: &str, agent: &str) -> PathBuf {
+    match (profile == DEFAULT, agent == "codex") {
+        (true, true) => home().join(".codex"),
+        (true, false) => home().join(".claude"),
+        (false, true) => profiles_dir().join(profile).join("codex-history"),
+        (false, false) => profiles_dir().join(profile).join("claude-history"),
+    }
+}
+
+/// Перенести содержимое src в dst, ничего не затирая: чего нет в dst — переезжает (rename), папки —
+/// вглубь, одинаковые файлы — дубль убираем, разные с одним именем — кладём рядом «<имя>.from-<аккаунт>».
+fn merge_into(src: &std::path::Path, dst: &std::path::Path, tag: &str) -> std::io::Result<()> {
+    for e in fs::read_dir(src)?.flatten() {
+        let from = e.path();
+        let to = dst.join(e.file_name());
+        let meta = fs::symlink_metadata(&from)?;
+        if fs::symlink_metadata(&to).is_err() {
+            fs::rename(&from, &to)?;
+        } else if meta.is_dir() && to.is_dir() {
+            merge_into(&from, &to, tag)?;
+            fs::remove_dir(&from)?;
+        } else if meta.is_file() && to.is_file() && fs::read(&from)? == fs::read(&to)? {
+            fs::remove_file(&from)?;
+        } else {
+            let mut n = 0;
+            let alt = loop {
+                let cand = dst.join(format!("{}.from-{tag}{}", e.file_name().to_string_lossy(), if n == 0 { String::new() } else { format!("-{n}") }));
+                if fs::symlink_metadata(&cand).is_err() { break cand; }
+                n += 1;
+            };
+            fs::rename(&from, &alt)?;
+        }
+    }
+    Ok(())
+}
+
+/// Сделать историю аккаунта общей для профиля (идемпотентно). Стандартные аккаунты (~/.claude,
+/// ~/.codex) — сами и есть общая папка deellay. Агент аккаунта сейчас запущен — не трогаем (он пишет
+/// в эти папки), перенесём в следующий раз. Ok — что сделано (пусто — уже всё на месте).
+pub fn share_history(acc: &Account) -> Result<Vec<String>, String> {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let Some(dir) = &acc.dir else { return Ok(vec![]) };
+    if !dir.is_dir() { return Ok(vec![]); }
+    let names: &[&str] = if acc.agent == "codex" { &CODEX_SHARED } else { &CLAUDE_SHARED };
+    let base = history_base(&acc.profile, &acc.agent);
+    let need: Vec<&str> = names.iter().copied().filter(|n| {
+        fs::read_link(dir.join(n)).map(|t| t != base.join(n)).unwrap_or(true)
+    }).collect();
+    if need.is_empty() { return Ok(vec![]); }
+    if crate::state::all().iter().any(|a| a.account_name() == acc.name) {
+        return Err(format!("{}: агент аккаунта сейчас запущен — общая история подключится, когда он закроется (nest setup)", acc.name));
+    }
+    fs::create_dir_all(&base).map_err(|e| format!("{}: {e}", base.display()))?;
+    if acc.profile != DEFAULT {
+        let _ = fs::set_permissions(&base, fs::Permissions::from_mode(0o700)); // разговоры — только владельцу
+    }
+    let mut done = Vec::new();
+    for n in need {
+        let own = dir.join(n);
+        let shared = base.join(n);
+        let m = fs::symlink_metadata(&own);
+        match m {
+            Ok(m) if m.file_type().is_symlink() => { fs::remove_file(&own).map_err(|e| e.to_string())?; }
+            Ok(m) if m.is_dir() => {
+                if fs::symlink_metadata(&shared).is_err() {
+                    fs::rename(&own, &shared).map_err(|e| format!("{}: {e}", own.display()))?;
+                } else {
+                    merge_into(&own, &shared, &acc.name).map_err(|e| format!("{}: {e}", own.display()))?;
+                    fs::remove_dir(&own).map_err(|e| format!("{}: {e}", own.display()))?;
+                }
+                done.push(format!("{}: {n} перенесено в {}", acc.name, shared.display()));
+            }
+            Ok(_) => return Err(format!("{} — файл, а не папка; не трогаю", own.display())),
+            Err(_) => {}
+        }
+        fs::create_dir_all(&shared).map_err(|e| format!("{}: {e}", shared.display()))?;
+        symlink(&shared, &own).map_err(|e| format!("{}: {e}", own.display()))?;
+    }
+    if done.is_empty() { done.push(format!("{}: общая история профиля «{}» подключена", acc.name, acc.profile)); }
+    Ok(done)
+}

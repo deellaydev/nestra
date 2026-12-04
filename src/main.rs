@@ -70,6 +70,17 @@ fn main() {
         ["account", "list"] | ["accounts"] => { account_list(); 0 }
         ["account", "add", name, rest @ ..] => account_add(name, rest),
         ["account", "login", name] => account_login(name),
+        ["account", "history"] => {
+            // только общая история (без хуков): то же делает nest setup
+            let mut code = 0;
+            for acc in profile::accounts() {
+                match profile::share_history(&acc) {
+                    Ok(notes) => for n in notes { println!("{n}"); },
+                    Err(e) => { eprintln!("nest: {e}"); code = 1; }
+                }
+            }
+            code
+        }
         ["quick", rest @ ..] => quick(rest),
         ["send", name, text @ ..] if !text.is_empty() => send(name, &text.join(" ")),
         ["wait", name] => wait(name, 3600),
@@ -143,6 +154,7 @@ fn help() {
   nest account add <имя> [--agent codex] [--profile П]   папка аккаунта + хуки, затем вход
   nest account login <имя>                войти заново (агент в папке аккаунта; Claude — /login)
   nest account list                       почта, тариф, вход (срок токена), лимиты 5ч/неделя
+  nest account history                    общая история разговоров у аккаунтов профиля (делает и nest setup)
   (профиль по умолчанию — {def}: ~/projects, ~/bots, аккаунты claude = ~/.claude, codex = ~/.codex)
 
 оркестрация (агент может раздавать задачи другим агентам):
@@ -362,6 +374,13 @@ fn setup(remove: bool) -> i32 {
 /// Хуки (и строку статуса Claude) одного аккаунта. У стандартных (~/.claude, ~/.codex) команда
 /// прежняя, без --account — уже подключённые хуки остаются как были.
 fn setup_account(acc: &profile::Account, remove: bool) -> i32 {
+    // общая история профиля (у стандартных аккаунтов ничего не делает)
+    if !remove {
+        match profile::share_history(acc) {
+            Ok(notes) => for n in notes { println!("{n}"); },
+            Err(e) => eprintln!("nest: {e}"),
+        }
+    }
     let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "nest".into());
     let flag = if acc.dir.is_some() { format!(" --account {}", acc.name) } else { String::new() };
     let conf = acc.config_dir();

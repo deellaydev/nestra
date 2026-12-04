@@ -75,7 +75,7 @@ pub fn create(name: &str, dir: &str, use_worktree: bool, prompt: &str, kind: &Ki
         String::new()
     };
     // папку (и новый worktree) Claude аккаунта должен знать как доверенную — иначе воркер стоит на вопросе
-    if let Some(a) = &acc { trust(&dir, a); }
+    if let Some(a) = &acc { trust(&dir, a); let _ = crate::profile::share_history(a); }
     let cmd = format!("{setup}{}; exec bash", kind.start(prompt));
     tmux::new_session(name, &dir, &cmd, &crate::profile::env(profile, acc.as_ref()))?;
     let task = if matches!(kind, Kind::Cmd(_)) { String::new() } else { prompt.trim().to_string() };
@@ -103,7 +103,8 @@ pub fn wake(name: &str) -> Result<(), String> {
     if kind.has_hooks() && acc.is_none() {
         return Err(format!("аккаунта «{}» больше нет (nest account list)", w.account_name()));
     }
-    if let Some(a) = &acc { trust(&w.dir, a); } // пространства, созданные до этой правки
+    // пространства, созданные до этой правки; общая история — чтобы --resume нашёл разговор с другого аккаунта
+    if let Some(a) = &acc { trust(&w.dir, a); let _ = crate::profile::share_history(a); }
     let cmd = match kind.resume(&w.session) {
         // большая история грузится заметно долго — сразу сказать, что происходит
         Some(resume) => format!("printf '\\n  Поднимаю разговор «%s»… большая история загружается несколько секунд.\\n' {}; \
