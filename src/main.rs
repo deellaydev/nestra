@@ -113,10 +113,19 @@ fn main() {
         ["account", "add", name, rest @ ..] => account_add(name, rest),
         ["account", "login", name] => account_login(name, false),
         ["account", "login", name, "--device"] | ["account", "login", "--device", name] => account_login(name, true),
-        ["account", "use", ws_name, acc] => match ws::switch_account(ws_name, acc) {
-            Ok(m) => { println!("{m}"); hook::bar_refresh(); 0 }
-            Err(e) => { eprintln!("nest: {e}"); 1 }
-        },
+        ["account", "use", ws_name, acc] => account_use(ws_name, acc, false),
+        ["account", "use", ws_name, acc, "--with-workers"] | ["account", "use", "--with-workers", ws_name, acc] =>
+            account_use(ws_name, acc, true),
+        ["account", "pending", ws_name] => {
+            // из хука (ws::spawn_pending): воркер закончил ход — сменить аккаунт, который ждал этого
+            std::thread::sleep(std::time::Duration::from_secs(2)); // агент дописывает свой Stop
+            if let Some(r) = ws::apply_pending(ws_name) {
+                let m = r.unwrap_or_else(|e| format!("«{ws_name}»: аккаунт не сменён — {e}"));
+                util::fire("notify-send", &["-a", "nest", "nest: аккаунт воркера", &m]);
+                hook::bar_refresh();
+            }
+            0
+        }
         ["account", "history"] => {
             // только общая история (без хуков): то же делает nest setup
             let mut code = 0;
@@ -236,9 +245,12 @@ fn help() {
   nest account login <имя> [--device]     войти заново (агент в папке аккаунта; Claude — /login;
                                           --device — Codex по коду на другом устройстве: codex login --device-auth)
   nest account list                       почта, тариф, вход (срок токена), лимиты 5ч/неделя
-  nest account use <пространство> <аккаунт>
+  nest account use <пространство> <аккаунт> [--with-workers]
                                           сменить аккаунт (тот же профиль и агент): агент
-                                          засыпает и поднимается с тем же разговором
+                                          засыпает и поднимается с тем же разговором;
+                                          у бота --with-workers — и его воркеров того же агента
+                                          (работающего — после его хода, ждущего тебя — нет;
+                                          без флага в терминале спросит, без терминала — только бот)
   nest account history                    общая история разговоров у аккаунтов профиля (делает и nest setup)
   (профиль по умолчанию — {def}: ~/projects, ~/bots, аккаунты claude = ~/.claude, codex = ~/.codex)
 
@@ -755,6 +767,37 @@ fn login_cmd(agent: &str, device: bool) -> (&'static str, &'static [&'static str
         ("codex", true) => ("codex", &["login", "--device-auth"]),
         ("codex", false) => ("codex", &["login"]),
         _ => ("claude", &[]),
+    }
+}
+
+/// `nest account use`: сменить аккаунт пространства; у бота — спросить про воркеров на другом аккаунте.
+fn account_use(ws_name: &str, acc: &str, mut with: bool) -> i32 {
+    use std::io::{BufRead, IsTerminal, Write};
+    let workers = ws::workers_off(ws_name, acc);
+    let mut hint = false;
+    if !with && !workers.is_empty() {
+        if std::io::stdin().is_terminal() {
+            print!("переключить и его воркеров ({} шт.: {})? [y/N] ", workers.len(), workers.join(", "));
+            let _ = std::io::stdout().flush();
+            let mut s = String::new();
+            let _ = std::io::stdin().lock().read_line(&mut s);
+            with = matches!(s.trim(), "y" | "Y" | "д" | "Д" | "н" | "Н" | "yes" | "да");
+        } else {
+            hint = true;
+        }
+    }
+    let r = if with { ws::switch_with_workers(ws_name, acc) } else { ws::switch_account(ws_name, acc) };
+    match r {
+        Ok(m) => {
+            println!("{m}");
+            if hint {
+                println!("воркеры «{ws_name}» остались на своих аккаунтах ({}) — вместе с ботом: nest account use {ws_name} {acc} --with-workers",
+                    workers.join(", "));
+            }
+            hook::bar_refresh();
+            0
+        }
+        Err(e) => { eprintln!("nest: {e}"); 1 }
     }
 }
 

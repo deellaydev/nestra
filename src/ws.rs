@@ -91,6 +91,8 @@ pub fn wake(name: &str) -> Result<(), String> {
     if tmux::exists(name) {
         return Ok(());
     }
+    // уснул, так и не дождавшись смены аккаунта вслед за ботом (switch_with_workers) — сменить сейчас
+    if let Some(acc) = take_pending(name) { let _ = switch_account(name, &acc); }
     let mut w = reg::load(name).ok_or(format!("нет пространства «{name}»"))?;
     // Разговор мог уйти дальше под новым id (/background у Claude — chain.rs), а реестр — отстать:
     // поднимаем самое свежее продолжение, а не исходный разговор (иначе часть чата пропадает)
@@ -243,6 +245,7 @@ pub fn switch_account(name: &str, account: &str) -> Result<String, String> {
         return Err(format!("«{account}» — аккаунт {} профиля «{}», а «{name}» — {} профиля «{}»",
             Kind::parse(&acc.agent).title(), acc.profile, kind.title(), w.profile_name()));
     }
+    let _ = std::fs::remove_file(pending_path(name)); // явный выбор важнее отложенной смены
     if w.account_name() == account {
         return Ok(format!("«{name}» уже на аккаунте {account}"));
     }
@@ -268,4 +271,96 @@ pub fn switch_account(name: &str, account: &str) -> Result<String, String> {
         if shown { open(name); }
     }
     Ok(format!("«{name}»: {old} → {account}{}", if live { " — поднят с тем же разговором" } else { " (спит; Enter — поднять)" }))
+}
+
+// ── Смена аккаунта бота вместе с воркерами ──
+// Воркер посреди хода не прерываем: метка ~/.local/state/nest/switch/<пр-во> = аккаунт, переключает
+// хук, когда воркер закончит ход (готово/свободен) — отдельным процессом через 2 с (apply_pending).
+// Уснул с меткой — аккаунт меняется при пробуждении (wake). Ждущего тебя не трогаем совсем.
+
+fn pending_path(name: &str) -> std::path::PathBuf {
+    crate::util::state_dir().join("switch").join(name)
+}
+
+fn take_pending(name: &str) -> Option<String> {
+    let p = pending_path(name);
+    let acc = std::fs::read_to_string(&p).ok()?.trim().to_string();
+    let _ = std::fs::remove_file(p);
+    (!acc.is_empty()).then_some(acc)
+}
+
+/// Состояние живого агента пространства (None — агента нет).
+fn agent_state(name: &str) -> Option<crate::state::St> {
+    crate::state::all().into_iter().find(|a| a.ws.as_deref() == Some(name)).map(|a| a.state)
+}
+
+/// Воркеры бота (parent = bot) того же агента, что у аккаунта, но на другом аккаунте.
+/// Codex-воркеры при Claude-аккаунте (и наоборот) сюда не попадают — их не трогаем.
+pub fn workers_off(bot: &str, account: &str) -> Vec<String> {
+    let Some(acc) = crate::profile::account(account) else { return vec![] };
+    let mut v: Vec<String> = reg::all().into_iter()
+        .filter(|w| w.parent == bot && Kind::parse(&w.agent).key() == acc.agent && w.account_name() != account)
+        .map(|w| w.name).collect();
+    v.sort();
+    v
+}
+
+/// Бот на аккаунт account и следом его воркеры (workers_off). Итог одной строкой.
+pub fn switch_with_workers(name: &str, account: &str) -> Result<String, String> {
+    use crate::state::St;
+    let workers = workers_off(name, account);
+    switch_account(name, account)?;
+    let (mut done, mut later, mut skip) = (0, vec![], vec![]);
+    for w in &workers {
+        match agent_state(w) {
+            Some(St::Waiting) => skip.push(format!("{w} (ждёт тебя)")),
+            Some(St::Working) => {
+                let p = pending_path(w);
+                let _ = std::fs::create_dir_all(p.parent().unwrap());
+                let _ = std::fs::write(&p, account);
+                // ход мог кончиться, пока писали метку, — хук её уже не увидит
+                if agent_state(w) == Some(St::Working) { later.push(w.clone()); continue; }
+                match apply_pending(w) {
+                    Some(Err(e)) => skip.push(format!("{w} ({e})")),
+                    Some(Ok(_)) => done += 1,
+                    None => later.push(w.clone()),
+                }
+            }
+            _ => match switch_account(w, account) {
+                Ok(_) => done += 1,
+                Err(e) => skip.push(format!("{w} ({e})")),
+            },
+        }
+    }
+    let mut s = format!("бот {name} и {done} воркеров → аккаунт {account}");
+    if !later.is_empty() { s += &format!("; после текущего хода: {}", later.join(", ")); }
+    if !skip.is_empty() { s += &format!("; пропущено: {}", skip.join(", ")); }
+    Ok(s)
+}
+
+/// Отложенная смена аккаунта: агент не занят (не работает и не ждёт тебя) — переключить.
+/// None — метки нет или агент снова занят (метка остаётся до следующего хода).
+pub fn apply_pending(name: &str) -> Option<Result<String, String>> {
+    use crate::state::St;
+    if !pending_path(name).is_file() || matches!(agent_state(name), Some(St::Working | St::Waiting)) {
+        return None;
+    }
+    let acc = take_pending(name)?;
+    Some(switch_account(name, &acc))
+}
+
+/// Из хука: агент закончил ход, а у него метка смены аккаунта — переключить отдельным процессом
+/// (хук работает внутри агента, а switch_account его закрывает). Под systemd — в своём scope, иначе
+/// tmux-сервер, если пробуждение его запустит, оказался бы в scope закрытого агента (под его лимитом).
+pub fn spawn_pending(name: &str) {
+    if !pending_path(name).is_file() { return; }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mut cmd = Command::new("setsid");
+    cmd.arg("-f");
+    let rt = std::env::var("XDG_RUNTIME_DIR").unwrap_or_default();
+    if !rt.is_empty() && std::path::Path::new(&rt).join("systemd/private").exists() {
+        cmd.args(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--"]);
+    }
+    let _ = cmd.arg(exe).args(["account", "pending", name])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
 }

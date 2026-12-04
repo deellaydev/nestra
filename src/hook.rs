@@ -298,7 +298,7 @@ pub fn run(kind_arg: &str, account: &str) {
     }
     // агент свободен — отдать ему то, что накопилось (от воркеров, nest send), пока окно было открыто
     if matches!(a.state, St::Idle | St::Done) {
-        if let Some(ws) = &a.ws { crate::watch::flush(ws); }
+        if let Some(ws) = &a.ws { crate::watch::flush(ws); crate::ws::spawn_pending(ws); }
     }
 }
 

@@ -207,7 +207,8 @@ enum Mode {
     AddAccount { profile: String, field: usize, name: String, codex: bool, device: bool, back: usize },
     Help, // `?` — все клавиши
     // `c` — сменить аккаунт пространства: аккаунты того же профиля и агента
-    Switch { ws: String, accs: Vec<String>, sel: usize },
+    // ask — у бота есть воркеры на другом аккаунте: «переключить и их? y/N» (после Enter на аккаунте)
+    Switch { ws: String, accs: Vec<String>, sel: usize, ask: Vec<String> },
     // `m` в профилях — MCP профиля (mcp::report): аккаунты, боты, проекты; back — профиль для возврата
     Mcp { lines: Vec<String>, top: usize, back: usize },
 }
@@ -567,7 +568,7 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                             app.status = format!("у профиля «{profile}» один аккаунт {} — второй: u → a", kind.title());
                         } else {
                             let sel = accs.iter().position(|a| a != &cur).unwrap_or(0);
-                            app.mode = Mode::Switch { ws, accs, sel };
+                            app.mode = Mode::Switch { ws, accs, sel, ask: vec![] };
                         }
                     }
                     Some(_) => app.status = "у своей команды нет аккаунта".into(),
@@ -771,12 +772,30 @@ fn key(app: &mut App, code: KeyCode) -> bool {
             KeyCode::PageUp | KeyCode::Char('b') => *top = top.saturating_sub(10),
             _ => {}
         },
-        Mode::Switch { ws, accs, sel } => match code {
+        Mode::Switch { ws, accs, sel, ask } if !ask.is_empty() => {
+            // y — бот и воркеры; n/Enter — только бот; Esc — ничего
+            if code == KeyCode::Esc { app.mode = Mode::List; return false; }
+            let (w, a) = (ws.clone(), accs.get(*sel).cloned().unwrap_or_default());
+            let r = match code {
+                KeyCode::Char('y') => ws::switch_with_workers(&w, &a),
+                KeyCode::Char('n') | KeyCode::Enter => ws::switch_account(&w, &a),
+                _ => return false,
+            };
+            app.status = r.unwrap_or_else(|e| e);
+            crate::hook::bar_refresh();
+            app.mode = Mode::List;
+        }
+        Mode::Switch { ws, accs, sel, ask } => match code {
             KeyCode::Esc | KeyCode::Char('q') => app.mode = Mode::List,
             KeyCode::Down | KeyCode::Char('j') => *sel = (*sel + 1).min(accs.len().saturating_sub(1)),
             KeyCode::Up | KeyCode::Char('k') => *sel = sel.saturating_sub(1),
             KeyCode::Enter => {
                 let (w, a) = (ws.clone(), accs.get(*sel).cloned().unwrap_or_default());
+                let workers = ws::workers_off(&w, &a);
+                if !workers.is_empty() {
+                    *ask = workers;
+                    return false;
+                }
                 app.status = match ws::switch_account(&w, &a) { Ok(m) => m, Err(e) => e };
                 crate::hook::bar_refresh();
                 app.mode = Mode::List;
@@ -1285,6 +1304,7 @@ fn draw(f: &mut Frame, app: &App) {
         Mode::List => "Enter открыть · n новое · b бот · i написать · y разрешить · x усыпить · / поиск · Tab профиль · f статус · u профили · d ревью · h история · p поручения · r имя · c аккаунт · q спрятать · ? все клавиши",
         Mode::Help => "любая клавиша — назад",
         Mode::Mcp { .. } => "↑↓/Пробел — прокрутка · Esc — назад · подключают агенты: claude mcp add -s project (бот/проект) или -s user (профиль)",
+        Mode::Switch { ref ask, .. } if !ask.is_empty() => "y — бот и воркеры · n / Enter — только бот · Esc — отмена",
         Mode::Switch { .. } => "↑↓ — аккаунт · Enter — перейти (агент поднимется с тем же разговором) · Esc — отмена",
         Mode::Profiles { confirm: true, .. } => "y / Enter — удалить профиль · другая — отмена",
         Mode::Profiles { .. } => "↑↓ профиль · ←→/Tab аккаунт · l войти заново (Codex: L — кодом) · m MCP · n новый · Enter/e изменить · r правила профиля · g общие правила · a добавить аккаунт · x удалить (пустой) · Esc назад",
@@ -1444,9 +1464,10 @@ fn draw(f: &mut Frame, app: &App) {
         }
         Mode::Help => draw_help(f, app, title),
         Mode::Mcp { lines, top, back } => draw_mcp(f, app, lines, *top, *back, title),
-        Mode::Switch { ws, accs, sel } => {
+        Mode::Switch { ws, accs, sel, ask } => {
             let cur = reg::load(ws).map(|w| w.account_name()).unwrap_or_default();
-            let area = centered(f.area(), 100, accs.len() as u16 * 3 + 5);
+            let extra = if ask.is_empty() { 0 } else { 3 };
+            let area = centered(f.area(), 100, accs.len() as u16 * 3 + 5 + extra);
             f.render_widget(Clear, area);
             let b = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(app.col("accent")))
                 .title(Span::styled(format!(" аккаунт для «{ws}» "), title));
@@ -1463,6 +1484,12 @@ fn draw(f: &mut Frame, app: &App) {
                 let (login, ok) = info.login_text();
                 l.push(Line::styled(format!("     {}", clip(&login, iw)), Style::new().fg(app.col(if ok { "muted" } else { "yellow" }))));
                 l.push(Line::styled(format!("     {}", clip(&info.limits_text().unwrap_or_else(|| "лимиты: ещё не видел".into()), iw)), Style::new().fg(app.col("muted"))));
+            }
+            if !ask.is_empty() {
+                l.push(Line::raw(""));
+                l.push(Line::styled(format!(" Переключить и его воркеров ({} шт.: {})? y/N", ask.len(), ask.join(", ")),
+                    Style::new().fg(app.col("yellow")).add_modifier(Modifier::BOLD)));
+                l.push(Line::styled(" работающий — после своего хода, ждущий тебя — не трогаем", Style::new().fg(app.col("muted"))));
             }
             f.render_widget(Paragraph::new(l).block(b), area);
         }
@@ -1705,7 +1732,7 @@ fn draw_help(f: &mut Frame, app: &App, title: Style) {
         ("h", "история разговоров в папке"),
         ("/", "поиск"),
         ("r", "название в списке"),
-        ("c", "сменить аккаунт (тот же профиль и агент; разговор продолжится)"),
+        ("c", "сменить аккаунт (разговор продолжится); у бота — и его воркеров"),
         ("a", "взять агента из обычного терминала под nest"),
         ("x", "закрыть: s — усыпить, d — удалить из списка"),
         ("Tab", "вид: все профили → один профиль → …"),
