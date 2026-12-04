@@ -249,6 +249,7 @@ pub struct Container {
     pub exit: Option<i64>,   // код выхода (не у running/created)
     pub since: u64,          // running — когда запущен, exited — когда закончил (unix)
     pub health: String,      // healthy | unhealthy | starting | ""
+    pub oom: bool,           // убит по памяти (OOMKilled; только с detail)
     pub ports: Vec<String>,  // «127.0.0.1:8080→80/tcp»
     pub project: String,     // compose-проект
     pub mem: u64,            // байт (cgroup контейнера)
@@ -417,6 +418,7 @@ pub fn status(profiles: &[String], detail: bool) -> Vec<Daemon> {
                             k.since = t.map(rfc3339).filter(|v| *v > 0).unwrap_or(k.since);
                             if k.state != "running" && k.state != "created" { k.exit = st["ExitCode"].as_i64(); }
                             k.health = st["Health"]["Status"].as_str().unwrap_or("").to_string();
+                            k.oom = st["OOMKilled"].as_bool().unwrap_or(false);
                         }
                     }
                     k.id = id;
