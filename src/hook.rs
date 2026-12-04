@@ -102,13 +102,35 @@ pub fn run(kind_arg: &str, account: &str) {
         return;
     }
     let event = s("hook_event_name");
+    let transcript = s("transcript_path");
+    let claude = kind == crate::agents::Kind::Claude;
+    // Фоновый воркер Claude (/background): потомок демона Claude, не tmux. NEST_WS у него нет или чужой
+    // (унаследован демоном от того, кто его запустил) — пространство узнаём по цепочке continued-in
+    // (chain.rs): его разговор — продолжение разговора пространства под новым id.
+    let bg = claude && std::env::var("CLAUDE_CODE_SESSION_KIND").map(|k| k == "bg").unwrap_or(false);
+    let mut env_ws = std::env::var("NEST_WS").ok().filter(|w| !w.is_empty());
     // NEST_WS унаследован вложенным агентом (его запустил агент пространства) — это не агент
     // пространства: молча пропускаем все его события (и в stdout ничего)
-    if std::env::var("NEST_WS").map(|w| !w.is_empty()).unwrap_or(false) {
+    let mut skip = false;
+    if bg {
+        env_ws = None;
+    } else if env_ws.is_some() {
         let me = agent_pid(kind.proc_name().unwrap_or("claude"));
         if me > 0 && nested(me) {
-            return;
+            env_ws = None;
+            skip = true;
         }
+    }
+    if claude && env_ws.is_none() && (bg || skip) {
+        // уже знаем (первое событие записало) — из файла состояния; иначе — по цепочке
+        env_ws = match state::load(&session) {
+            Some(a) => a.ws,
+            None => crate::chain::owner(&transcript, &session),
+        };
+        if env_ws.is_some() { skip = false; }
+    }
+    if skip {
+        return;
     }
     if event == "SessionEnd" {
         if let Some(mut old) = state::load(&session) {
@@ -125,14 +147,15 @@ pub fn run(kind_arg: &str, account: &str) {
     let known = state::load(&session);
     // пространство только что усыпили/удалили (ws::sleep/forget убрали файл), а агент ещё успел
     // прислать событие — не возрождаем его: иначе висел бы в списке «обычным терминалом»
-    if known.is_none() && event != "SessionStart" {
-        if let Some(ws) = std::env::var("NEST_WS").ok().filter(|w| !w.is_empty()) {
-            if !tmux::exists(&ws) { return; }
+    // (фоновый воркер живёт и без tmux-сессии пространства — у него не проверяем)
+    if known.is_none() && event != "SessionStart" && !bg {
+        if let Some(ws) = &env_ws {
+            if !tmux::exists(ws) { return; }
         }
     }
     let mut a = known.unwrap_or_else(|| Agent {
         session: session.clone(),
-        ws: std::env::var("NEST_WS").ok().filter(|w| !w.is_empty()),
+        ws: env_ws.clone(),
         // корень проекта, где запущена сессия (cwd меняется, когда агент ходит по папкам)
         cwd: std::env::var("CLAUDE_PROJECT_DIR").ok().filter(|d| !d.is_empty()).unwrap_or_else(|| s("cwd")),
         kind: kind.key(),
@@ -248,7 +271,7 @@ pub fn run(kind_arg: &str, account: &str) {
     state::save(&a);
     if let Some(ws) = &a.ws {
         let task = (event == "UserPromptSubmit").then_some(a.task.as_str());
-        reg::note(ws, &session, task);
+        reg::note(ws, &session, task, if claude { &transcript } else { "" });
         // единственный случай, когда хук пишет в stdout: строки от воркеров, накопленные, пока окно
         // бота было открыто, — вместе с этим сообщением владельца
         if event == "UserPromptSubmit" {

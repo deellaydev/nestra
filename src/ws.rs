@@ -91,7 +91,25 @@ pub fn wake(name: &str) -> Result<(), String> {
     if tmux::exists(name) {
         return Ok(());
     }
-    let w = reg::load(name).ok_or(format!("нет пространства «{name}»"))?;
+    let mut w = reg::load(name).ok_or(format!("нет пространства «{name}»"))?;
+    // Разговор мог уйти дальше под новым id (/background у Claude — chain.rs), а реестр — отстать:
+    // поднимаем самое свежее продолжение, а не исходный разговор (иначе часть чата пропадает)
+    if Kind::parse(&w.agent) == Kind::Claude && !w.session.is_empty() {
+        if let Some(acc) = w.account() {
+            let _ = crate::profile::share_history(&acc);
+            let proj = crate::chain::project_dir(&acc.config_dir(), &w.dir);
+            let latest = crate::chain::latest(&proj, &w.session);
+            if latest != w.session {
+                reg::note(name, &latest, None, "");
+                w.session = latest;
+            }
+        }
+    }
+    // продолжение ещё работает фоновым воркером Claude (демон жив, перезагрузки не было) —
+    // второй --resume того же разговора развёл бы его надвое
+    if crate::state::all().iter().any(|a| a.session == w.session && a.ws.as_deref() == Some(name) && a.alive()) {
+        return Err(format!("разговор «{name}» работает в фоне Claude (/background) — подключиться: claude agents"));
+    }
     if running_elsewhere(&w.session) {
         return Err(format!("«{name}» сейчас открыт в обычном терминале — закрой его там, потом Enter"));
     }

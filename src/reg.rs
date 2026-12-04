@@ -128,10 +128,14 @@ pub fn asked(name: &str) {
 }
 
 /// Из хука: запомнить текущий разговор пространства и последнюю задачу.
-pub fn note(name: &str, session: &str, task: Option<&str>) {
+/// transcript — transcript_path события (у Claude): реестр не откатываем на разговор, чей транскрипт
+/// старше записанного или уже продолжен в нём (chain::newer_or_same).
+pub fn note(name: &str, session: &str, task: Option<&str>, transcript: &str) {
     let Some(mut w) = load(name) else { return };
     let mut changed = false;
-    if !session.is_empty() && w.session != session {
+    let forward = w.session.is_empty() || transcript.is_empty()
+        || crate::chain::newer_or_same(transcript, &w.session);
+    if !session.is_empty() && w.session != session && forward {
         w.session = session.to_string(); // новый разговор (/clear) или первый запуск
         changed = true;
     }

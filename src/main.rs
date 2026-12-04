@@ -12,6 +12,7 @@ mod accinfo;
 mod agents;
 mod atlas;
 mod bots;
+mod chain;
 mod docker;
 mod inbox;
 mod limits;
