@@ -572,6 +572,7 @@ pub fn env(profile: &str, account: Option<&Account>) -> Vec<(String, String)> {
         let _ = crate::rules::sync(a, false); // правила поправили руками — агент получит свежие
         let _ = crate::skills::sync(a, false); // общие скиллы — ссылками (плагины — nest setup / nest plugins)
         let _ = crate::mcpsync::sync(a, false); // общие MCP (ничего не читает, если их нет и не было)
+        crate::settings::sync_if_stale(a); // общие настройки Claude — только если фрагмент новее
         out.extend(a.env());
         out.push(("NEST_ACCOUNT".into(), a.name.clone()));
     }
