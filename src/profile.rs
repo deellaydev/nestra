@@ -4,6 +4,7 @@
 //   ~/.local/share/nest/profiles/<имя>.json        {name, color, projects, bots, git_name, git_email, ssh_key, ssh_config}
 //   ~/.local/share/nest/profiles/<имя>/bin/        ssh, scp, sftp с -F <ssh_config> — впереди PATH агентов профиля
 //   ~/.local/share/nest/profiles/<имя>/glab/       GLAB_CONFIG_DIR агентов профиля (700; вход — владелец)
+//   ~/.local/share/nest/profiles/<имя>/docker/     DOCKER_CONFIG агентов профиля; сам Docker — свой демон (docker.rs)
 //   ~/.local/share/nest/profiles/<имя>.git.conf    [user] и core.sshCommand профиля (для includeIf)
 //   ~/.local/share/nest/profiles/<имя>.gitconfig   GIT_CONFIG_GLOBAL агентов: общий ~/.gitconfig + .git.conf
 // АККАУНТ — отдельная папка конфигурации агента (логин, настройки, история, доверие папкам):
@@ -80,6 +81,21 @@ pub fn get(name: &str) -> Profile {
             _ => vec![],
         },
     }
+}
+
+/// Поле профиля, которого нет в Profile (docker_mem …): save() их сохраняет. Нет — пусто.
+pub fn field(name: &str, key: &str) -> String {
+    read_json(&profiles_dir().join(format!("{name}.json")))
+        .and_then(|v| v.get(key).and_then(Value::as_str).map(str::to_string)).unwrap_or_default()
+}
+
+/// Записать такое поле (пусто — убрать). Файла профиля нет (deellay без настроек) — создаётся.
+pub fn set_field(name: &str, key: &str, val: &str) -> Result<(), String> {
+    fs::create_dir_all(profiles_dir()).map_err(|e| e.to_string())?;
+    let path = profiles_dir().join(format!("{name}.json"));
+    let mut v = read_json(&path).filter(Value::is_object).unwrap_or_else(|| json!({ "name": name }));
+    if val.is_empty() { v.as_object_mut().unwrap().remove(key); } else { v[key] = json!(val); }
+    fs::write(&path, serde_json::to_string_pretty(&v).unwrap() + "\n").map_err(|e| e.to_string())
 }
 
 pub fn exists(name: &str) -> bool {
@@ -183,6 +199,10 @@ pub fn store(p: &Profile, create: bool) -> Result<Vec<String>, String> {
         unset_include(&old.projects);
     }
     save(p)?;
+    if create {
+        // свой rootless Docker профиля: сокет слушает systemd, dockerd — по первому обращению
+        if let Err(e) = crate::docker::enable(&p.name) { warn.push(e); }
+    }
     Ok(warn)
 }
 
@@ -202,6 +222,7 @@ pub fn remove(name: &str) -> Result<String, String> {
         return Err(format!("у «{name}» есть пространства ({ws}) и боты ({bots}) — сначала удали их (x → d)"));
     }
     let p = get(name);
+    let docker = crate::docker::disable(name); // данные остаются
     unset_include(&p.projects);
     for f in [format!("{name}.json"), format!("{name}.git.conf"), format!("{name}.gitconfig")] {
         let _ = fs::remove_file(profiles_dir().join(f));
@@ -211,8 +232,9 @@ pub fn remove(name: &str) -> Result<String, String> {
     for a in &accs {
         let _ = fs::remove_file(accounts_dir().join(format!("{a}.json")));
     }
-    Ok(if accs.is_empty() { format!("профиль «{name}» удалён (папки остались)") }
-       else { format!("профиль «{name}» удалён; аккаунты {} отвязаны (их папки с входом остались)", accs.join(", ")) })
+    let msg = if accs.is_empty() { format!("профиль «{name}» удалён (папки остались)") }
+              else { format!("профиль «{name}» удалён; аккаунты {} отвязаны (их папки с входом остались)", accs.join(", ")) };
+    Ok(if docker.is_empty() { msg } else { format!("{msg}\n{docker}") })
 }
 
 /// Убрать includeIf папки проектов из ~/.gitconfig (нет записи — ничего).
@@ -566,6 +588,7 @@ pub fn env(profile: &str, account: Option<&Account>) -> Vec<(String, String)> {
     if let Some(g) = glab_env(&p) {
         out.push(("GLAB_CONFIG_DIR".into(), g));
     }
+    out.extend(crate::docker::env(&p.name)); // DOCKER_HOST, DOCKER_CONFIG профиля
     out
 }
 

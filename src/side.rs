@@ -299,6 +299,7 @@ struct Data {
     login: (String, &'static str),
     limits: Vec<crate::limits::Seen>,
     mcp: Vec<String>,
+    docker: (String, bool), // Docker профиля бота: «3 ▲ · 1.2 ГБ» / «спит»; работает ли
     missing: bool, // бота нет в реестре
 }
 
@@ -333,6 +334,10 @@ fn load(bot: &str) -> Data {
         d.login = i.login_short();
         d.limits = i.limits;
     }
+    // Docker профиля: спящий демон не будим (systemctl show), у работающего — список контейнеров по API
+    if let Some(dk) = crate::docker::status(&[w.profile_name()], false).pop() {
+        d.docker = (crate::docker::short(&dk), dk.running());
+    }
     d.mcp = crate::mcp::for_ws(&w).into_iter().map(|(_, s)| {
         if s.note.is_empty() { s.name } else { format!("{} ({})", s.name, s.note) }
     }).collect();
@@ -346,6 +351,7 @@ fn files_of(bot: &str) -> Vec<PathBuf> {
     if let Some(w) = reg::load(bot) {
         let d = Path::new(&w.dir);
         v.extend([d.join("jobs"), d.join(".mcp.json"), d.join(".claude/settings.local.json"), d.join(".codex/config.toml")]);
+        v.push(crate::docker::pidfile(&w.profile_name())); // dockerd профиля поднялся / ушёл
         if let Some(a) = w.account() {
             v.push(a.claude_json());
             v.push(a.config_dir().join("config.toml"));
@@ -642,6 +648,10 @@ fn draw(f: &mut Frame, app: &mut App) {
     }
     let mcp = if d.mcp.is_empty() { "нет".to_string() } else { d.mcp.join(", ") };
     foot.push(Line::from(vec![Span::styled(" MCP ", muted), Span::raw(clip(&mcp, w.saturating_sub(6)))]));
+    if !d.docker.0.is_empty() {
+        let st = if d.docker.1 { Style::new() } else { muted };
+        foot.push(Line::from(vec![Span::styled(" Docker ", muted), Span::styled(clip(&d.docker.0, w.saturating_sub(9)), st)]));
+    }
     let has_mr = d.items.get(app.sel).map(|it| it.mr.is_some()).unwrap_or(false);
     let hint = if app.job(app.sel).is_some() { "Enter ответ · r запустить · q убрать" }
                else if has_mr { "Enter открыть · o MR · q убрать" } else { "Enter/клик открыть · q убрать" };
