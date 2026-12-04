@@ -226,16 +226,25 @@ pub fn run(bot: &str, job: &str) -> Result<(), String> {
     let stamp = String::from_utf8_lossy(&Command::new("date").arg("+%F %H:%M").output().map(|o| o.stdout).unwrap_or_default()).trim().to_string();
     let prompt = format!("[Плановый запуск, {stamp}] Задача: {task}\nОтветь коротко: что нашёл и что нужно от владельца. Если сказать нечего — ровно [тихо].");
     let kind = Kind::parse(&w.agent);
-    // от аккаунта своего профиля (его логин и лимиты), с git профиля
-    let env = w.env();
+    // Аккаунт — свой у бота (предпочтительный), если у него есть вход и не кончился лимит; иначе — аккаунт
+    // профиля для этого агента с наибольшим остатком лимита. Разговор плановый (без --resume), поэтому
+    // аккаунт бота в реестре не меняется. С git профиля.
+    let acc = run_account(&w, &kind);
+    let env = crate::profile::env(&w.profile_name(), acc.as_ref());
     let out = match kind {
         Kind::Claude => Command::new("claude").args(["-p", &prompt, "--output-format", "text"]).current_dir(&w.dir)
             .envs(env.iter().map(|(k, v)| (k, v))).output(),
-        Kind::Codex => Command::new("codex").args(["exec", "--no-daemon", "--sandbox", "read-only", "--skip-git-repo-check", &prompt])
+        // у `codex exec` нет --no-daemon (флаг только интерактивного codex; с ним exec не запускался),
+        // и фоновый сервер exec не оставляет — проверено на 0.173
+        Kind::Codex => Command::new("codex").args(["exec", "--sandbox", "read-only", "--skip-git-repo-check", &prompt])
             .current_dir(&w.dir).envs(env.iter().map(|(k, v)| (k, v))).output(),
         Kind::Cmd(_) => return Err("плановые запуски — только для Claude и Codex".into()),
     }.map_err(|e| e.to_string())?;
     let mut answer = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let used = acc.as_ref().map(|a| a.name.clone()).unwrap_or_default();
+    if !used.is_empty() && used != w.account_name() {
+        answer = format!("{answer}\n\n(аккаунт {used}: у {} кончился лимит или нет входа)", w.account_name());
+    }
     if !out.status.success() && answer.is_empty() {
         answer = format!("запуск не удался: {}", clip(&String::from_utf8_lossy(&out.stderr), 300));
     }
@@ -254,4 +263,16 @@ pub fn run(bot: &str, job: &str) -> Result<(), String> {
         crate::hook::bar_refresh();
     }
     Ok(())
+}
+
+/// Аккаунт для планового запуска бота: свой (с входом и не исчерпанный) → лучший по остатку лимита
+/// в профиле (limits::best) → всё-таки свой (пусть ошибка будет видна в журнале).
+pub fn run_account(w: &Ws, kind: &Kind) -> Option<crate::profile::Account> {
+    let own = w.account();
+    if let Some(a) = &own {
+        if crate::accinfo::get(a).logged && crate::limits::exhausted(&a.name).is_none() {
+            return own;
+        }
+    }
+    crate::limits::best(&w.profile_name(), kind, None).and_then(|n| crate::profile::account(&n)).or(own)
 }
