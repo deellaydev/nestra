@@ -169,7 +169,7 @@ enum Mode {
     // `b` — новый бот; поля: 0 имя · 1 профиль · 2 агент · 3 аккаунт
     NewBot { field: usize, name: String, profile: usize, codex: bool, account: usize },
     // `u` — профили: список; confirm — спрашиваем «удалить?»
-    Profiles { sel: usize, confirm: bool },
+    Profiles { sel: usize, confirm: bool, acc: usize }, // acc — выбранный аккаунт профиля (←→ / Tab)
     ProfileForm(Box<PForm>),
     // `a` в профилях — новый аккаунт: поля 0 имя · 1 агент
     AddAccount { profile: String, field: usize, name: String, codex: bool, back: usize },
@@ -457,7 +457,7 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                 app.status = "сообщение убрано".into();
             }
             KeyCode::Char('u') => {
-                app.mode = Mode::Profiles { sel: app.view_index(), confirm: false };
+                app.mode = Mode::Profiles { sel: app.view_index(), confirm: false, acc: 0 };
                 app.status.clear();
             }
             KeyCode::Char('?') => app.mode = Mode::Help,
@@ -650,10 +650,13 @@ fn key(app: &mut App, code: KeyCode) -> bool {
             }
         }
         Mode::Help => app.mode = Mode::List,
-        Mode::Profiles { sel, confirm } => {
+        Mode::Profiles { sel, confirm, acc } => {
             let n = app.profiles.len();
             *sel = (*sel).min(n.saturating_sub(1));
             let p = app.profiles.get(*sel).cloned().unwrap_or_else(|| crate::profile::get(crate::profile::DEFAULT));
+            let mine: Vec<crate::profile::Account> = crate::profile::accounts().into_iter().filter(|a| a.profile == p.name).collect();
+            *acc = (*acc).min(mine.len().saturating_sub(1));
+            let cur_acc = mine.get(*acc).cloned();
             if *confirm {
                 // «удалить?» — да только y или Enter, всё остальное — нет
                 if matches!(code, KeyCode::Char('y') | KeyCode::Enter) {
@@ -669,8 +672,18 @@ fn key(app: &mut App, code: KeyCode) -> bool {
             }
             match code {
                 KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('u') => app.mode = Mode::List,
-                KeyCode::Down | KeyCode::Char('j') => *sel = (*sel + 1).min(n.saturating_sub(1)),
-                KeyCode::Up | KeyCode::Char('k') => *sel = sel.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => { *sel = (*sel + 1).min(n.saturating_sub(1)); *acc = 0; }
+                KeyCode::Up | KeyCode::Char('k') => { *sel = sel.saturating_sub(1); *acc = 0; }
+                KeyCode::Tab | KeyCode::Right => step(acc, mine.len(), true),
+                KeyCode::BackTab | KeyCode::Left => step(acc, mine.len(), false),
+                KeyCode::Char('l') => match cur_acc {
+                    // войти заново: окно агента в папке аккаунта (Claude — /login, Codex — codex login)
+                    Some(a) => {
+                        nest_window(&format!("nest: вход {}", a.name), &["account", "login", &a.name]);
+                        return true;
+                    }
+                    None => app.status = "у профиля нет аккаунтов — a: добавить".into(),
+                },
                 KeyCode::Char('n') => {
                     let mut np = crate::profile::get("");
                     np.name = String::new();
@@ -706,7 +719,7 @@ fn key(app: &mut App, code: KeyCode) -> bool {
         Mode::ProfileForm(pf) => {
             let first = if pf.create { 0 } else { 1 }; // имя существующего профиля не меняется
             match code {
-                KeyCode::Esc => { let back = pf.back; app.mode = Mode::Profiles { sel: back, confirm: false }; }
+                KeyCode::Esc => { let back = pf.back; app.mode = Mode::Profiles { sel: back, confirm: false, acc: 0 }; }
                 KeyCode::Tab | KeyCode::Down => pf.field = if pf.field >= 6 { first } else { pf.field + 1 },
                 KeyCode::BackTab | KeyCode::Up => pf.field = if pf.field <= first { 6 } else { pf.field - 1 },
                 KeyCode::Char(' ') | KeyCode::Right | KeyCode::Left if pf.field == 1 => {
@@ -725,7 +738,7 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                             app.status = std::iter::once(done).chain(warn.into_iter().map(|w| format!("внимание: {w}"))).collect::<Vec<_>>().join(" · ");
                             app.profiles = crate::profile::all();
                             let sel = app.profiles.iter().position(|x| x.name == p.name).unwrap_or(0);
-                            app.mode = Mode::Profiles { sel, confirm: false };
+                            app.mode = Mode::Profiles { sel, confirm: false, acc: 0 };
                         }
                         Err(e) => app.status = e,
                     }
@@ -736,7 +749,7 @@ fn key(app: &mut App, code: KeyCode) -> bool {
             }
         }
         Mode::AddAccount { profile, field, name, codex, back } => match code {
-            KeyCode::Esc => { let b = *back; app.mode = Mode::Profiles { sel: b, confirm: false }; }
+            KeyCode::Esc => { let b = *back; app.mode = Mode::Profiles { sel: b, confirm: false, acc: 0 }; }
             KeyCode::Tab | KeyCode::BackTab | KeyCode::Down | KeyCode::Up => *field = 1 - *field,
             KeyCode::Char(' ') | KeyCode::Right | KeyCode::Left if *field == 1 => {
                 // имя по умолчанию следует за агентом, если его не меняли
@@ -1043,7 +1056,7 @@ fn draw(f: &mut Frame, app: &App) {
         Mode::List => "Enter открыть · n новое · b бот · Tab вид · u профили · d ревью · h история · p действия · / поиск · r имя · i написать · y разрешить · x усыпить · ? все клавиши · q",
         Mode::Help => "любая клавиша — назад",
         Mode::Profiles { confirm: true, .. } => "y / Enter — удалить профиль · другая — отмена",
-        Mode::Profiles { .. } => "↑↓ профиль · n новый · Enter/e изменить · a добавить аккаунт · x удалить (пустой) · Esc назад",
+        Mode::Profiles { .. } => "↑↓ профиль · ←→/Tab аккаунт · l войти заново · n новый · Enter/e изменить · a добавить аккаунт · x удалить (пустой) · Esc назад",
         Mode::ProfileForm(_) => "Tab — поле · Пробел/←→ — цвет · пустые папки = ~/profiles/<имя>/… · Enter — сохранить · Esc — отмена",
         Mode::AddAccount { .. } => "Tab — поле · Пробел/←→ — Claude/Codex · Enter — создать и открыть окно входа · Esc — отмена",
         Mode::NewBot { .. } => "Tab — поле · Пробел/←→ — профиль, агент, аккаунт · Enter — создать · Esc — отмена",
@@ -1168,7 +1181,7 @@ fn draw(f: &mut Frame, app: &App) {
             ];
             f.render_widget(Paragraph::new(l).block(b), area);
         }
-        Mode::Profiles { sel, confirm } => draw_profiles(f, app, *sel, *confirm, title),
+        Mode::Profiles { sel, confirm, acc } => draw_profiles(f, app, *sel, *confirm, *acc, title),
         Mode::ProfileForm(pf) => draw_pform(f, app, pf, title),
         Mode::AddAccount { profile, field, name, codex, .. } => {
             let area = centered(f.area(), 70, 10);
@@ -1200,7 +1213,7 @@ fn draw(f: &mut Frame, app: &App) {
 }
 
 /// Профили: у каждого цвет, папки, git, аккаунты и сколько от них пространств и ботов.
-fn draw_profiles(f: &mut Frame, app: &App, sel: usize, confirm: bool, title: Style) {
+fn draw_profiles(f: &mut Frame, app: &App, sel: usize, confirm: bool, acc: usize, title: Style) {
     let full = f.area();
     let area = Rect { x: full.x + 2, y: full.y + 1, width: full.width.saturating_sub(4), height: full.height.saturating_sub(3) };
     f.render_widget(Clear, area);
@@ -1213,6 +1226,7 @@ fn draw_profiles(f: &mut Frame, app: &App, sel: usize, confirm: bool, title: Sty
     // реестр и аккаунты — один раз на кадр
     let all_ws = reg::all();
     let accs = crate::profile::accounts();
+    let infos: Vec<(String, crate::accinfo::Info)> = accs.iter().map(|a| (a.name.clone(), crate::accinfo::get(a))).collect();
     let count = |f: &dyn Fn(&Ws) -> bool| -> (usize, usize) {
         let ws: Vec<&Ws> = all_ws.iter().filter(|w| f(w)).collect();
         let bots = ws.iter().filter(|w| w.bot).count();
@@ -1257,12 +1271,25 @@ fn draw_profiles(f: &mut Frame, app: &App, sel: usize, confirm: bool, title: Sty
             let kind = crate::agents::Kind::parse(&a.agent);
             let (ws, bots) = count(&|w: &Ws| w.account_name() == a.name);
             let dir = short(&a.config_dir().to_string_lossy());
+            let picked = on && j == acc;
             rows.push((i, Line::from(vec![
-                Span::styled(if j == 0 { "   аккаунты  " } else { "             " }, muted),
+                Span::styled(if j == 0 { "   аккаунты " } else { "            " }, muted),
+                Span::styled(if picked { "▸" } else { " " }, Style::new().fg(app.col("accent"))),
                 Span::styled(format!(" {} ", kind.title()), Style::new().fg(app.col("bg")).bg(app.col(kind.color_key()))),
-                Span::raw(format!(" {} ", a.name)),
+                Span::styled(format!(" {} ", a.name), if picked { Style::new().add_modifier(Modifier::BOLD) } else { Style::new() }),
                 Span::styled(clip(&format!("· пространств {ws} · ботов {bots} · {dir}"), w.saturating_sub(24 + a.name.chars().count())), muted),
             ])));
+            // почта, тариф, вход, лимиты — из файлов аккаунта (токены не показываются)
+            let info = infos.iter().find(|(n, _)| n == &a.name).map(|(_, i)| i.clone()).unwrap_or_default();
+            let pad = "                 ";
+            rows.push((i, Line::from(vec![Span::styled(pad, muted), Span::raw(clip(&info.who(), w.saturating_sub(18)))])));
+            let (login, ok) = info.login_text();
+            rows.push((i, Line::from(vec![Span::styled(pad, muted),
+                Span::styled(clip(&login, w.saturating_sub(18)), Style::new().fg(app.col(if ok { "green" } else { "yellow" })))])));
+            let lim = info.limits_text().unwrap_or_else(|| "лимиты: ещё не видел".into());
+            let full_lim = info.limits.iter().any(|l| l.used >= 100.0 && l.resets > crate::util::now());
+            rows.push((i, Line::from(vec![Span::styled(pad, muted),
+                Span::styled(clip(&lim, w.saturating_sub(18)), if full_lim { Style::new().fg(app.col("red")) } else { muted })])));
         }
         rows.push((i, Line::raw("")));
     }
@@ -1342,7 +1369,7 @@ fn draw_pform(f: &mut Frame, app: &App, pf: &PForm, title: Style) {
 
 /// `?` — все клавиши экрана.
 fn draw_help(f: &mut Frame, app: &App, title: Style) {
-    const KEYS: [(&str, &str); 22] = [
+    const KEYS: [(&str, &str); 23] = [
         ("Enter", "открыть пространство в окне (спящее — поднять)"),
         ("↑↓ / j k", "выбор"),
         ("n", "новое пространство"),
@@ -1358,7 +1385,8 @@ fn draw_help(f: &mut Frame, app: &App, title: Style) {
         ("x", "закрыть: s — усыпить, d — удалить из списка"),
         ("Tab", "вид: все профили → один профиль → …"),
         ("u", "профили: список, n новый, Enter изменить,"),
-        ("", "a аккаунт (окно входа), x удалить пустой"),
+        ("", "a аккаунт (окно входа), x удалить пустой,"),
+        ("", "←→ аккаунт: почта, вход, лимиты; l войти заново"),
         ("?", "эта подсказка"),
         ("q / Esc", "спрятать экран"),
         ("", ""),

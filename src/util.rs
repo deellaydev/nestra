@@ -196,3 +196,35 @@ pub fn trust(dir: &str, acc: &crate::profile::Account) {
         let _ = fs::rename(tmp, path);
     }
 }
+
+/// Сдвиг местного времени от UTC в секундах (один раз на запуск: `date +%z`).
+fn tz_offset() -> i64 {
+    static OFF: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| {
+        let z = Command::new("date").arg("+%z").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        if z.len() != 5 { return 0; }
+        let sign = if z.starts_with('-') { -1 } else { 1 };
+        let h: i64 = z[1..3].parse().unwrap_or(0);
+        let m: i64 = z[3..5].parse().unwrap_or(0);
+        sign * (h * 3600 + m * 60)
+    })
+}
+
+/// Момент по-человечески: сегодня — «15:30», иначе «09.12 15:30»; 0 — «?».
+pub fn stamp(t: u64) -> String {
+    if t == 0 { return "?".into(); }
+    let local = |x: u64| x as i64 + tz_offset();
+    let (l, n) = (local(t), local(now()));
+    let hm = format!("{:02}:{:02}", l.rem_euclid(86400) / 3600, l.rem_euclid(86400) % 3600 / 60);
+    if l.div_euclid(86400) == n.div_euclid(86400) { return hm; }
+    // дата из числа дней (civil_from_days)
+    let z = l.div_euclid(86400) + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!("{d:02}.{m:02} {hm}")
+}

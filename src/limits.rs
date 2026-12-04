@@ -104,3 +104,44 @@ pub fn statusline(account: &str) {
     }
     println!("{}", parts.join(" · "));
 }
+
+/// Окно лимита аккаунта из файла: имя, %, сброс, когда обновлено.
+#[derive(Clone, Debug)]
+pub struct Seen {
+    pub name: String,
+    pub used: f64,
+    pub resets: u64,
+    pub updated: u64,
+}
+
+/// Лимиты аккаунта (последнее, что видел nest). Строки прежнего вида (5 полей, до профилей) —
+/// стандартного аккаунта агента.
+pub fn of(account: &str) -> Vec<Seen> {
+    let agent = crate::profile::account(account).map(|a| a.agent).unwrap_or_default();
+    let default = !agent.is_empty() && crate::profile::default_for(&agent) == account;
+    let text = fs::read_to_string(path()).unwrap_or_default();
+    let mut out: Vec<Seen> = text.lines().filter_map(|l| {
+        let f: Vec<&str> = l.split('\t').collect();
+        let g = match f.len() {
+            7 if f[1] == account => &f[3..],
+            5 if default && f[0] == agent => &f[1..],
+            _ => return None,
+        };
+        Some(Seen { name: g[0].to_string(), used: g[1].parse().ok()?, resets: g[2].parse().unwrap_or(0), updated: g[3].parse().unwrap_or(0) })
+    }).collect();
+    out.sort_by_key(|w| w.resets);
+    out
+}
+
+/// Исчерпан ли лимит: какое-то окно ≥ 100 % и его сброс ещё не наступил. Some(окно, сброс).
+pub fn exhausted(account: &str) -> Option<Seen> {
+    of(account).into_iter().find(|w| w.used >= 100.0 && (w.resets == 0 || w.resets > now()))
+}
+
+/// Сколько осталось до упора (наименьший остаток по окнам, у которых сброс ещё не прошёл);
+/// None — данных нет.
+pub fn headroom(account: &str) -> Option<f64> {
+    of(account).iter()
+        .map(|w| if w.resets != 0 && w.resets <= now() { 100.0 } else { 100.0 - w.used })
+        .reduce(f64::min)
+}

@@ -7,6 +7,7 @@
 //   nest hook                    — вызывается Claude Code (не вручную)
 //   nest profile … · nest account …  — профили и аккаунты (profile.rs)
 //   nest bar                     — строка для polybar
+mod accinfo;
 mod agents;
 mod bots;
 mod inbox;
@@ -139,9 +140,9 @@ fn help() {
                                           агентов nest, includeIf по папке проектов в ~/.gitconfig)
   nest profile rm <имя>                   удалить пустой профиль (папки на диске остаются)
   (всё это и в экране nest: u — профили)
-  nest account list
   nest account add <имя> [--agent codex] [--profile П]   папка аккаунта + хуки, затем вход
-  nest account login <имя>                войти заново (агент в папке аккаунта)
+  nest account login <имя>                войти заново (агент в папке аккаунта; Claude — /login)
+  nest account list                       почта, тариф, вход (срок токена), лимиты 5ч/неделя
   (профиль по умолчанию — {def}: ~/projects, ~/bots, аккаунты claude = ~/.claude, codex = ~/.codex)
 
 оркестрация (агент может раздавать задачи другим агентам):
@@ -456,15 +457,15 @@ fn profile_set(name: &str, rest: &[&str], create: bool) -> i32 {
     }
 }
 
+/// Аккаунты: почта, тариф, вход (срок токена — только если он есть в файлах), лимиты. Токены не выводятся.
 fn account_list() {
     for a in profile::accounts() {
-        let logged = match (a.agent.as_str(), &a.dir) {
-            ("claude", _) => a.config_dir().join(".credentials.json").is_file(),
-            (_, _) => a.config_dir().join("auth.json").is_file(),
-        };
+        let i = accinfo::get(&a);
         let dir = a.config_dir().to_string_lossy().replace(&home().to_string_lossy().to_string(), "~");
-        println!("{:<16} {:<7} профиль {:<12} {}{}", a.name, agents::Kind::parse(&a.agent).title(), a.profile, dir,
-                 if logged { "" } else { "  (вход не выполнен?)" });
+        println!("{:<16} {:<7} профиль {:<12} {}", a.name, agents::Kind::parse(&a.agent).title(), a.profile, dir);
+        println!("    {}", i.who());
+        println!("    {}", i.login_text().0);
+        println!("    лимиты: {}", i.limits_text().unwrap_or_else(|| "ещё не видел (появятся после первого ответа агента)".into()));
     }
 }
 
@@ -485,7 +486,13 @@ fn account_add(name: &str, rest: &[&str]) -> i32 {
 fn account_login(name: &str) -> i32 {
     let Some(acc) = profile::account(name) else { eprintln!("nest: нет аккаунта «{name}»"); return 1; };
     let (bin, args): (&str, &[&str]) = if acc.agent == "codex" { ("codex", &["login"]) } else { ("claude", &[]) };
-    println!("вход: {bin} в папке аккаунта (Claude спросит тему и предложит войти); когда войдёшь — выйди (Claude: /exit)");
+    if acc.agent == "codex" {
+        println!("вход: codex login в папке аккаунта «{name}»");
+    } else if accinfo::get(&acc).logged {
+        println!("вход заново: Claude в папке аккаунта «{name}» — набери /login, войди, потом /exit");
+    } else {
+        println!("вход: Claude в папке аккаунта «{name}» (спросит тему и предложит войти; если нет — /login); потом /exit");
+    }
     let st = std::process::Command::new(bin).args(args)
         .current_dir(util::expand(&profile::get(&acc.profile).projects))
         .envs(acc.env())
