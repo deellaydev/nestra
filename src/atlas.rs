@@ -8,8 +8,13 @@
 // mcpsync.rs, skills.rs, rules.rs, profile.rs, accinfo.rs, bots.rs, side.rs). Значения env/headers, секреты
 // и токены не читаются в вывод: только имена ключей; аргументы, похожие на секрет, скрыты. glab — только
 // `glab auth status` (без -t), строки про токен отбрасываются.
+// Docker (вкладка 7 и узел «Docker» у каждого профиля): демоны профилей и их контейнеры — ЕДИНСТВЕННОЕ, что
+// atlas меняет: s/r/d (стоп, перезапуск, удалить) — только после y/N, w — разбудить демон, l/f — логи. Спящий
+// демон не будим: смотрим активность юнита (docker::status), API — только у работающего. Опрос — фоном раз в
+// 2.5 с и только пока вкладка открыта; размер папки данных — du раз в минуту (nice).
 // Открывается: `nest atlas` (в этом терминале), `nest atlas open` (окно на весь экран; Win+Alt+O),
 // A в экране nest. `nest atlas --dump` — то же текстом (проверка без экрана).
+use crate::docker::{self, Container, Daemon};
 use crate::mcp::{self, Server};
 use crate::mcpsync;
 use crate::profile::{self, Account, Profile};
@@ -28,16 +33,18 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const TABS: [&str; 6] = ["MCP", "Скиллы", "Плагины", "Правила", "SSH · git · вход", "Джобы"];
+const TABS: [&str; 7] = ["MCP", "Скиллы", "Плагины", "Правила", "SSH · git · вход", "Джобы", "Docker"];
 const T_MCP: usize = 0;
 const T_SKILLS: usize = 1;
 const T_PLUG: usize = 2;
 const T_RULES: usize = 3;
 const T_ACCESS: usize = 4;
 const T_JOBS: usize = 5;
+const T_DOCKER: usize = 6;
 
 // ───────────────────────── данные ─────────────────────────
 
@@ -48,6 +55,7 @@ enum Kind {
     Profile(Profile),
     Account,
     Place,
+    Docker(String), // профиль
 }
 
 struct Node {
@@ -99,6 +107,7 @@ struct Atlas {
     nodes: Vec<Node>,
     warns: Vec<Warn>,
     summary: Vec<Vec<(String, &'static str)>>,
+    dock: Vec<Daemon>, // Docker профилей на момент сборки (без замера CPU) — пока не пришёл живой опрос
 }
 
 fn level_name(p: Option<&str>) -> String {
@@ -196,6 +205,7 @@ struct Ctx {
     mcp_common: BTreeMap<String, Value>,
     mcp_prof: HashMap<String, BTreeMap<String, Value>>,
     bad: Vec<String>,
+    dock: Vec<Daemon>,
     warns: Vec<(String, usize, usize)>, // (текст, узел, вкладка) — узел подставляется при сборке
 }
 
@@ -215,10 +225,12 @@ fn collect() -> Atlas {
         bad.extend(b);
         mcp_prof.insert(p.name.clone(), l);
     }
-    let mut cx = Ctx { profiles, accs, ws: reg::all(), inbox: crate::inbox::all(), mcp_common, mcp_prof, bad, warns: vec![] };
+    let names: Vec<String> = profiles.iter().map(|p| p.name.clone()).collect();
+    let dock = docker::status(&names, false);
+    let mut cx = Ctx { profiles, accs, ws: reg::all(), inbox: crate::inbox::all(), mcp_common, mcp_prof, bad, dock, warns: vec![] };
     let mut nodes: Vec<Node> = Vec::new();
     nodes.push(Node { depth: 0, label: "⚠ Предупреждения".into(), sub: String::new(), color: "yellow", kind: Kind::Warn,
-                      tabs: vec![vec![]; 6], file: None });
+                      tabs: empty_tabs(), file: None });
     // общие
     let i = nodes.len();
     let common = common_node(&mut cx, i);
@@ -228,6 +240,11 @@ fn collect() -> Atlas {
         let i = nodes.len();
         let n = profile_node(&mut cx, p, i);
         nodes.push(n);
+        if cx.dock.iter().any(|d| d.profile == p.name && d.state != "none") {
+            let i = nodes.len();
+            let n = docker_node(&mut cx, p, i);
+            nodes.push(n);
+        }
         let mine: Vec<Account> = cx.accs_of(Some(&p.name)).map(|v| v.acc.clone()).collect();
         for a in &mine {
             let i = nodes.len();
@@ -252,11 +269,11 @@ fn collect() -> Atlas {
         wi.push(it);
     }
     nodes[0].tabs[T_MCP] = wi.clone();
-    for t in 1..6 { nodes[0].tabs[t] = wi.clone(); }
+    for t in 1..TABS.len() { nodes[0].tabs[t] = wi.clone(); }
     nodes[0].sub = cx.warns.len().to_string();
     let warns: Vec<Warn> = cx.warns.iter().map(|(t, n, tab)| Warn { text: t.clone(), node: *n, tab: *tab }).collect();
     let summary = summary(&cx, &nodes);
-    Atlas { nodes, warns, summary }
+    Atlas { nodes, warns, summary, dock: cx.dock }
 }
 
 fn summary(cx: &Ctx, _nodes: &[Node]) -> Vec<Vec<(String, &'static str)>> {
@@ -632,7 +649,7 @@ fn git_remotes(dir: &str) -> Vec<String> {
 
 // ───────────────────────── узлы ─────────────────────────
 
-fn empty_tabs() -> Vec<Vec<Item>> { vec![vec![]; 6] }
+fn empty_tabs() -> Vec<Vec<Item>> { vec![vec![]; TABS.len()] }
 
 fn common_node(cx: &mut Ctx, node: usize) -> Node {
     let mut t = empty_tabs();
@@ -892,6 +909,490 @@ fn place_node(cx: &mut Ctx, p: &Profile, cjs: &[(Account, Option<Value>)], what:
            kind: Kind::Place, tabs: t, file: Some(d) }
 }
 
+// ───────────────────────── Docker ─────────────────────────
+
+/// Как выглядит состояние контейнера: значок, цвет, текст, упал ли.
+struct CSt { icon: &'static str, col: &'static str, text: String, bad: bool }
+
+/// Упал — не «остановили»: код не 0/130/143 (SIGINT/SIGTERM от docker stop), 137 — только если OOM
+/// (137 бывает и от docker stop, когда программа не вышла по SIGTERM за 10 с).
+fn crashed(c: &Container) -> bool {
+    match c.state.as_str() {
+        "restarting" | "dead" => true,
+        "exited" => c.oom || !matches!(c.exit, None | Some(0 | 130 | 137 | 143)),
+        _ => false,
+    }
+}
+
+fn ago_txt(t: u64) -> String {
+    if t == 0 { String::new() } else { format!(" · {} назад", age(t)) }
+}
+
+fn cstate(c: &Container) -> CSt {
+    let code = c.exit.map(|e| e.to_string()).unwrap_or_else(|| "?".into());
+    let oom = if c.oom { " · OOM" } else { "" };
+    match c.state.as_str() {
+        "running" => match c.health.as_str() {
+            "unhealthy" => CSt { icon: "▲", col: "yellow", text: "работает · unhealthy".into(), bad: true },
+            "starting" => CSt { icon: "▲", col: "green", text: "работает · проверка…".into(), bad: false },
+            _ => CSt { icon: "▲", col: "green", text: "работает".into(), bad: false },
+        },
+        "restarting" => CSt { icon: "↻", col: "red", text: format!("перезапускается · код {code}"), bad: true },
+        "paused" => CSt { icon: "‖", col: "yellow", text: "на паузе".into(), bad: false },
+        "created" => CSt { icon: "○", col: "muted", text: "создан, не запускался".into(), bad: false },
+        "dead" => CSt { icon: "✗", col: "red", text: "dead".into(), bad: true },
+        "exited" if crashed(c) => CSt { icon: "✗", col: "red", text: format!("упал · код {code}{oom}{}", ago_txt(c.since)), bad: true },
+        "exited" => {
+            let k = if c.exit.unwrap_or(0) == 0 { String::new() } else { format!(" · код {code}") };
+            CSt { icon: "■", col: "muted", text: format!("остановлен{k}{}", ago_txt(c.since)), bad: false }
+        }
+        s => CSt { icon: "?", col: "muted", text: s.to_string(), bad: false },
+    }
+}
+
+fn pct(a: u64, b: Option<u64>) -> Option<u64> {
+    b.filter(|b| *b > 0).map(|b| a * 100 / b)
+}
+
+/// Предупреждения Docker: демон упал / не отвечает, близко к лимиту, упавшие и нездоровые контейнеры.
+fn dock_warns(ds: &[Daemon]) -> Vec<(String, &'static str)> {
+    let mut out = Vec::new();
+    for d in ds {
+        let p = &d.profile;
+        if d.state == "failed" {
+            out.push((format!("{p}: демон упал — systemctl --user status {}", d.unit), "red"));
+        }
+        if d.running() && !d.err.is_empty() {
+            out.push((format!("{p}: dockerd не ответил — {}", d.err), "red"));
+        }
+        if d.running() {
+            if let (Some(x), Some(h)) = (pct(d.mem, d.high), d.high) {
+                if x >= 85 {
+                    out.push((format!("{p}: память {} из {} ({x}%) — близко к лимиту: дальше ядро отбирает память, всё медленнее",
+                                      docker::size(d.mem), docker::size(h)), if x >= 100 { "red" } else { "yellow" }));
+                }
+            }
+        }
+        for c in &d.containers {
+            let s = cstate(c);
+            if s.bad { out.push((format!("{p}: {} — {}", c.name, s.text), s.col)); }
+        }
+    }
+    out
+}
+
+/// Контейнеры демона в порядке показа: compose-проекты по имени (без проекта — последними), внутри —
+/// работающие первыми, потом по имени.
+fn sorted(d: &Daemon) -> Vec<Container> {
+    let mut v = d.containers.clone();
+    v.sort_by(|a, b| a.project.is_empty().cmp(&b.project.is_empty()).then(a.project.cmp(&b.project))
+        .then((a.state != "running").cmp(&(b.state != "running"))).then(a.name.cmp(&b.name)));
+    v
+}
+
+/// Строки, по которым ходит выбор: демон профиля (w — разбудить) и его контейнеры.
+#[derive(Clone, PartialEq, Debug)]
+enum DRow { Daemon(String), Cont(String, String) }
+
+fn dock_rows(ds: &[Daemon]) -> Vec<DRow> {
+    let mut v = Vec::new();
+    for d in ds {
+        v.push(DRow::Daemon(d.profile.clone()));
+        for c in sorted(d) { v.push(DRow::Cont(d.profile.clone(), c.id.clone())); }
+    }
+    v
+}
+
+fn daemon_state(d: &Daemon) -> (&'static str, &'static str, String) {
+    match d.state.as_str() {
+        "active" if !d.err.is_empty() => ("●", "red", "работает, но API не ответил".into()),
+        "active" => ("●", "green", "работает".into()),
+        "activating" => ("◐", "yellow", "просыпается…".into()),
+        "deactivating" => ("◐", "yellow", "засыпает…".into()),
+        "failed" => ("✗", "red", "упал".into()),
+        "missing" => ("✗", "yellow", "нет юнита (sudo ./install.sh)".into()),
+        "none" => ("✗", "muted", "Docker не установлен".into()),
+        _ if d.socket => ("○", "muted", "спит — поднимется при первой команде docker".into()),
+        _ => ("○", "yellow", format!("выключен — {} не слушает (nest setup)", docker::socket_unit(&d.profile))),
+    }
+}
+
+/// Узел «Docker» профиля в дереве: данные — на вкладке Docker (живые), здесь — предупреждения на момент сборки.
+fn docker_node(cx: &mut Ctx, p: &Profile, node: usize) -> Node {
+    let d = cx.dock.iter().find(|d| d.profile == p.name).cloned().unwrap_or_default();
+    for (t, _) in dock_warns(std::slice::from_ref(&d)) { cx.warns.push((format!("Docker {t}"), node, T_DOCKER)); }
+    let mut t = empty_tabs();
+    for (i, tab) in t.iter_mut().enumerate() {
+        if i != T_DOCKER {
+            tab.push(Item::new(format!("Docker профиля {} — вкладка 7 «Docker»", p.name)).col("muted").hint("Tab или 7"));
+        }
+    }
+    let f = docker::daemon_json(&p.name);
+    Node { depth: 2, label: "Docker".into(), sub: docker::short(&d), color: "cyan", kind: Kind::Docker(p.name.clone()),
+           tabs: t, file: f.is_file().then_some(f) }
+}
+
+/// Живое состояние для вкладки Docker: фоновые потоки опрашивают, только пока вкладка открыта (want).
+#[derive(Default)]
+struct DockLive {
+    daemons: Vec<Daemon>,
+    at: u64,                                // когда обновлено (0 — ещё ни разу)
+    du: HashMap<String, (u64, bool, u64)>,  // профиль → (байт на диске, неполно, когда)
+    msg: Option<String>,                    // итог действия — в строку состояния
+}
+
+#[derive(Default)]
+struct Dock {
+    live: Arc<Mutex<DockLive>>,
+    want: Arc<AtomicBool>,
+    kick: Arc<AtomicBool>,
+    names: Arc<Mutex<Vec<String>>>,
+}
+
+/// Размер папки данных на диске. Часть файлов контейнеров принадлежит subuid (rootless) и не читается —
+/// тогда du выходит с ошибкой, а число — нижняя граница.
+fn du(dir: &Path) -> (u64, bool) {
+    if !dir.exists() { return (0, false); }
+    let o = Command::new("nice").args(["-n", "19", "du", "-s", "-B1", "--one-file-system"]).arg(dir)
+        .stdin(Stdio::null()).stderr(Stdio::null()).output();
+    match o {
+        Ok(o) => {
+            let b = String::from_utf8_lossy(&o.stdout).split_whitespace().next().and_then(|x| x.parse().ok()).unwrap_or(0);
+            (b, !o.status.success())
+        }
+        Err(_) => (0, true),
+    }
+}
+
+fn start_dock(d: &Dock) {
+    let (live, want, kick, names) = (d.live.clone(), d.want.clone(), d.kick.clone(), d.names.clone());
+    std::thread::spawn(move || loop {
+        if want.load(Relaxed) {
+            kick.store(false, Relaxed);
+            let n = names.lock().map(|v| v.clone()).unwrap_or_default();
+            let ds = docker::status(&n, true); // спящих не будит: API — только у active
+            if let Ok(mut l) = live.lock() { l.daemons = ds; l.at = crate::util::now(); }
+        }
+        for _ in 0..10 {
+            if kick.load(Relaxed) { break; }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    });
+    let (live, want, names) = (d.live.clone(), d.want.clone(), d.names.clone());
+    std::thread::spawn(move || loop {
+        if want.load(Relaxed) {
+            for p in names.lock().map(|v| v.clone()).unwrap_or_default() {
+                let old = live.lock().ok().and_then(|l| l.du.get(&p).map(|x| x.2)).unwrap_or(0);
+                if crate::util::now().saturating_sub(old) < 60 { continue; }
+                let (b, part) = du(&docker::data_root(&p));
+                if let Ok(mut l) = live.lock() { l.du.insert(p, (b, part, crate::util::now())); }
+            }
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    });
+}
+
+/// docker CLI на сокет профиля (через прокси — как обычный клиент: простой docker-idle считается верно).
+fn docker_cmd(p: &str) -> Command {
+    let mut c = Command::new("docker");
+    c.env("DOCKER_HOST", format!("unix://{}", docker::sock(p).display())).env_remove("DOCKER_CONTEXT").stdin(Stdio::null());
+    c
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum DAct { Stop, Restart, Remove }
+
+struct Confirm { act: DAct, profile: String, id: String, name: String }
+
+impl DAct {
+    /// (команда docker, вопрос, идёт, готово)
+    fn verb(self) -> (&'static str, &'static str, &'static str, &'static str) {
+        match self {
+            DAct::Stop => ("stop", "Остановить", "останавливаю", "остановлен"),
+            DAct::Restart => ("restart", "Перезапустить", "перезапускаю", "перезапущен"),
+            DAct::Remove => ("rm", "Удалить", "удаляю", "удалён"),
+        }
+    }
+}
+
+/// Выполнить подтверждённое действие фоном; итог — в строку состояния, сразу новый опрос.
+fn dock_do(d: &Dock, c: Confirm) {
+    let (live, kick) = (d.live.clone(), d.kick.clone());
+    std::thread::spawn(move || {
+        let (cmd, _, _, done) = c.act.verb();
+        let msg = match docker_cmd(&c.profile).args([cmd, c.id.as_str()]).output() {
+            Ok(o) if o.status.success() => format!("{} ({}): {done}", c.name, c.profile),
+            Ok(o) => format!("{}: {}", c.name, crate::util::clip(String::from_utf8_lossy(&o.stderr).trim(), 200)),
+            Err(e) => format!("docker: {e}"),
+        };
+        if let Ok(mut l) = live.lock() { l.msg = Some(msg); }
+        kick.store(true, Relaxed);
+    });
+}
+
+/// Явно разбудить демон профиля (сокет — тоже, если выключен).
+fn dock_wake(d: &Dock, p: &str) -> String {
+    let r = Command::new("systemctl").args(["--user", "start", "--no-block"])
+        .args([docker::socket_unit(p), docker::service(p)]).stdin(Stdio::null()).output();
+    d.kick.store(true, Relaxed);
+    match r {
+        Ok(o) if o.status.success() => format!("бужу Docker {p}… (заснёт сам через ~10 мин без контейнеров)"),
+        Ok(o) => format!("не вышло: {}", String::from_utf8_lossy(&o.stderr).trim()),
+        Err(e) => format!("systemctl: {e}"),
+    }
+}
+
+extern "C" {
+    fn signal(sig: i32, handler: usize) -> usize;
+}
+
+/// Логи контейнера в less: последние 200 строк (конец), follow — следить (less +F; Ctrl+C — перестать,
+/// q — выйти). docker logs — в своей группе процессов (Ctrl+C в less его не трогает), nest на это время
+/// игнорирует SIGINT; после выхода из less docker гасим.
+fn show_logs(p: &str, id: &str, name: &str, follow: bool) -> String {
+    let mut dk = Command::new("sh");
+    dk.args(["-c", "exec docker logs --tail 200 -t \"$@\" 2>&1", "sh"]);
+    if follow { dk.arg("-f"); }
+    dk.arg(id).env("DOCKER_HOST", format!("unix://{}", docker::sock(p).display())).env_remove("DOCKER_CONTEXT")
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    use std::os::unix::process::CommandExt;
+    dk.process_group(0);
+    let mut child = match dk.spawn() { Ok(c) => c, Err(e) => return format!("docker logs: {e}") };
+    let esc: String = format!("логи {name} ({p}) · {} · q — выход",
+                              if follow { "следим, Ctrl+C — стоп, F — снова" } else { "200 строк, F — следить за концом" })
+        .chars().flat_map(|c| if "?:.%\\".contains(c) { vec!['\\', c] } else { vec![c] }).collect();
+    let out = child.stdout.take().map(Stdio::from).unwrap_or(Stdio::null());
+    let old = unsafe { signal(2, 1) }; // SIGINT → SIG_IGN
+    let r = Command::new("less").args(["-R", if follow { "+F" } else { "+G" }, &format!("-Ps{esc}")]).stdin(out).status();
+    unsafe { signal(2, old); }
+    let _ = child.kill();
+    let _ = child.wait();
+    match r { Ok(_) => String::new(), Err(e) => format!("less: {e}") }
+}
+
+/// Отрисовка вкладки Docker: сводка (не прокручивается), демоны и контейнеры таблицей по compose-проектам.
+fn draw_dock(f: &mut Frame, app: &App, area: Rect) {
+    let ds = app.dock_view();
+    let (at, du_map) = app.dock.live.lock().map(|l| (l.at, l.du.clone())).unwrap_or_default();
+    let width = area.width as usize;
+    let st = |c: &str| Style::new().fg(app.col(c));
+    let bold = |c: &str| Style::new().fg(app.col(c)).add_modifier(Modifier::BOLD);
+    let mut head: Vec<Line> = Vec::new();
+    if ds.iter().all(|d| d.state == "none") {
+        head.push(Line::styled("Docker не установлен (/usr/bin/dockerd) — его ставит install.sh", st("muted")));
+        f.render_widget(Paragraph::new(head), area);
+        return;
+    }
+    // сводка
+    let mut s = vec![Span::styled("Работает  ", bold("accent"))];
+    let (mut up, mut mem) = (0usize, 0u64);
+    for (i, d) in ds.iter().enumerate() {
+        if i > 0 { s.push(Span::styled(" · ", st("muted"))); }
+        s.push(Span::styled(format!("{} ", d.profile), bold("fg")));
+        if d.running() {
+            s.push(Span::styled(format!("{} ▲", d.up()), st(if d.up() > 0 { "green" } else { "muted" })));
+            s.push(Span::styled(format!(" {}", docker::size(d.mem)), st("fg")));
+            up += d.up(); mem += d.mem;
+        } else {
+            s.push(Span::styled(docker::short(d), st("muted")));
+        }
+    }
+    if ds.len() > 1 {
+        s.push(Span::styled(format!("   всего {up} ▲ · {}", docker::size(mem)), st("accent")));
+    }
+    head.push(Line::from(s));
+    let warns = dock_warns(&ds);
+    if warns.is_empty() {
+        head.push(Line::styled("✓ упавших контейнеров нет, до лимитов памяти далеко", st("green")));
+    }
+    for (t, c) in warns.iter().take(4) {
+        head.push(Line::from(vec![Span::styled("⚠ ", st(c)), Span::styled(crate::util::clip(t, width.saturating_sub(3)), st(c))]));
+    }
+    if warns.len() > 4 { head.push(Line::styled(format!("  … и ещё {}", warns.len() - 4), st("muted"))); }
+    head.push(Line::styled(if at == 0 { "обновляю… (опрос — только пока открыта эта вкладка)".to_string() }
+                           else { format!("обновлено {} назад · раз в 2.5 с, пока открыта вкладка · спящие демоны не будим", age(at)) }, st("muted")));
+    let [ha, ba] = Layout::vertical([Constraint::Length(head.len() as u16 + 1), Constraint::Min(1)]).areas(area);
+    f.render_widget(Paragraph::new(head), ha);
+
+    // колонки таблицы: по содержимому, сжимаются порты → образ → имя
+    let all: Vec<(&Daemon, &Container)> = ds.iter().flat_map(|d| d.containers.iter().map(move |c| (d, c))).collect();
+    let mem_txt = |d: &Daemon, c: &Container| -> String {
+        if c.state != "running" { return "—".into(); }
+        match pct(c.mem, d.high) { Some(x) => format!("{} · {x}%", docker::size(c.mem)), None => docker::size(c.mem) }
+    };
+    let cnt = |v: &str| v.chars().count();
+    let mut w_name = all.iter().map(|(_, c)| cnt(&c.name)).max().unwrap_or(0).clamp(3, 32);
+    let mut w_img = all.iter().map(|(_, c)| cnt(&c.image)).max().unwrap_or(0).clamp(5, 40);
+    let mut w_st = all.iter().map(|(_, c)| cnt(&cstate(c).text) + 2).max().unwrap_or(0).clamp(9, 36);
+    let w_up = 6;
+    let w_cpu = 6;
+    let w_mem = all.iter().map(|(d, c)| cnt(&mem_txt(d, c))).max().unwrap_or(0).max(6);
+    let mut w_ports = all.iter().map(|(_, c)| cnt(&c.ports.join(" "))).max().unwrap_or(0).max(5);
+    // узкое окно: сжимаем порты → образ → состояние → имя, не хватило — образ прячем
+    let fixed = 4 + 2 * 6 + w_up + w_cpu + w_mem;
+    let mut over = (fixed + w_name + w_img + w_st + w_ports).saturating_sub(width);
+    let mut shrink = |w: &mut usize, min: usize| { let cut = over.min(w.saturating_sub(min)); *w -= cut; over -= cut; };
+    shrink(&mut w_ports, 8);
+    shrink(&mut w_img, 10);
+    shrink(&mut w_st, 14);
+    shrink(&mut w_name, 10);
+    shrink(&mut w_img, 0);
+    let pad = |t: &str, w: usize| -> String { let t = crate::util::clip(t, w); format!("{t}{}", " ".repeat(w.saturating_sub(t.chars().count()))) };
+    let img = |t: &str| if w_img == 0 { String::new() } else { format!("  {}", pad(t, w_img)) };
+
+    let rows = dock_rows(&ds);
+    let sel = app.dock_sel(&rows);
+    let focus = app.right;
+    let mut lines: Vec<Line> = Vec::new();
+    let mut sel_range = (0, 0);
+    let mark = |on: bool| if on { Span::styled("▌", Style::new().fg(app.col("accent"))) } else { Span::raw(" ") };
+    for d in &ds {
+        if ds.len() > 1 {
+            if !lines.is_empty() { lines.push(Line::raw("")); }
+            lines.push(Line::styled(format!("── профиль {} ", d.profile), bold("accent2")));
+        }
+        // демон
+        let on = sel.as_ref() == Some(&DRow::Daemon(d.profile.clone()));
+        let begin = lines.len();
+        let (icon, col, text) = daemon_state(d);
+        let mut l1 = vec![mark(on), Span::styled(" демон   ", bold("fg")), Span::styled(format!("{icon} {text}"), bold(col)),
+                          Span::styled(format!("   {}", d.unit), st("muted"))];
+        if d.running() {
+            l1.push(Span::styled(format!("   память {}", docker::size(d.mem)), st("fg")));
+        }
+        match (d.high, d.max) {
+            (Some(h), m) => {
+                let x = pct(d.mem, Some(h)).filter(|_| d.running());
+                l1.push(Span::styled(format!("{} {}{}", if d.running() { " из" } else { "   лимит" }, docker::size(h),
+                                             x.map(|x| format!(" ({x}%)")).unwrap_or_default()),
+                                     st(match x { Some(x) if x >= 100 => "red", Some(x) if x >= 85 => "yellow", _ => "fg" })));
+                if let Some(m) = m { l1.push(Span::styled(format!(", макс. {}", docker::size(m)), st("muted"))); }
+            }
+            (None, _) => l1.push(Span::styled("   без лимита", st("muted"))),
+        }
+        let mut ln = Line::from(l1);
+        if on && focus { ln = ln.style(Style::new().bg(app.col("surface"))); }
+        lines.push(ln);
+        let lead = || vec![mark(on), Span::raw("         ")];
+        lines.push(Line::from([lead(), vec![Span::styled("сокет ", st("muted")), Span::styled(format!("unix://{}", docker::sock(&d.profile).display()), st("fg")),
+            Span::styled(if d.socket { " — слушает" } else { " — не слушает" }, st(if d.socket { "muted" } else { "yellow" }))]].concat()));
+        let size = match du_map.get(&d.profile) {
+            None => "размер считаю…".to_string(),
+            Some((0, false, _)) => "папки нет".into(),
+            Some((b, part, t)) => format!("{}{} на диске ({} назад{})", if *part { "≥ " } else { "" }, docker::size(*b), age(*t),
+                                          if *part { "; часть файлов контейнеров не читается — rootless" } else { "" }),
+        };
+        lines.push(Line::from([lead(), vec![Span::styled("данные ", st("muted")), Span::styled(tilde(&docker::data_root(&d.profile)), st("fg")),
+            Span::styled(format!(" — {size}"), st("muted"))]].concat()));
+        if !d.running() {
+            let why = if matches!(d.state.as_str(), "missing" | "none") { "" } else { "контейнеры не опрашиваем, чтобы не будить демон · w — разбудить" };
+            if !why.is_empty() { lines.push(Line::from([lead(), vec![Span::styled(why, st("muted").add_modifier(Modifier::ITALIC))]].concat())); }
+        } else if !d.err.is_empty() {
+            lines.push(Line::from([lead(), vec![Span::styled(crate::util::clip(&d.err, width.saturating_sub(12)), st("red"))]].concat()));
+        } else if d.containers.is_empty() {
+            lines.push(Line::from([lead(), vec![Span::styled("контейнеров нет", st("muted"))]].concat()));
+        }
+        if on { sel_range = (begin, lines.len()); }
+        if d.containers.is_empty() { continue; }
+        // таблица
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(format!("    {}{}  {}  {:>w_up$}  {:>w_cpu$}  {}  {}", pad("ИМЯ", w_name), img("ОБРАЗ"), pad("СОСТОЯНИЕ", w_st),
+                                        "ВРЕМЯ", "CPU", pad("ПАМЯТЬ", w_mem), "ПОРТЫ"), st("muted").add_modifier(Modifier::BOLD)));
+        let list = sorted(d);
+        let grouped = list.iter().any(|c| !c.project.is_empty());
+        let mut cur: Option<&str> = None;
+        for c in &list {
+            if grouped && cur != Some(c.project.as_str()) {
+                cur = Some(c.project.as_str());
+                let (n, r) = (list.iter().filter(|x| x.project == c.project).count(), list.iter().filter(|x| x.project == c.project && x.state == "running").count());
+                let (t, col) = if c.project.is_empty() { ("без compose".to_string(), "muted") } else { (format!("compose: {}", c.project), "cyan") };
+                lines.push(Line::from(vec![Span::raw("  "), Span::styled(format!("▾ {t}"), bold(col)), Span::styled(format!("  {r} ▲ из {n}"), st("muted"))]));
+            }
+            let on = sel.as_ref() == Some(&DRow::Cont(d.profile.clone(), c.id.clone()));
+            let s = cstate(c);
+            let up = if c.state == "running" && c.since > 0 { age(c.since) } else { "—".into() };
+            let cpu = c.cpu.map(|v| format!("{v:.1}%")).unwrap_or_else(|| if c.state == "running" { "…".into() } else { "—".into() });
+            let mx = pct(c.mem, d.high).filter(|_| c.state == "running");
+            let row_bg = if on && focus { Style::new().bg(app.col("surface")) } else { Style::new() };
+            let cell = |t: String, c: &str| Span::styled(t, st(c).patch(row_bg));
+            let mut v = vec![mark(on), Span::styled(format!("   {}", pad(&c.name, w_name)), bold("fg").patch(row_bg)),
+                cell(img(&c.image), "muted"),
+                cell(format!("  {}", pad(&format!("{} {}", s.icon, s.text), w_st)), s.col),
+                cell(format!("  {up:>w_up$}"), "fg"),
+                cell(format!("  {cpu:>w_cpu$}"), if c.cpu.unwrap_or(0.0) >= 80.0 { "yellow" } else { "fg" }),
+                cell(format!("  {}", pad(&mem_txt(d, c), w_mem)), match mx { Some(x) if x >= 85 => "red", Some(x) if x >= 60 => "yellow", _ => "fg" }),
+                cell(format!("  {}", crate::util::clip(&c.ports.join(" "), w_ports.max(1))), "cyan")];
+            if on && focus {
+                let used: usize = v.iter().map(|s| s.content.chars().count()).sum();
+                v.push(cell(" ".repeat(width.saturating_sub(used)), "fg"));
+            }
+            if on { sel_range = (lines.len(), lines.len() + 1); }
+            lines.push(Line::from(v));
+        }
+    }
+    // прокрутка: выбранная строка на экране
+    let h = ba.height as usize;
+    let mut top = app.dtop.get();
+    if sel_range.0 < top { top = sel_range.0; }
+    if sel_range.1 > top + h { top = (sel_range.1 - h).min(sel_range.0); }
+    top = top.min(lines.len().saturating_sub(1));
+    app.dtop.set(top);
+    let more = lines.len() > top + h;
+    f.render_widget(Paragraph::new(lines.into_iter().skip(top).take(h).collect::<Vec<_>>()), ba);
+    if more && ba.height > 0 {
+        let r = Rect { x: ba.x + ba.width.saturating_sub(10), y: ba.y + ba.height - 1, width: 10.min(ba.width), height: 1 };
+        f.render_widget(Paragraph::new(Span::styled(" ↓ ещё ", Style::new().fg(app.col("bg")).bg(app.col("muted")))), r);
+    }
+}
+
+/// Клавиши вкладки Docker. None — не наша, дальше общая обработка.
+fn dock_key(app: &mut App, code: KeyCode) -> Option<Act> {
+    let ds = app.dock_view();
+    let rows = dock_rows(&ds);
+    if rows.is_empty() { return None; }
+    let cur = app.dock_sel(&rows);
+    let pos = cur.as_ref().and_then(|c| rows.iter().position(|r| r == c)).unwrap_or(0);
+    let cont = match &cur {
+        Some(DRow::Cont(p, id)) => ds.iter().find(|d| &d.profile == p).and_then(|d| d.containers.iter().find(|c| &c.id == id)).map(|c| (p.clone(), c.clone())),
+        _ => None,
+    };
+    let need = |app: &mut App| { app.status = "выбери контейнер (↑↓ справа)".into(); Some(Act::None) };
+    match code {
+        KeyCode::Down | KeyCode::Char('j') if app.right => { app.dsel = rows.get(pos + 1).or(rows.get(pos)).cloned(); Some(Act::None) }
+        KeyCode::Up | KeyCode::Char('k') if app.right => { app.dsel = rows.get(pos.saturating_sub(1)).cloned(); Some(Act::None) }
+        KeyCode::PageDown if app.right => { app.dsel = rows.get((pos + 10).min(rows.len() - 1)).cloned(); Some(Act::None) }
+        KeyCode::PageUp if app.right => { app.dsel = rows.get(pos.saturating_sub(10)).cloned(); Some(Act::None) }
+        KeyCode::Home | KeyCode::Char('g') if app.right => { app.dsel = rows.first().cloned(); Some(Act::None) }
+        KeyCode::End | KeyCode::Char('G') if app.right => { app.dsel = rows.last().cloned(); Some(Act::None) }
+        KeyCode::Char('l') | KeyCode::Char('f') | KeyCode::Enter if app.right || code != KeyCode::Enter => {
+            let Some((p, c)) = cont else { return if code == KeyCode::Enter { Some(Act::None) } else { need(app) } };
+            Some(Act::Logs(p, c.id, c.name, code == KeyCode::Char('f')))
+        }
+        KeyCode::Char(k @ ('s' | 'r' | 'd')) => {
+            let Some((p, c)) = cont else { return need(app) };
+            let act = match k { 's' => DAct::Stop, 'r' => DAct::Restart, _ => DAct::Remove };
+            if act == DAct::Stop && c.state != "running" && c.state != "restarting" { app.status = format!("{} не работает — останавливать нечего", c.name); return Some(Act::None); }
+            if act == DAct::Remove && (c.state == "running" || c.state == "restarting" || c.state == "paused") {
+                app.status = format!("{} работает — удалить можно только остановленный (сначала s)", c.name);
+                return Some(Act::None);
+            }
+            app.confirm = Some(Confirm { act, profile: p, id: c.id, name: c.name });
+            Some(Act::None)
+        }
+        KeyCode::Char('w') => {
+            let p = match &cur { Some(DRow::Daemon(p)) | Some(DRow::Cont(p, _)) => p.clone(), None => return Some(Act::None) };
+            let d = ds.iter().find(|d| d.profile == p);
+            app.status = match d {
+                Some(d) if d.running() => format!("Docker {p} и так работает"),
+                Some(d) if matches!(d.state.as_str(), "missing" | "none") => format!("Docker {p}: {}", daemon_state(d).2),
+                _ => dock_wake(&app.dock, &p),
+            };
+            Some(Act::None)
+        }
+        _ => None,
+    }
+}
+
 // ───────────────────────── текстом ─────────────────────────
 
 /// `nest atlas --dump [узел]` — всё текстом (проверка без экрана). Узел — подстрока названия.
@@ -904,7 +1405,14 @@ pub fn dump(only: Option<&str>) {
         if let Some(o) = only { if !n.label.contains(o) { continue; } }
         if matches!(n.kind, Kind::Warn) { continue; }
         println!("\n{}■ {}  {}", "  ".repeat(n.depth), n.label, n.sub);
+        if let Kind::Docker(p) = &n.kind {
+            println!("  ── Docker ──");
+            for (t, _) in dock_warns(&docker::status(&[p.clone()], false)) { println!("    ! {t}"); }
+            docker::cli(&["--profile", p]);
+            continue;
+        }
         for (ti, tab) in n.tabs.iter().enumerate() {
+            if ti == T_DOCKER && tab.is_empty() { continue; }
             println!("  ── {} ──", TABS[ti]);
             for it in tab {
                 if it.section { println!("    [{}]", it.title); continue; }
@@ -932,6 +1440,11 @@ struct App {
     status: String,
     glab: Arc<Mutex<HashMap<String, Vec<String>>>>,
     top: std::cell::Cell<usize>, // первая строка справа (прокрутка)
+    dock: Dock,
+    dsel: Option<DRow>,            // выбор на вкладке Docker
+    dtop: std::cell::Cell<usize>,
+    confirm: Option<Confirm>,      // s/r/d ждут y/N
+    last_node: usize,              // узел, на котором был reset_item (вход в узел Docker → вкладка Docker)
 }
 
 impl App {
@@ -975,7 +1488,35 @@ impl App {
     fn selectable(items: &[Item]) -> Vec<usize> {
         items.iter().enumerate().filter(|(_, i)| !i.section).map(|(i, _)| i).collect()
     }
+    /// Профили, чей Docker показывает вкладка: узел Docker/профиль/аккаунт/папка — свой профиль, Общие — все.
+    fn view_profiles(&self) -> Vec<String> {
+        match &self.a.nodes[self.sel].kind {
+            Kind::Docker(p) => vec![p.clone()],
+            Kind::Profile(p) => vec![p.name.clone()],
+            Kind::Account | Kind::Place => (0..self.sel).rev()
+                .find_map(|i| if let Kind::Profile(p) = &self.a.nodes[i].kind { Some(vec![p.name.clone()]) } else { None })
+                .unwrap_or_default(),
+            _ => self.a.dock.iter().map(|d| d.profile.clone()).collect(),
+        }
+    }
+    /// Docker этих профилей: живой опрос, а пока его нет — снимок на момент сборки.
+    fn dock_view(&self) -> Vec<Daemon> {
+        let names = self.view_profiles();
+        let live = self.dock.live.lock().ok().filter(|l| l.at > 0).map(|l| l.daemons.clone());
+        let src = live.as_ref().unwrap_or(&self.a.dock);
+        names.iter().filter_map(|n| src.iter().find(|d| &d.profile == n).cloned()).collect()
+    }
+    /// Выбранная строка: прежняя, если есть; иначе первый контейнер; иначе первый демон.
+    fn dock_sel(&self, rows: &[DRow]) -> Option<DRow> {
+        if let Some(s) = self.dsel.as_ref().filter(|s| rows.contains(s)) { return Some(s.clone()); }
+        rows.iter().find(|r| matches!(r, DRow::Cont(..))).or(rows.first()).cloned()
+    }
     fn reset_item(&mut self) {
+        if self.sel != self.last_node {
+            self.last_node = self.sel;
+            if matches!(self.a.nodes[self.sel].kind, Kind::Docker(_)) { self.tab = T_DOCKER; }
+            self.dtop.set(0);
+        }
         let items = self.items();
         self.item = Self::selectable(&items).first().copied().unwrap_or(0);
         self.top.set(0);
@@ -1027,6 +1568,8 @@ impl App {
         self.sel = label.and_then(|l| self.a.nodes.iter().position(|n| n.label == l)).unwrap_or(1.min(self.a.nodes.len() - 1));
         self.item = self.item.min(self.items().len().saturating_sub(1));
         start_glab(&self.a, &self.glab);
+        if let Ok(mut n) = self.dock.names.lock() { *n = self.a.dock.iter().map(|d| d.profile.clone()).collect(); }
+        self.dock.kick.store(true, Relaxed);
     }
 }
 
@@ -1043,18 +1586,27 @@ fn start_glab(a: &Atlas, store: &Arc<Mutex<HashMap<String, Vec<String>>>>) {
     }
 }
 
-enum Act { None, Quit, Edit(PathBuf) }
+enum Act { None, Quit, Edit(PathBuf), Logs(String, String, String, bool) }
 
 pub fn run() -> std::io::Result<()> {
     let a = collect();
     let glab = Arc::new(Mutex::new(HashMap::new()));
     start_glab(&a, &glab);
+    let dock = Dock::default();
+    if let Ok(mut n) = dock.names.lock() { *n = a.dock.iter().map(|d| d.profile.clone()).collect(); }
+    start_dock(&dock);
     let mut app = App { a, c: Colors::load(), sel: 1, tab: 0, item: 0, right: false, folded: HashSet::new(), search: None,
-                        query: String::new(), status: String::new(), glab, top: std::cell::Cell::new(0) };
+                        query: String::new(), status: String::new(), glab, top: std::cell::Cell::new(0),
+                        dock, dsel: None, dtop: std::cell::Cell::new(0), confirm: None, last_node: 1 };
     if app.a.warns.is_empty() { app.status = "предупреждений нет".into(); }
     app.reset_item();
     let mut term = ratatui::init();
     let res = loop {
+        // Docker опрашиваем, только пока открыта его вкладка; открыли — сразу
+        let want = app.tab == T_DOCKER;
+        if want && !app.dock.want.swap(true, Relaxed) { app.dock.kick.store(true, Relaxed); }
+        if !want { app.dock.want.store(false, Relaxed); }
+        if let Some(m) = app.dock.live.lock().ok().and_then(|mut l| l.msg.take()) { app.status = m; }
         if let Err(e) = term.draw(|f| draw(f, &app)) { break Err(e); }
         if !event::poll(Duration::from_millis(500))? { continue; }
         let Event::Key(k) = event::read()? else { continue };
@@ -1069,6 +1621,12 @@ pub fn run() -> std::io::Result<()> {
                 term = ratatui::init();
                 app.reload();
                 app.status = format!("{} — закрыт, данные перечитаны", tilde(&f));
+            }
+            Act::Logs(p, id, name, follow) => {
+                ratatui::restore();
+                let e = show_logs(&p, &id, &name, follow);
+                term = ratatui::init();
+                app.status = e;
             }
         }
     };
@@ -1095,6 +1653,19 @@ fn key(app: &mut App, code: KeyCode) -> Act {
     }
     let code = match code { KeyCode::Char(c) => KeyCode::Char(latin(c)), c => c };
     app.status.clear();
+    if let Some(c) = app.confirm.take() {
+        if matches!(code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+            let (_, _, doing, _) = c.act.verb();
+            app.status = format!("{doing} {} ({})…", c.name, c.profile);
+            dock_do(&app.dock, c);
+        } else {
+            app.status = "отменено".into();
+        }
+        return Act::None;
+    }
+    if app.tab == T_DOCKER {
+        if let Some(a) = dock_key(app, code) { return a; }
+    }
     let vis = app.visible();
     let pos = vis.iter().position(|&i| i == app.sel).unwrap_or(0);
     let items = app.items();
@@ -1111,7 +1682,7 @@ fn key(app: &mut App, code: KeyCode) -> Act {
         KeyCode::Char('r') => { app.reload(); app.status = "перечитано".into(); }
         KeyCode::Tab => { app.tab = (app.tab + 1) % TABS.len(); app.reset_item(); }
         KeyCode::BackTab => { app.tab = (app.tab + TABS.len() - 1) % TABS.len(); app.reset_item(); }
-        KeyCode::Char(c @ '1'..='6') => { app.tab = c as usize - '1' as usize; app.reset_item(); }
+        KeyCode::Char(c @ '1'..='7') => { app.tab = c as usize - '1' as usize; app.reset_item(); }
         KeyCode::Left | KeyCode::Char('h') => {
             if app.right { app.right = false; }
             else if app.has_kids(app.sel) && !app.folded.contains(&app.sel) { app.folded.insert(app.sel); }
@@ -1220,7 +1791,6 @@ fn wrap(segs: Vec<(String, Style)>, width: usize, indent: usize, lead: Vec<Span<
 fn draw(f: &mut Frame, app: &App) {
     let area = f.area();
     f.render_widget(Block::new().style(Style::new().bg(app.col("bg")).fg(app.col("fg"))), area);
-    let acc = Style::new().fg(app.col("accent"));
     let title = Style::new().fg(app.col("accent")).add_modifier(Modifier::BOLD);
     let warn_n = app.a.warns.len();
     let show_w = warn_n.min(3);
@@ -1228,7 +1798,7 @@ fn draw(f: &mut Frame, app: &App) {
     let [top, mid, bottom] = Layout::vertical([Constraint::Length(sum_h), Constraint::Min(5), Constraint::Length(1)]).areas(area);
     // сводка
     let b = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(app.col("surface")))
-        .title(Span::styled(" nest atlas — карта настроек агентов (только чтение) ", title));
+        .title(Span::styled(" nest atlas — карта настроек агентов (только чтение; Docker — s r d после y) ", title));
     let inner = b.inner(top);
     f.render_widget(b, top);
     let mut l: Vec<Line> = app.a.summary.iter().map(|row| Line::from(row.iter().map(|(t, c)| Span::styled(t.clone(), Style::new().fg(app.col(c)))).collect::<Vec<_>>())).collect();
@@ -1262,8 +1832,13 @@ fn draw(f: &mut Frame, app: &App) {
         if n.depth <= 1 { st = st.add_modifier(Modifier::BOLD); }
         let mut spans = vec![Span::raw(format!("{}{fold}", "  ".repeat(n.depth))), Span::styled(n.label.clone(), st)];
         let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-        if !n.sub.is_empty() && used + 2 < li.width as usize {
-            spans.push(Span::styled(format!("  {}", crate::util::clip(&n.sub, li.width as usize - used - 2)), Style::new().fg(app.col("muted"))));
+        let sub = match &n.kind {
+            Kind::Docker(p) => app.dock.live.lock().ok().filter(|l| l.at > 0)
+                .and_then(|l| l.daemons.iter().find(|d| &d.profile == p).map(docker::short)).unwrap_or_else(|| n.sub.clone()),
+            _ => n.sub.clone(),
+        };
+        if !sub.is_empty() && used + 2 < li.width as usize {
+            spans.push(Span::styled(format!("  {}", crate::util::clip(&sub, li.width as usize - used - 2)), Style::new().fg(app.col("muted"))));
         }
         let mut line = Line::from(spans);
         if i == app.sel {
@@ -1276,17 +1851,18 @@ fn draw(f: &mut Frame, app: &App) {
     let [tabs_a, det] = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(right);
     let mut ts: Vec<Span> = vec![Span::raw(" ")];
     let node = &app.a.nodes[app.sel];
-    const SHORT: [&str; 6] = ["MCP", "Скиллы", "Плагины", "Правила", "SSH", "Джобы"];
-    const TINY: [&str; 6] = ["MCP", "Скил", "Плаг", "Прав", "SSH", "Джоб"];
-    let counts: Vec<usize> = node.tabs.iter().map(|t| if matches!(node.kind, Kind::Warn) { 0 } else { t.iter().filter(|x| !x.section).count() }).collect();
+    const SHORT: [&str; 7] = ["MCP", "Скиллы", "Плагины", "Правила", "SSH", "Джобы", "Docker"];
+    const TINY: [&str; 7] = ["MCP", "Скил", "Плаг", "Прав", "SSH", "Джоб", "Dock"];
+    let mut counts: Vec<usize> = node.tabs.iter().map(|t| if matches!(node.kind, Kind::Warn) { 0 } else { t.iter().filter(|x| !x.section).count() }).collect();
+    counts[T_DOCKER] = app.dock_view().iter().map(|d| d.containers.len()).sum();
     // подписи вкладок: полные → короткие → без счётчиков → совсем короткие (узкое окно)
-    let make = |names: &[&str; 6], cnt: bool| -> Vec<String> {
+    let make = |names: &[&str; 7], cnt: bool| -> Vec<String> {
         names.iter().enumerate().map(|(i, t)| format!(" {} {t}{} ", i + 1, if cnt && counts[i] > 0 { format!(" ·{}", counts[i]) } else { String::new() })).collect()
     };
     let room = tabs_a.width as usize;
     let fits = |v: &Vec<String>| v.iter().map(|x| x.chars().count() + 1).sum::<usize>() + 1 <= room;
     let labels = [make(&TABS, true), make(&SHORT, true), make(&SHORT, false), make(&TINY, false)]
-        .into_iter().find(|v| fits(v)).unwrap_or_else(|| (1..=6).map(|i| format!(" {i} ")).collect());
+        .into_iter().find(|v| fits(v)).unwrap_or_else(|| (1..=7).map(|i| format!(" {i} ")).collect());
     for (i, label) in labels.into_iter().enumerate() {
         ts.push(if i == app.tab { Span::styled(label, Style::new().bg(app.col("accent")).fg(app.col("bg")).add_modifier(Modifier::BOLD)) }
                 else { Span::styled(label, Style::new().fg(app.col("muted"))) });
@@ -1295,9 +1871,15 @@ fn draw(f: &mut Frame, app: &App) {
     f.render_widget(Paragraph::new(Line::from(ts)), tabs_a);
     let rb = Block::bordered().border_type(BorderType::Rounded)
         .border_style(Style::new().fg(app.col(if app.right { "accent" } else { "surface" })))
-        .title(Span::styled(format!(" {} · {} ", node.label, TABS[app.tab]), if app.right { title } else { Style::new().fg(app.col("fg")) }));
+        .title(Span::styled(format!(" {} · {} ", match &node.kind { Kind::Docker(p) => format!("Docker {p}"), _ => node.label.clone() }, TABS[app.tab]), if app.right { title } else { Style::new().fg(app.col("fg")) }));
     let ri = rb.inner(det);
     f.render_widget(rb, det);
+    if app.tab == T_DOCKER && !matches!(node.kind, Kind::Warn) { draw_dock(f, app, ri); } else { draw_items(f, app, ri); }
+    draw_bottom(f, app, bottom);
+}
+
+fn draw_items(f: &mut Frame, app: &App, ri: Rect) {
+    let acc = Style::new().fg(app.col("accent"));
     let items = app.items();
     let width = ri.width as usize;
     // ширина колонок: по содержимому, с потолком
@@ -1360,15 +1942,28 @@ fn draw(f: &mut Frame, app: &App) {
         let r = Rect { x: ri.x + ri.width.saturating_sub(10), y: ri.y + ri.height - 1, width: 10.min(ri.width), height: 1 };
         f.render_widget(Paragraph::new(Span::styled(" ↓ ещё ", Style::new().fg(app.col("bg")).bg(app.col("muted")))), r);
     }
-    // низ
-    let bl = if let Some(s) = &app.search {
+}
+
+fn draw_bottom(f: &mut Frame, app: &App, bottom: Rect) {
+    let acc = Style::new().fg(app.col("accent"));
+    let title = Style::new().fg(app.col("accent")).add_modifier(Modifier::BOLD);
+    let k = |s: &str| Span::styled(s.to_string(), Style::new().fg(app.col("accent")).add_modifier(Modifier::BOLD));
+    let t = |s: &str| Span::styled(s.to_string(), Style::new().fg(app.col("muted")));
+    let bl = if let Some(c) = &app.confirm {
+        let (_, q, _, _) = c.act.verb();
+        let extra = match c.act { DAct::Remove => " (тома остаются)", DAct::Stop => " (SIGTERM, через 10 с — SIGKILL)", DAct::Restart => "" };
+        Line::from(vec![Span::styled(format!(" {q} контейнер {} профиля {}{extra}? ", c.name, c.profile), Style::new().fg(app.col("bg")).bg(app.col("red")).add_modifier(Modifier::BOLD)),
+                        k("  y"), t(" — да, "), k("любая другая"), t(" — нет")])
+    } else if let Some(s) = &app.search {
         Line::from(vec![Span::styled(" / ", title), Span::raw(s.clone()), Span::styled("█", acc), Span::styled("   Enter — искать, Esc — отмена", Style::new().fg(app.col("muted")))])
     } else if !app.status.is_empty() {
         Line::styled(format!(" {}", app.status), Style::new().fg(app.col("yellow")))
+    } else if app.tab == T_DOCKER && !matches!(app.a.nodes[app.sel].kind, Kind::Warn) {
+        Line::from(vec![k(" ↑↓"), t(" выбор  "), k("←→"), t(" дерево/таблица  "), k("l"), t(" логи  "), k("f"), t(" следить  "),
+                        k("s"), t(" остановить  "), k("r"), t(" перезапустить  "), k("d"), t(" удалить остановленный  "), k("w"), t(" разбудить демон  "),
+                        k("Tab 1-7"), t(" вкладки  "), k("q"), t(" выход   "), t("(s r d — только после y)")])
     } else {
-        let k = |s: &str| Span::styled(s.to_string(), Style::new().fg(app.col("accent")).add_modifier(Modifier::BOLD));
-        let t = |s: &str| Span::styled(s.to_string(), Style::new().fg(app.col("muted")));
-        let mut v = vec![k(" ↑↓ jk"), t(" выбор  "), k("←→ hl"), t(" дерево/подробности  "), k("Enter"), t(" раскрыть  "), k("Tab 1-6"), t(" вкладки  "),
+        let mut v = vec![k(" ↑↓ jk"), t(" выбор  "), k("←→ hl"), t(" дерево/подробности  "), k("Enter"), t(" раскрыть  "), k("Tab 1-7"), t(" вкладки  "),
                          k("/"), t(" поиск  "), k("n N"), t(" дальше  "), k("e"), t(" открыть файл в $EDITOR  "), k("r"), t(" перечитать  "), k("q"), t(" выход")];
         if !app.query.is_empty() { v.push(t(&format!("   поиск: «{}» (Esc — сбросить)", app.query))); }
         Line::from(v)
