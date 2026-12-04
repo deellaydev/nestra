@@ -38,6 +38,28 @@ fn agent_pid(proc_name: &str) -> u32 {
     0
 }
 
+/// Вложенный агент: у процесса агента есть предок — тоже агент (claude/codex). Так выглядят `claude -p`,
+/// тесты, воркеры без nest, запущенные самим агентом пространства: они наследуют NEST_WS (а TMUX_PANE —
+/// тоже), и их SessionStart/Stop/SessionEnd выдавали себя за агента пространства (бот получал «воркер
+/// закрылся», хотя тот жив). Главная сессия пространства запущена оболочкой tmux — агентов над ней нет.
+fn nested(pid: u32) -> bool {
+    let mut p = pid;
+    for _ in 0..64 {
+        let stat = std::fs::read_to_string(format!("/proc/{p}/stat")).unwrap_or_default();
+        let ppid: u32 = stat.rsplit_once(')').and_then(|(_, r)| r.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok()).unwrap_or(0);
+        if ppid <= 1 {
+            return false;
+        }
+        let comm = std::fs::read_to_string(format!("/proc/{ppid}/comm")).unwrap_or_default();
+        if matches!(comm.trim(), "claude" | "codex") {
+            return true;
+        }
+        p = ppid;
+    }
+    false
+}
+
 /// Уведомление; важное («ждёт тебя») запоминаем по номеру, чтобы потом закрыть самим:
 /// critical в dunst сам не исчезает и висел бы, даже когда ответ уже дан.
 fn notify(a: &mut Agent, title: &str, body: &str, urgent: bool) {
@@ -80,6 +102,14 @@ pub fn run(kind_arg: &str, account: &str) {
         return;
     }
     let event = s("hook_event_name");
+    // NEST_WS унаследован вложенным агентом (его запустил агент пространства) — это не агент
+    // пространства: молча пропускаем все его события (и в stdout ничего)
+    if std::env::var("NEST_WS").map(|w| !w.is_empty()).unwrap_or(false) {
+        let me = agent_pid(kind.proc_name().unwrap_or("claude"));
+        if me > 0 && nested(me) {
+            return;
+        }
+    }
     if event == "SessionEnd" {
         if let Some(mut old) = state::load(&session) {
             close_notice(&mut old);
