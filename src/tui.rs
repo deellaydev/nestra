@@ -4,13 +4,14 @@
 use crate::reg::{self, Ws};
 use crate::state::{self, Agent, St};
 use crate::tmux::{self, Session};
+use crate::style;
 use crate::util::{age, clip, Colors};
 use crate::ws;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 use std::time::{Duration, Instant};
 
@@ -33,7 +34,37 @@ struct Row {
     kids: [usize; 4],          // у бота: сколько его агентов ждут / работают / готовы / всего
 }
 
+/// Группы среднего списка (и фильтр f): по ним же порядок — срочное сверху.
+const GROUPS: [&str; 4] = ["ждут тебя", "работают", "готово", "свободны и спят"];
+const GROUP_MARKS: [style::Mark; 4] = [style::WAITING, style::WORKING, style::DONE, style::SLEEP];
+
 impl Row {
+    /// Своя команда (без хуков): печатала в последние 5 с — «работает».
+    fn busy(&self) -> bool {
+        !self.kind.has_hooks() && self.session.as_ref().map(|s| crate::util::now().saturating_sub(s.activity) < 5).unwrap_or(false)
+    }
+    fn asleep(&self) -> bool {
+        self.sleep.is_some() && self.agent.is_none() && self.note.is_none()
+    }
+    /// Значок, слово и цвет строки — из style (одни и те же во всех экранах nest).
+    fn mark(&self) -> style::Mark {
+        if self.note.is_some() { return style::MESSAGE; }
+        if self.asleep() { return style::SLEEP; }
+        if self.busy() { return style::WORKING; }
+        if !self.kind.has_hooks() && self.agent.is_none() { return style::QUIET; }
+        self.agent.as_ref().map(|a| style::of(a.state)).unwrap_or(style::SHELL)
+    }
+    /// 0 ждут тебя (и «Нужно тебе») · 1 работают · 2 готово · 3 свободны, спят, оболочка.
+    fn group(&self) -> usize {
+        if self.note.is_some() { return 0; }
+        if self.busy() { return 1; }
+        match self.agent.as_ref().map(|a| a.state) {
+            Some(St::Waiting) => 0,
+            Some(St::Working) => 1,
+            Some(St::Done) => 2,
+            _ => 3,
+        }
+    }
     fn rank(&self) -> u8 {
         if self.note.is_some() {
             return 0; // «Нужно тебе» — всегда сверху
@@ -303,13 +334,29 @@ struct App {
     filter: String, // поиск: показываем только строки, где есть эта подстрока
     profiles: Vec<crate::profile::Profile>,
     view: Option<String>, // вид: только этот профиль; None — все
+    stat: Option<usize>,  // f — только одна группа статуса (GROUPS); None — все
+    nav: Nav,             // числа для левой панели
+    keep: std::cell::Cell<usize>, // первая показанная строка среднего списка (прокрутка)
+}
+
+/// Левая панель главного экрана: сколько где (до фильтра статуса — чтобы видеть, что спрятано).
+#[derive(Default)]
+struct Nav {
+    all: usize,
+    profiles: Vec<usize>,     // по app.profiles
+    groups: [usize; 4],       // в текущем виде, по GROUPS
+    bots: Vec<(String, style::Mark, usize, u64)>, // имя, статус, сколько агентов, с какого времени
 }
 
 impl App {
     fn refresh(&mut self) {
-        let keep = self.rows.get(self.sel).map(|r| r.name.clone());
+        // сообщение бота и сам бот — с одним именем: помним и то, сообщение ли это
+        let keep = self.rows.get(self.sel).map(|r| (r.name.clone(), r.note.is_some()));
         self.profiles = crate::profile::all();
         self.rows = rows();
+        let real = |r: &&Row| r.note.is_none();
+        self.nav.all = self.rows.iter().filter(real).count();
+        self.nav.profiles = self.profiles.iter().map(|p| self.rows.iter().filter(real).filter(|r| r.profile == p.name).count()).collect();
         if let Some(v) = &self.view {
             self.rows.retain(|r| r.note.is_some() || &r.profile == v); // «Нужно тебе» — из всех профилей
         }
@@ -324,8 +371,16 @@ impl App {
         }
         let rows = std::mem::take(&mut self.rows);
         self.rows = tree(rows);
+        self.nav.groups = [0; 4];
+        for r in &self.rows { self.nav.groups[r.group()] += 1; }
+        self.nav.bots = self.rows.iter().filter(|r| r.bot && r.note.is_none()).map(|r| (r.name.clone(), r.mark(), r.kids[3], r.since)).collect();
+        if let Some(g) = self.stat {
+            self.rows.retain(|r| r.group() == g);
+        }
+        // средний список — группами по статусу; внутри — порядок дерева (агенты бота — за ботом)
+        self.rows.sort_by_key(|r| r.group());
         if let Some(k) = keep {
-            if let Some(i) = self.rows.iter().position(|r| r.name == k) {
+            if let Some(i) = self.rows.iter().position(|r| r.name == k.0 && r.note.is_some() == k.1) {
                 self.sel = i;
             }
         }
@@ -357,7 +412,8 @@ impl App {
 
 pub fn run() -> std::io::Result<()> {
     let mut app = App { rows: vec![], sel: 0, screen: String::new(), mode: Mode::List, status: String::new(), c: Colors::load(),
-                        filter: String::new(), profiles: vec![], view: None };
+                        filter: String::new(), profiles: vec![], view: None, stat: None, nav: Nav::default(),
+                        keep: std::cell::Cell::new(0) };
     app.refresh();
     let mut terminal = ratatui::init();
     let mut last = Instant::now();
@@ -402,6 +458,7 @@ fn key(app: &mut App, code: KeyCode) -> bool {
     match &mut app.mode {
         Mode::List => match code {
             KeyCode::Esc if !app.filter.is_empty() => { app.filter.clear(); app.status.clear(); }
+            KeyCode::Esc if app.stat.is_some() => app.stat = None,
             KeyCode::Char('q') | KeyCode::Esc => return true,
             KeyCode::Char('/') => app.mode = Mode::Search(app.filter.clone()),
             KeyCode::Tab | KeyCode::BackTab => {
@@ -417,6 +474,13 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                     app.view = (next > 0).then(|| names[next - 1].clone());
                     app.status.clear();
                 }
+            }
+            KeyCode::Char('f') | KeyCode::Char('F') => {
+                // фильтр статуса: все → ждут тебя → работают → готово → свободны и спят → все
+                let i = app.stat.map(|g| g + 1).unwrap_or(0);
+                let next = if code == KeyCode::Char('f') { (i + 1) % 5 } else { (i + 4) % 5 };
+                app.stat = (next > 0).then(|| next - 1);
+                app.status.clear();
             }
             KeyCode::Char('r') => match app.current() {
                 Some(r) if r.session.is_some() || r.sleep.is_some() => {
@@ -944,160 +1008,266 @@ fn key(app: &mut App, code: KeyCode) -> bool {
     false
 }
 
-fn state_style(app: &App, st: Option<St>) -> (&'static str, Color) {
-    match st {
-        Some(St::Waiting) => ("●", app.col("yellow")),
-        Some(St::Working) => ("◐", app.col("accent")),
-        Some(St::Done) => ("✓", app.col("green")),
-        Some(St::Idle) => ("○", app.col("muted")),
-        None => ("·", app.col("muted")),
+/// Что показать второй строкой / в раскрытой: сообщение бота, вопрос или ответ агента, задача.
+fn row_text(r: &Row) -> (String, String) {
+    if let Some(n) = &r.note {
+        return (n.text.trim().to_string(), n.task.trim().to_string());
     }
+    let task = r.agent.as_ref().map(|a| a.task.as_str()).filter(|t| !t.is_empty())
+        .or(r.sleep.as_ref().map(|w| w.task.as_str())).unwrap_or("").trim().to_string();
+    let msg = r.agent.as_ref().filter(|a| matches!(a.state, St::Waiting | St::Done)).map(|a| a.msg.trim().to_string()).unwrap_or_default();
+    (msg, task)
 }
 
-fn draw(f: &mut Frame, app: &App) {
-    let [main, help] = Layout::vertical([Constraint::Min(5), Constraint::Length(1)]).areas(f.area());
-    let [left, right] = Layout::horizontal([Constraint::Percentage(38), Constraint::Percentage(62)]).areas(main);
-    let border = Style::new().fg(app.col("surface"));
-    let title = Style::new().fg(app.col("accent")).add_modifier(Modifier::BOLD);
+/// Метка агента справа: «бот» (пурпурная) или Claude / Codex / команда — цветом агента.
+fn kind_tag(app: &App, r: &Row, bg: Style) -> Span<'static> {
+    if r.bot { Span::styled(format!("{:<7}", "бот"), bg.patch(style::fg(&app.c, "magenta"))) }
+    else { Span::styled(format!("{:<7}", style::cut(r.kind.title(), 7)), bg.patch(style::fg(&app.c, r.kind.color_key()))) }
+}
 
-    // --- список ---
-    let w = left.width.saturating_sub(4) as usize;
+/// Левая панель: профили (Tab), статус (f), боты.
+fn draw_nav(f: &mut Frame, app: &App, area: Rect) {
+    let c = &app.c;
+    let b = Block::bordered().border_type(BorderType::Rounded).border_style(style::border(c)).title(Span::styled(" nest ", style::head(c)));
+    let inner = b.inner(area);
+    f.render_widget(b, area);
+    let w = inner.width as usize;
+    let muted = style::muted(c);
+    let row = |on: bool, left: Vec<Span<'static>>, n: String| -> Line<'static> {
+        let bg = style::sel(c, on);
+        let mut l = vec![style::bar(c, on), Span::styled(" ", bg)];
+        l.extend(left.into_iter().map(|s| { let st = bg.patch(s.style); s.style(st) }));
+        style::spread(l, vec![Span::styled(format!("{n} "), bg.patch(muted))], w, bg)
+    };
+    let mut l: Vec<Line> = vec![Line::raw(""), style::section(c, "профили", vec![Span::styled("Tab", muted)], w), Line::raw("")];
+    l.push(row(app.view.is_none(), vec![Span::raw("все")], app.nav.all.to_string()));
+    for (i, p) in app.profiles.iter().enumerate() {
+        let on = app.view.as_deref() == Some(p.name.as_str());
+        l.push(row(on, vec![Span::styled("◆ ", style::fg(c, &p.color)), Span::raw(p.name.clone())],
+                   app.nav.profiles.get(i).copied().unwrap_or(0).to_string()));
+    }
+    l.push(Line::raw(""));
+    l.push(style::section(c, "статус", vec![Span::styled("f", muted)], w));
+    l.push(Line::raw(""));
+    for (g, name) in GROUPS.iter().enumerate() {
+        let mk = GROUP_MARKS[g];
+        let n = app.nav.groups[g];
+        let st = if n == 0 { muted } else { Style::new() };
+        l.push(row(app.stat == Some(g), vec![Span::styled(format!("{} ", mk.icon), style::fg(c, mk.color)), Span::styled(name.to_string(), st)], n.to_string()));
+    }
+    if !app.nav.bots.is_empty() {
+        l.push(Line::raw(""));
+        l.push(style::section(c, "боты", vec![], w));
+        l.push(Line::raw(""));
+        for (name, mk, kids, since) in &app.nav.bots {
+            let kid = if *kids > 0 { format!("⑂{kids} ") } else { String::new() };
+            l.push(row(false, vec![Span::styled(format!("{} ", mk.icon), style::fg(c, mk.color)), Span::raw(name.clone())],
+                       format!("{kid}{:>3}", age(*since))));
+        }
+    }
+    f.render_widget(Paragraph::new(l), inner);
+}
+
+/// Средний список: группы по статусу; карточка — имя и метка агента / время, ниже — что делает
+/// (muted, одна строка); у выбранного — всё целиком с переносом, профиль, папка, ветка.
+fn draw_list(f: &mut Frame, app: &App, area: Rect) {
+    let c = &app.c;
+    let muted = style::muted(c);
     let many = app.profiles.len() > 1;
-    let items: Vec<ListItem> = app.rows.iter().enumerate().map(|(idx, r)| {
-        let st = r.agent.as_ref().map(|a| a.state);
-        let (dot, color) = state_style(app, st);
-        let asleep = r.sleep.is_some() && r.agent.is_none() && r.note.is_none();
-        let (dot, color) = if asleep { ("☾", app.col("muted")) } else { (dot, color) };
-        // своя команда (без хуков): печатала в последние 5 с — «работает», иначе «тихо»
-        let busy = !r.kind.has_hooks() && r.session.as_ref()
-            .map(|s| crate::util::now().saturating_sub(s.activity) < 5).unwrap_or(false);
-        let (dot, color) = if busy { ("◐", app.col("accent")) } else { (dot, color) };
-        let (dot, color) = if r.note.is_some() { ("✉", app.col("yellow")) } else { (dot, color) };
-        let label = if r.note.is_some() { "сообщение" } else if asleep { "спит" }
-            else if !r.kind.has_hooks() && r.agent.is_none() { if busy { "работает" } else { "тихо" } }
-            else { st.map(|s| s.label()).unwrap_or("оболочка") };
-        let tail = format!("{label} {:>3}", age(r.since));
-        let ext = if r.session.is_none() && (r.sleep.is_none() || r.agent.is_some()) { " ↗" } else { "" };
-        // плашка агента: цветной фон — Claude оранжевая, Codex бирюзовая, своя команда серая
-        let tag = format!(" {} ", r.kind.title());
-        let bot_tag = if r.bot { " бот " } else { "" };
-        // плашка профиля — только когда профилей больше одного (иначе она ничего не говорит)
-        let prof_tag = if many { format!(" {} ", clip(&r.profile, 10)) } else { String::new() };
+    let mut title = vec![Span::styled(" ", style::head(c))];
+    match &app.view {
+        Some(v) => title.push(Span::styled(v.clone(), style::head(c).fg(app.profile_color(v)))),
+        None => title.push(Span::styled(if many { "все профили" } else { "агенты" }, style::head(c))),
+    }
+    if let Some(g) = app.stat { title.push(Span::styled(format!(" · {}", GROUPS[g]), style::head(c))); }
+    title.push(Span::styled(format!(" · {} ", app.rows.iter().filter(|r| r.note.is_none()).count()), muted));
+    let b = Block::bordered().border_type(BorderType::Rounded).border_style(style::border(c)).title(Line::from(title));
+    let inner = b.inner(area);
+    f.render_widget(b, area);
+    let w = inner.width as usize;
+    if app.rows.is_empty() {
+        let mut l = vec![Line::raw(""), Line::styled("  пока пусто", muted)];
+        if app.stat.is_some() || !app.filter.is_empty() { l.push(Line::styled("  f — все статусы · Esc — сбросить поиск", muted)); }
+        else { l.push(Line::styled("  n — новое пространство · b — новый бот", muted)); }
+        f.render_widget(Paragraph::new(l), inner);
+        return;
+    }
+    let home = crate::util::home().to_string_lossy().to_string();
+    let mut body: Vec<(Line, Option<usize>)> = vec![(Line::raw(""), None)];
+    let mut last_group = usize::MAX;
+    for (i, r) in app.rows.iter().enumerate() {
+        let g = r.group();
+        if g != last_group {
+            if last_group != usize::MAX { body.push((Line::raw(""), None)); }
+            let n = app.rows.iter().filter(|x| x.group() == g).count();
+            body.push((style::section(c, GROUPS[g], vec![Span::styled(n.to_string(), muted)], w), None));
+            body.push((Line::raw(""), None));
+            last_group = g;
+        }
+        let on = i == app.sel;
+        let bg = style::sel(c, on);
+        let mk = r.mark();
+        // агент бота сразу за своим ботом (в той же группе) — веткой; иначе имя бота во второй строке
+        let under = r.depth > 0 && app.rows[..i].iter().rev().take_while(|x| x.group() == g)
+            .take_while(|x| x.parent == r.parent || x.name == r.parent).any(|x| x.name == r.parent && x.note.is_none());
+        let last = under && app.rows.get(i + 1).map(|x| x.group() != g || x.parent != r.parent).unwrap_or(true);
+        let glyph = if under { if last { "└ " } else { "├ " } } else { "" };
+        let ext = if r.session.is_none() && (r.sleep.is_none() || r.agent.is_some()) && r.note.is_none() { " ↗" } else { "" };
         let shown = match &r.note {
-            Some(n) => format!("{}: {}", r.name, n.task),
+            Some(_) => format!("{} · сообщение", r.name),
             None if r.title.is_empty() => r.name.clone(),
             None => r.title.clone(),
         };
-        let sel = if idx == app.sel { Style::new().bg(app.col("surface")).add_modifier(Modifier::BOLD) } else { Style::new() };
-        // агент бота — под ботом с линией; у бота — сколько его агентов и что с ними
-        let branch = match (r.depth, r.last) { (0, _) => "", (_, true) => "└ ", _ => "├ " };
-        let mut kid_spans: Vec<Span> = Vec::new();
-        if r.kids[3] > 0 {
-            kid_spans.push(Span::styled(format!(" ⑂{}", r.kids[3]), sel.fg(app.col("muted"))));
-            for (n, mark, key) in [(r.kids[0], "●", "yellow"), (r.kids[1], "◐", "accent"), (r.kids[2], "✓", "green")] {
-                if n > 0 { kid_spans.push(Span::styled(format!(" {mark}{n}"), sel.fg(app.col(key)))); }
-            }
-        }
-        let kid_w: usize = kid_spans.iter().map(|s| s.content.chars().count()).sum();
-        let badges = tag.chars().count() + bot_tag.chars().count() + prof_tag.chars().count() + branch.chars().count() + kid_w;
-        let name = clip(&format!("{shown}{ext}"), w.saturating_sub(tail.chars().count() + badges + 4));
-        let pad = w.saturating_sub(name.chars().count() + badges + tail.chars().count() + 3);
-        // выбранную строку подсвечиваем сами, кроме плашки агента: подсветка List закрасила бы
-        // и её фон (плашка Claude на выбранной строке пропадала)
-        let mut spans = vec![
-            Span::styled(branch, sel.fg(app.col("muted"))),
-            Span::styled(format!("{dot} "), sel.fg(color)),
-            Span::styled(name, sel),
+        let left = vec![
+            style::bar(c, on),
+            Span::styled(format!("{}  ", mk.icon), bg.fg(style::col(c, mk.color))),
+            Span::styled(glyph, bg.patch(muted)),
+            Span::styled(format!("{shown}{ext}"), bg.add_modifier(Modifier::BOLD)),
         ];
-        spans.extend(kid_spans);
-        ListItem::new(Line::from([spans, vec![
-            Span::styled(" ", sel),
-            Span::styled(prof_tag, Style::new().fg(app.col("bg")).bg(app.profile_color(&r.profile))),
-            Span::styled(bot_tag, Style::new().fg(app.col("bg")).bg(app.col("magenta")).add_modifier(Modifier::BOLD)),
-            Span::styled(tag, Style::new().fg(app.col("bg")).bg(app.col(r.kind.color_key())).add_modifier(Modifier::BOLD)),
-            Span::styled(" ".repeat(pad + 1), sel),
-            Span::styled(tail, sel.fg(color)),
-        ]].concat()))
-    }).collect();
-    let empty = app.rows.is_empty();
-    // заголовок: какой профиль на виду (Tab — следующий)
-    let list_title = match &app.view {
-        Some(v) => Line::from(vec![Span::styled(" агенты и пространства · ", title),
-                                   Span::styled(format!("{v} "), title.fg(app.profile_color(v)))]),
-        None if many => Line::from(Span::styled(" агенты и пространства · все профили ", title)),
-        None => Line::from(Span::styled(" агенты и пространства ", title)),
-    };
-    let list = List::new(items)
-        .block(Block::bordered().border_type(BorderType::Rounded).border_style(border).title(list_title))
-        .highlight_style(Style::new());
-    let mut ls = ListState::default().with_selected((!empty).then_some(app.sel));
-    f.render_stateful_widget(list, left, &mut ls);
-    if empty {
-        let p = Paragraph::new(vec![
-            Line::raw(""),
-            Line::styled("  пока пусто", Style::new().fg(app.col("muted"))),
-            Line::styled("  n — новое пространство", Style::new().fg(app.col("muted"))),
-        ]);
-        f.render_widget(p, left.inner(ratatui::layout::Margin::new(1, 1)));
+        let right = vec![kind_tag(app, r, bg), Span::styled(format!("{:>4} ", age(r.since)), bg.patch(muted))];
+        body.push((style::spread(left, right, w, bg), Some(i)));
+        let indent = if under { "      " } else { "    " };
+        let (msg, task) = row_text(r);
+        // откуда: профиль (в виде «все», если их несколько) и бот-хозяин (если не под ним)
+        let mut whence: Vec<Span<'static>> = Vec::new();
+        if many && app.view.is_none() && r.note.is_none() && !under {
+            whence.push(Span::styled(format!("{}  ", r.profile), bg.fg(app.profile_color(&r.profile))));
+        }
+        if !r.parent.is_empty() && !under && r.note.is_none() {
+            whence.push(Span::styled(format!("⑂ {}  ", r.parent), bg.patch(style::fg(c, "magenta"))));
+        }
+        if r.kids[3] > 0 {
+            whence.push(Span::styled(format!("⑂{} ", r.kids[3]), bg.patch(muted)));
+            whence.extend(style::counts(c, &[(style::WAITING, r.kids[0]), (style::WORKING, r.kids[1]), (style::DONE, r.kids[2])])
+                .into_iter().map(|s| { let st = bg.patch(s.style); s.style(st) }));
+            whence.push(Span::styled("  ", bg));
+        }
+        if on {
+            let pad = |t: String, st: Style| style::spread(vec![style::bar(c, true), Span::styled(format!("{indent}{t}"), bg.patch(st))], vec![], w, bg);
+            let tw = w.saturating_sub(indent.len() + 2);
+            if !whence.is_empty() {
+                let mut l = vec![style::bar(c, true), Span::styled(indent.to_string(), bg)];
+                l.extend(whence);
+                body.push((style::spread(l, vec![], w, bg), Some(i)));
+            }
+            let mc = if r.note.is_some() { Style::new() } else if mk == style::WAITING { style::fg(c, "red") } else { Style::new() };
+            for t in style::wrap(&msg, tw) { body.push((pad(t, mc), Some(i))); }
+            if !task.is_empty() && task != msg {
+                let what = if r.note.is_some() { "по задаче: " } else { "задача: " };
+                for t in style::wrap(&format!("{what}{task}"), tw) { body.push((pad(t, muted), Some(i))); }
+            }
+            if r.note.is_none() {
+                let mut meta = Vec::new();
+                if !r.account.is_empty() { meta.push(format!("{} / {}", r.profile, r.account)); }
+                if !r.dir.is_empty() { meta.push(r.dir.replace(&home, "~")); }
+                if let Some(br) = crate::gitinfo::branch(&r.dir) { meta.push(format!("⎇ {br}")); }
+                for t in style::wrap(&meta.join(" · "), tw) { body.push((pad(t, muted), Some(i))); }
+            }
+        } else if g <= 1 || r.note.is_some() {
+            // срочное и работающее — второй строкой что делает; остальное — одной строкой
+            let text = if msg.is_empty() { task } else { msg };
+            let mut l = vec![Span::raw(" "), Span::raw(indent.to_string())];
+            l.extend(whence);
+            l.push(Span::styled(text.lines().find(|x| !x.trim().is_empty()).unwrap_or("").to_string(), muted));
+            body.push((style::spread(l, vec![], w.saturating_sub(1), Style::new()), Some(i)));
+        }
+        // воздух между карточками срочного и работающего; агенты бота — вплотную к нему
+        let next_under = r.note.is_none() && app.rows.get(i + 1).map(|x| x.depth > 0 && (x.parent == r.name || x.parent == r.parent)).unwrap_or(false);
+        if g <= 1 && !next_under && app.rows.get(i + 1).map(|x| x.group() == g).unwrap_or(false) {
+            body.push((Line::raw(""), None));
+        }
     }
+    let h = inner.height as usize;
+    let from = body.iter().position(|(_, x)| *x == Some(app.sel)).unwrap_or(0);
+    let to = body.iter().rposition(|(_, x)| *x == Some(app.sel)).map(|x| x + 1).unwrap_or(0);
+    // заголовок группы над выбранным — тоже на экране
+    let from = from.saturating_sub(2);
+    let keep = crate::side::scroll(if from <= 2 { 0 } else { from }, to, h, app.keep.get()).min(body.len().saturating_sub(h.min(body.len())));
+    app.keep.set(keep);
+    let shown: Vec<Line> = body.into_iter().skip(keep).take(h).map(|x| x.0).collect();
+    f.render_widget(Paragraph::new(shown), inner);
+}
 
-    // --- справа: выбранное ---
+/// Справа: карточка выбранного (поле — значение) и экран агента под ней.
+fn draw_detail(f: &mut Frame, app: &App, right: Rect) {
+    let c = &app.c;
+    let muted = style::muted(c);
+    let lw = 8;
+    let kv = |k: &str, v: Vec<Span<'static>>| -> Line<'static> {
+        let mut l = vec![Span::styled(format!(" {k:<lw$} "), muted)];
+        l.extend(v);
+        Line::from(l)
+    };
     let mut lines: Vec<Line> = Vec::new();
-    let mut head = String::from(" nest ");
+    let mut head = " nest ".to_string();
     let mut full = false; // сообщение бота — на всю панель (экрана агента под ним нет)
+    let tw = right.width.saturating_sub(lw as u16 + 5) as usize;
+    let wrapped = |k: &str, text: &str, st: Style, max: usize, lines: &mut Vec<Line<'static>>| {
+        for (j, t) in style::wrap(text, tw).into_iter().take(max).enumerate() {
+            lines.push(kv(if j == 0 { k } else { "" }, vec![Span::styled(t, st)]));
+        }
+    };
     if let Some(n) = app.current().and_then(|r| r.note.as_ref()) {
         full = true;
-        head = if n.switch.is_some() { format!(" сообщение · {} ", n.bot) } else { format!(" сообщение · бот {} ", n.bot) };
-        lines.push(Line::from(vec![
-            Span::styled(format!("{} назад · ", age(n.ts)), Style::new().fg(app.col("muted"))),
-            Span::styled(format!("задача: {}", n.task), Style::new().fg(app.col("magenta"))),
-        ]));
+        head = format!(" сообщение · {} ", n.bot);
         lines.push(Line::raw(""));
-        for l in n.text.lines() {
-            lines.push(Line::raw(l.to_string()));
+        lines.push(kv("от", vec![Span::styled(n.bot.clone(), style::fg(c, "magenta").add_modifier(Modifier::BOLD)),
+                                 Span::styled(format!("   {} назад", age(n.ts)), muted)]));
+        wrapped("задача", &n.task, Style::new(), 6, &mut lines);
+        lines.push(Line::raw(""));
+        for l in style::wrap(&n.text, right.width.saturating_sub(5) as usize) {
+            lines.push(Line::raw(format!(" {l}")));
         }
-        lines.push(Line::raw(""));
-        let how = if n.switch.is_some() { "y — продолжить на другом аккаунте (тот же разговор) · Enter — открыть пространство · x — убрать" }
-                  else { "Enter — открыть разговор с ботом (он помнит контекст) · x — убрать" };
-        lines.push(Line::styled(how, Style::new().fg(app.col("muted"))));
     } else if let Some(r) = app.current() {
+        head = format!(" {} ", if r.title.is_empty() { &r.name } else { &r.title });
+        let mk = r.mark();
+        lines.push(Line::raw(""));
+        lines.push(Line::from(vec![Span::styled(format!(" {} {}", mk.icon, mk.label), style::fg(c, mk.color).add_modifier(Modifier::BOLD)),
+                                   Span::styled(format!("   {}", age(r.since)), muted)]));
+        lines.push(Line::raw(""));
         let who = if r.account.is_empty() { r.profile.clone() } else { format!("{} / {}", r.profile, r.account) };
-        head = format!(" {} · {} · {} · {} ", r.name, r.kind.title(), who, r.dir.replace(&crate::util::home().to_string_lossy().to_string(), "~"));
-        if let Some(a) = &r.agent {
-            let (_, color) = state_style(app, Some(a.state));
-            lines.push(Line::from(vec![
-                Span::styled(format!("{} ", a.state.label()), Style::new().fg(color).add_modifier(Modifier::BOLD)),
-                Span::styled(format!("· {}", age(a.since)), Style::new().fg(app.col("muted"))),
-            ]));
-            if !a.task.is_empty() {
-                lines.push(Line::from(vec![Span::styled("задача: ", Style::new().fg(app.col("muted"))), Span::raw(clip(&a.task, 400))]));
-            }
-            if !a.msg.is_empty() {
-                let c = if a.state == St::Waiting { app.col("yellow") } else { app.col("fg") };
-                lines.push(Line::styled(clip(&a.msg, 600), Style::new().fg(c)));
-            }
-        } else if r.session.is_some() {
-            lines.push(Line::styled("агент не запущен (в окне обычный bash)", Style::new().fg(app.col("muted"))));
+        lines.push(kv("агент", vec![Span::styled(r.kind.title().to_string(), style::fg(c, r.kind.color_key())),
+                                    Span::styled(format!("   {who}"), muted)]));
+        if !r.dir.is_empty() {
+            lines.push(kv("папка", vec![Span::raw(r.dir.replace(&crate::util::home().to_string_lossy().to_string(), "~"))]));
         }
-        if let (Some(_), Some(_)) = (&r.sleep, &r.agent) {
-            lines.push(Line::styled("взят под nest; сейчас открыт в обычном терминале — после его закрытия или перезагрузки Enter продолжит разговор здесь", Style::new().fg(app.col("muted"))));
+        if let Some(br) = crate::gitinfo::branch(&r.dir) {
+            lines.push(kv("ветка", vec![Span::styled(br, style::fg(c, "cyan"))]));
+        }
+        if !r.parent.is_empty() {
+            lines.push(kv("бот", vec![Span::styled(r.parent.clone(), style::fg(c, "magenta"))]));
+        }
+        let (msg, task) = row_text(r);
+        if !task.is_empty() {
+            wrapped(if r.asleep() { "прошлая" } else { "задача" }, &task, Style::new(), 4, &mut lines);
+        }
+        if !msg.is_empty() {
+            let (k, st) = if mk == style::WAITING { ("вопрос", style::fg(c, "red")) } else { ("ответ", Style::new()) };
+            wrapped(k, &msg, st, 8, &mut lines);
+        }
+        // что можно сделать прямо сейчас
+        let act = if let (Some(_), Some(_)) = (&r.sleep, &r.agent) {
+            Some(("взят под nest; открыт в обычном терминале — после его закрытия Enter продолжит разговор здесь".to_string(), muted))
         } else if let Some(w) = &r.sleep {
-            lines.push(Line::styled(format!("спит · {}", age(r.since)), Style::new().fg(app.col("muted")).add_modifier(Modifier::BOLD)));
-            if !w.task.is_empty() {
-                lines.push(Line::from(vec![Span::styled("последняя задача: ", Style::new().fg(app.col("muted"))), Span::raw(clip(&w.task, 400))]));
-            }
-            let how = if w.session.is_empty() { "Enter — поднять (новый разговор)" } else { "Enter — поднять и продолжить тот же разговор" };
-            lines.push(Line::styled(how, Style::new().fg(app.col("accent"))));
+            Some((if w.session.is_empty() { "Enter — поднять (новый разговор)" } else { "Enter — поднять и продолжить тот же разговор" }.to_string(), style::fg(c, "accent")))
         } else if r.session.is_none() {
-            lines.push(Line::styled("открыт в обычном терминале — здесь только статус · a — взять под nest (переживёт перезагрузку)", Style::new().fg(app.col("muted"))));
+            Some(("открыт в обычном терминале — здесь только статус · a — взять под nest".to_string(), muted))
+        } else if r.agent.is_none() && r.kind.has_hooks() {
+            Some(("агент не запущен (в окне обычный bash)".to_string(), muted))
+        } else if mk == style::WAITING {
+            Some(("y — разрешить · Enter — открыть окно · i — написать".to_string(), style::fg(c, "red")))
+        } else { None };
+        if let Some((t, st)) = act {
+            lines.push(Line::raw(""));
+            for x in style::wrap(&t, right.width.saturating_sub(5) as usize) { lines.push(Line::styled(format!(" {x}"), st)); }
         }
     }
-    let block = Block::bordered().border_type(BorderType::Rounded).border_style(border).title(Span::styled(head, title));
+    let block = Block::bordered().border_type(BorderType::Rounded).border_style(style::border(c)).title(Span::styled(head, style::head(c)));
     let inner = block.inner(right);
     f.render_widget(block, right);
-    let info_h = if full { inner.height } else if lines.is_empty() { 0 } else { (lines.len() as u16 + 3).min(inner.height / 2) };
+    let info_h = if full { inner.height } else if lines.is_empty() { 0 } else { (lines.len() as u16 + 1).min(inner.height / 2) };
     let [info, screen] = Layout::vertical([Constraint::Length(info_h), Constraint::Min(0)]).areas(inner);
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), info);
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), info);
     if !app.screen.is_empty() && screen.height > 2 {
         // экран агента без пустых строк (у Claude между разговором и полем ввода — пустота),
         // последние строки, что влезают
@@ -1129,10 +1299,23 @@ fn draw(f: &mut Frame, app: &App) {
             used += rows;
             from -= 1;
         }
-        let mut sl = vec![Line::styled("─".repeat(screen.width as usize), border)];
+        let mut sl = vec![style::section(c, "экран агента", vec![], screen.width as usize)];
         sl.extend(all[from..].iter().map(|l| Line::raw(l.clone())));
         f.render_widget(Paragraph::new(sl).wrap(Wrap { trim: false }), screen);
     }
+}
+
+fn draw(f: &mut Frame, app: &App) {
+    let [main, help] = Layout::vertical([Constraint::Min(5), Constraint::Length(1)]).areas(f.area());
+    let title = style::head(&app.c);
+    // три панели, как окно бота: навигация (уходит первой в узком окне), список, экран выбранного
+    let nav_w = if main.width >= 140 { 30 } else { 0 };
+    let rest = main.width - nav_w;
+    let list_w = (rest * 2 / 5).clamp(40.min(rest), 72);
+    let [nav, list, right] = Layout::horizontal([Constraint::Length(nav_w), Constraint::Length(list_w), Constraint::Min(0)]).areas(main);
+    if nav_w > 0 { draw_nav(f, app, nav); }
+    draw_list(f, app, list);
+    draw_detail(f, app, right);
 
     // --- подсказка / статус ---
     let hint = match app.mode {
@@ -1140,7 +1323,7 @@ fn draw(f: &mut Frame, app: &App) {
             "y — продолжить на другом аккаунте · Enter — открыть пространство · x — убрать · q спрятать",
         Mode::List if app.current().map(|r| r.note.is_some()).unwrap_or(false) =>
             "Enter — открыть разговор с ботом · x — убрать сообщение · b новый бот · q спрятать",
-        Mode::List => "Enter открыть · n новое · b бот · Tab вид · u профили · d ревью · h история · p действия · / поиск · r имя · c аккаунт · i написать · y разрешить · x усыпить · ? все клавиши · q",
+        Mode::List => "Enter открыть · n новое · b бот · i написать · y разрешить · x усыпить · / поиск · Tab профиль · f статус · u профили · d ревью · h история · p поручения · r имя · c аккаунт · q спрятать · ? все клавиши",
         Mode::Help => "любая клавиша — назад",
         Mode::Mcp { .. } => "↑↓/Пробел — прокрутка · Esc — назад · подключают агенты: claude mcp add -s project (бот/проект) или -s user (профиль)",
         Mode::Switch { .. } => "↑↓ — аккаунт · Enter — перейти (агент поднимется с тем же разговором) · Esc — отмена",
@@ -1161,11 +1344,11 @@ fn draw(f: &mut Frame, app: &App) {
             "d — удалить из списка (папка останется) · другая — отмена",
         Mode::Kill => "s — усыпить (память свободна, разговор сохранится) · d — удалить из списка · другая — отмена",
     };
-    let mut text = if app.status.is_empty() { hint.to_string() } else { format!("{} │ {hint}", app.status) };
+    let mut status = app.status.clone();
     if !app.filter.is_empty() && matches!(app.mode, Mode::List) {
-        text = format!("поиск «{}» (Esc — сбросить) │ {text}", app.filter);
+        status = if status.is_empty() { format!("поиск «{}»", app.filter) } else { format!("поиск «{}» · {status}", app.filter) };
     }
-    f.render_widget(Paragraph::new(Span::styled(format!(" {text}"), Style::new().fg(app.col("muted")))), help);
+    f.render_widget(Paragraph::new(style::hints(&app.c, &status, hint, help.width as usize)), help);
 
     // --- окна поверх ---
     match &app.mode {
@@ -1195,7 +1378,7 @@ fn draw(f: &mut Frame, app: &App) {
                 let on = i == *field;
                 let cursor = if on && matches!(i, 0 | 4 | 6) { "▏" } else { "" };
                 l.push(Line::from(vec![
-                    Span::styled(format!(" {:>9}  ", k), Style::new().fg(if on { app.col("accent") } else { app.col("muted") })),
+                    style::label(&app.c, k, 9, on),
                     Span::styled(format!("{v}{cursor}"), if on { st.add_modifier(Modifier::BOLD) } else { *st }),
                 ]));
                 l.push(Line::raw(""));
@@ -1255,7 +1438,7 @@ fn draw(f: &mut Frame, app: &App) {
             let (agent, ac, kind) = if *codex { ("Codex", "cyan", crate::agents::Kind::Codex) } else { ("Claude", "accent2", crate::agents::Kind::Claude) };
             let accs = acc_names(&pr.name, &kind);
             let names: Vec<String> = app.profiles.iter().map(|p| p.name.clone()).collect();
-            let label = |i: usize, k: &str| Span::styled(format!(" {:>8}  ", k), Style::new().fg(if i == *field { app.col("accent") } else { app.col("muted") }));
+            let label = |i: usize, k: &str| style::label(&app.c, k, 8, i == *field);
             let bold = |i: usize| if i == *field { Modifier::BOLD } else { Modifier::empty() };
             let l = vec![
                 Line::raw(""),
@@ -1278,7 +1461,7 @@ fn draw(f: &mut Frame, app: &App) {
             let b = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(app.profile_color(profile)))
                 .title(Span::styled(format!(" новый аккаунт · профиль {profile} "), title));
             let (agent, ac) = if *codex { ("Codex", "cyan") } else { ("Claude", "accent2") };
-            let label = |i: usize, k: &str| Span::styled(format!(" {:>8}  ", k), Style::new().fg(if i == *field { app.col("accent") } else { app.col("muted") }));
+            let label = |i: usize, k: &str| style::label(&app.c, k, 8, i == *field);
             let mut l = vec![
                 Line::raw(""),
                 Line::from(vec![label(0, "имя"), Span::raw(format!("{name}{}", if *field == 0 { "▏" } else { "" }))]),
@@ -1336,15 +1519,17 @@ fn draw(f: &mut Frame, app: &App) {
 
 /// Профили: у каждого цвет, папки, git, аккаунты и сколько от них пространств и ботов.
 fn draw_profiles(f: &mut Frame, app: &App, sel: usize, confirm: bool, acc: usize, title: Style) {
+    let c = &app.c;
     let full = f.area();
     let area = Rect { x: full.x + 2, y: full.y + 1, width: full.width.saturating_sub(4), height: full.height.saturating_sub(3) };
     f.render_widget(Clear, area);
-    let b = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(app.col("accent")))
+    let b = Block::bordered().border_type(BorderType::Rounded).border_style(style::fg(c, "accent"))
         .title(Span::styled(format!(" профили · {} ", app.profiles.len()), title));
     let inner = b.inner(area);
     f.render_widget(b, area);
     let w = inner.width as usize;
-    let muted = Style::new().fg(app.col("muted"));
+    let muted = style::muted(c);
+    let warn = style::fg(c, "yellow");
     // реестр и аккаунты — один раз на кадр
     let all_ws = reg::all();
     let accs = crate::profile::accounts();
@@ -1355,78 +1540,98 @@ fn draw_profiles(f: &mut Frame, app: &App, sel: usize, confirm: bool, acc: usize
         (ws.len() - bots, bots)
     };
     let short = |p: &str| p.replace(&crate::util::home().to_string_lossy().to_string(), "~");
+    const LW: usize = 9;
+    let vw = w.saturating_sub(LW + 8);
+    // строка «поле  значение» выбранного профиля (под чертой выделения)
+    let field = |k: &str, v: Vec<Span<'static>>| -> Line<'static> {
+        let mut l = vec![style::bar(c, true), Span::styled(format!("     {k:<LW$}  "), muted)];
+        l.extend(v);
+        Line::from(l)
+    };
     // (номер профиля, строка) — чтобы прокрутить к выбранному
     let mut rows: Vec<(usize, Line)> = Vec::new();
     for (i, p) in app.profiles.iter().enumerate() {
         let on = i == sel;
-        let bg = if on { Style::new().bg(app.col("surface")) } else { Style::new() };
+        let bg = style::sel(c, on);
         let (ws, bots) = count(&|w: &Ws| w.profile_name() == p.name);
-        let head = vec![
-            Span::styled(if on { " ▸ " } else { "   " }, bg.fg(app.col("accent"))),
-            Span::styled(format!(" {} ", p.name), Style::new().fg(app.col("bg")).bg(app.col(&p.color)).add_modifier(Modifier::BOLD)),
-            Span::styled(format!("  {}  · пространств {ws} · ботов {bots}{}", p.color,
-                if p.name == crate::profile::DEFAULT { " · основной" } else { "" }), bg.fg(app.col("muted"))),
+        let mine: Vec<&crate::profile::Account> = accs.iter().filter(|a| a.profile == p.name).collect();
+        let mut head = vec![
+            style::bar(c, on), Span::styled(" ", bg),
+            Span::styled(format!(" {} ", p.name), Style::new().fg(style::col(c, "bg")).bg(style::col(c, &p.color)).add_modifier(Modifier::BOLD)),
         ];
-        let used: usize = head.iter().map(|s| s.content.chars().count()).sum();
-        let mut head = head;
-        head.push(Span::styled(" ".repeat(w.saturating_sub(used)), bg));
-        rows.push((i, Line::from(head)));
-        rows.push((i, Line::from(vec![Span::styled("      папки  ", muted),
-            Span::raw(clip(&format!("проекты {} · боты {}", p.projects, p.bots), w.saturating_sub(13)))])));
-        let git = if p.git_name.is_empty() && p.git_email.is_empty() && p.ssh_key.is_empty() {
-            Span::styled("общий (~/.gitconfig)", muted)
+        if p.name == crate::profile::DEFAULT { head.push(Span::styled("  основной", bg.patch(muted))); }
+        let nums = format!("пространств {ws:>2}   ботов {bots:>2}   аккаунтов {:>2} ", mine.len());
+        rows.push((i, style::spread(head, vec![Span::styled(nums, bg.patch(muted))], w, bg)));
+        if !on {
+            rows.push((i, Line::raw("")));
+            continue;
+        }
+        rows.push((i, Line::from(style::bar(c, true))));
+        rows.push((i, field("папки", vec![Span::raw(style::cut(&format!("{}   {}", short(&p.projects), short(&p.bots)), vw))])));
+        let mut gl = if p.git_name.is_empty() && p.git_email.is_empty() && p.ssh_key.is_empty() {
+            vec![Span::styled("общий (~/.gitconfig)", muted)]
         } else {
             let mut g = format!("{} <{}>", if p.git_name.is_empty() { "—" } else { &p.git_name }, if p.git_email.is_empty() { "—" } else { &p.git_email });
-            if !p.ssh_key.is_empty() { g.push_str(&format!(" · ключ {}", p.ssh_key)); }
-            Span::raw(clip(&g, w.saturating_sub(13)))
+            if !p.ssh_key.is_empty() { g.push_str(&format!("   ключ {}", p.ssh_key)); }
+            vec![Span::raw(style::cut(&g, vw))]
         };
-        let mut gl = vec![Span::styled("        git  ", muted), git];
-        if !p.remotes.is_empty() {
-            gl.push(Span::styled(clip(&format!("  · пуш только в {}", p.remotes.join(", ")), w / 2), Style::new().fg(app.col("green"))));
-        }
         if !p.ssh_key.is_empty() && !crate::util::expand(&p.ssh_key).is_file() {
-            gl.push(Span::styled("  нет файла ключа", Style::new().fg(app.col("yellow"))));
+            gl.push(Span::styled("   нет файла ключа", warn));
         }
-        rows.push((i, Line::from(gl)));
+        rows.push((i, field("git", gl)));
+        if !p.remotes.is_empty() {
+            rows.push((i, field("пуш", vec![Span::styled(style::cut(&format!("только в {}", p.remotes.join(", ")), vw), style::fg(c, "green"))])));
+        }
         let ssh = match crate::profile::ssh_config(p) {
-            Some(c) => Span::raw(clip(&format!("{}{}", crate::util::tilde(&c), if p.ssh_config.is_empty() { " (найден сам)" } else { "" }), w.saturating_sub(13))),
-            None if !p.ssh_config.is_empty() => Span::styled(clip(&format!("{} — нет файла", p.ssh_config), w.saturating_sub(13)), Style::new().fg(app.col("yellow"))),
-            None => Span::styled("общий (~/.ssh)", muted),
+            Some(x) => vec![Span::raw(style::cut(&crate::util::tilde(&x), vw)), Span::styled(if p.ssh_config.is_empty() { "   найден сам" } else { "" }, muted)],
+            None if !p.ssh_config.is_empty() => vec![Span::raw(style::cut(&p.ssh_config, vw)), Span::styled("   нет файла", warn)],
+            None => vec![Span::styled("общий (~/.ssh)", muted)],
         };
-        rows.push((i, Line::from(vec![Span::styled("        ssh  ", muted), ssh])));
+        rows.push((i, field("ssh", ssh)));
         let (rf, rn) = crate::rules::summary(&p.name);
-        rows.push((i, Line::from(vec![Span::styled("    правила  ", muted),
-            if rn == 0 { Span::styled("только общие — r: свои", muted) }
-            else { Span::raw(clip(&format!("{rn} строк · {rf} · r: править", ), w.saturating_sub(13))) }])));
-        rows.push((i, Line::from(vec![Span::styled("     скиллы  ", muted),
-            Span::raw(clip(&format!("{} · {} · nest skills, nest mcp", crate::skills::summary(&p.name), crate::mcpsync::summary(&p.name)), w.saturating_sub(13)))])));
-        let mine: Vec<&crate::profile::Account> = accs.iter().filter(|a| a.profile == p.name).collect();
+        rows.push((i, field("правила", if rn == 0 { vec![Span::styled("только общие", muted), Span::styled("   r — свои", muted)] }
+            else { vec![Span::raw(style::cut(&format!("{rn} строк · {rf}"), vw)), Span::styled("   r — править", muted)] })));
+        rows.push((i, field("скиллы", vec![Span::raw(style::cut(&crate::skills::summary(&p.name), vw))])));
+        rows.push((i, field("MCP", vec![Span::raw(style::cut(&crate::mcpsync::summary(&p.name).trim_start_matches("MCP: "), vw)), Span::styled("   m — подробно", muted)])));
+        rows.push((i, Line::from(style::bar(c, true))));
         if mine.is_empty() {
-            rows.push((i, Line::from(vec![Span::styled("   аккаунты  ", muted), Span::styled("нет — a: добавить", Style::new().fg(app.col("yellow")))])));
+            rows.push((i, field("аккаунты", vec![Span::styled("нет — a: добавить", warn)])));
+        } else {
+            rows.push((i, Line::from(vec![style::bar(c, true), Span::styled("     АККАУНТЫ", muted), Span::styled("   ←→ выбрать", muted)])));
         }
         for (j, a) in mine.iter().enumerate() {
             let kind = crate::agents::Kind::parse(&a.agent);
-            let (ws, bots) = count(&|w: &Ws| w.account_name() == a.name);
-            let dir = short(&a.config_dir().to_string_lossy());
-            let picked = on && j == acc;
-            rows.push((i, Line::from(vec![
-                Span::styled(if j == 0 { "   аккаунты " } else { "            " }, muted),
-                Span::styled(if picked { "▸" } else { " " }, Style::new().fg(app.col("accent"))),
-                Span::styled(format!(" {} ", kind.title()), Style::new().fg(app.col("bg")).bg(app.col(kind.color_key()))),
-                Span::styled(format!(" {} ", a.name), if picked { Style::new().add_modifier(Modifier::BOLD) } else { Style::new() }),
-                Span::styled(clip(&format!("· пространств {ws} · ботов {bots} · {dir}"), w.saturating_sub(24 + a.name.chars().count())), muted),
-            ])));
+            let (aws, abots) = count(&|w: &Ws| w.account_name() == a.name);
+            let picked = j == acc;
+            let pb = style::sel(c, false);
             // почта, тариф, вход, лимиты — из файлов аккаунта (токены не показываются)
             let info = infos.iter().find(|(n, _)| n == &a.name).map(|(_, i)| i.clone()).unwrap_or_default();
-            let pad = "                 ";
-            rows.push((i, Line::from(vec![Span::styled(pad, muted), Span::raw(clip(&info.who(), w.saturating_sub(18)))])));
-            let (login, ok) = info.login_text();
-            rows.push((i, Line::from(vec![Span::styled(pad, muted),
-                Span::styled(clip(&login, w.saturating_sub(18)), Style::new().fg(app.col(if ok { "green" } else { "yellow" })))])));
-            let lim = info.limits_text().unwrap_or_else(|| "лимиты: ещё не видел".into());
-            let full_lim = info.limits.iter().any(|l| l.used >= 100.0 && l.resets > crate::util::now());
-            rows.push((i, Line::from(vec![Span::styled(pad, muted),
-                Span::styled(clip(&lim, w.saturating_sub(18)), if full_lim { Style::new().fg(app.col("red")) } else { muted })])));
+            let (_, lk) = info.login_short();
+            let (li, lc) = match lk { "ok" => ("✓", "green"), "warn" => ("!", "yellow"), _ => ("✗", "red") };
+            let mut right: Vec<Span<'static>> = vec![Span::styled(format!("{li} вход"), style::fg(c, lc))];
+            for l in &info.limits {
+                let reset = l.resets != 0 && l.resets <= crate::util::now();
+                let used = if reset { 0.0 } else { l.used };
+                let k = if used >= 100.0 { "red" } else if used >= 85.0 { "yellow" } else { "muted" };
+                let n = if l.name.starts_with('5') { "5ч" } else if l.name.starts_with("нед") { "неделя" } else { &l.name };
+                right.push(Span::styled(format!("   {n} {used:>3.0}%"), style::fg(c, k)));
+            }
+            right.push(Span::raw(" "));
+            rows.push((i, style::spread(vec![
+                style::bar(c, true),
+                Span::styled(if picked { "   ▸ " } else { "     " }, style::fg(c, "accent")),
+                Span::styled(format!("{:<8}", kind.title()), style::fg(c, kind.color_key())),
+                Span::styled(format!("{:<14}", a.name), if picked { Style::new().add_modifier(Modifier::BOLD) } else { Style::new() }),
+                Span::styled(info.who(), pb.patch(muted)),
+            ], right, w, pb)));
+            if picked {
+                // выбранный аккаунт — подробно: папка, вход, лимиты со сбросом
+                let pad = |t: String, st: Style| Line::from(vec![style::bar(c, true), Span::styled(format!("{:26}{t}", ""), st)]);
+                rows.push((i, pad(style::cut(&format!("{}   пространств {aws}   ботов {abots}", short(&a.config_dir().to_string_lossy())), w.saturating_sub(28)), muted)));
+                let (lt, ok) = info.login_text();
+                rows.push((i, pad(style::cut(&lt, w.saturating_sub(28)), if ok { muted } else { warn })));
+                if let Some(t) = info.limits_text() { rows.push((i, pad(style::cut(&t, w.saturating_sub(28)), muted))); }
+            }
         }
         rows.push((i, Line::raw("")));
     }
@@ -1438,14 +1643,14 @@ fn draw_profiles(f: &mut Frame, app: &App, sel: usize, confirm: bool, acc: usize
     let last = rows.iter().rposition(|(i, _)| *i == sel).unwrap_or(0);
     // выбранный профиль целиком на экране
     let from = if last + 1 > h { (last + 1 - h).min(first) } else { 0 };
-    let view: Vec<Line> = rows.into_iter().skip(from).take(h).map(|(_, l)| l).collect();
+    let view: Vec<Line> = std::iter::once(Line::raw("")).chain(rows.into_iter().skip(from).map(|(_, l)| l)).take(h).collect();
     f.render_widget(Paragraph::new(view), Rect { height: h as u16, ..inner });
     if confirm {
         let p = app.profile_at(sel);
         let accs: Vec<String> = accs.iter().filter(|a| a.profile == p.name && a.dir.is_some()).map(|a| a.name.clone()).collect();
         let tail = if accs.is_empty() { String::new() } else { format!("; аккаунты {} отвяжутся (папки с входом останутся)", accs.join(", ")) };
         let q = Paragraph::new(vec![
-            Line::styled(format!(" удалить профиль «{}»? Папки проектов и ботов на диске останутся{tail}.", p.name), Style::new().fg(app.col("yellow")).add_modifier(Modifier::BOLD)),
+            Line::styled(format!(" удалить профиль «{}»? Папки проектов и ботов на диске останутся{tail}.", p.name), warn.add_modifier(Modifier::BOLD)),
             Line::styled(" y / Enter — удалить · другая клавиша — отмена", muted),
         ]).wrap(Wrap { trim: false });
         f.render_widget(q, Rect { y: inner.y + h as u16, height: 2, ..inner });
@@ -1453,7 +1658,7 @@ fn draw_profiles(f: &mut Frame, app: &App, sel: usize, confirm: bool, acc: usize
 }
 
 fn draw_pform(f: &mut Frame, app: &App, pf: &PForm, title: Style) {
-    let area = centered(f.area(), 84, 28);
+    let area = centered(f.area(), 92, 24);
     f.render_widget(Clear, area);
     let color = pf.colors[pf.color].clone();
     let head = if pf.create { " новый профиль ".to_string() } else { format!(" профиль {} ", pf.name) };
@@ -1467,7 +1672,7 @@ fn draw_pform(f: &mut Frame, app: &App, pf: &PForm, title: Style) {
     let mut l = vec![Line::raw("")];
     for (i, k) in PFORM_FIELDS.iter().enumerate() {
         let on = i == pf.field;
-        let lab = Span::styled(format!(" {:>10}  ", k), Style::new().fg(if on { app.col("accent") } else { app.col("muted") }));
+        let lab = style::label(&app.c, k, 12, on);
         let cursor = if on && i != 1 && (i != 0 || pf.create) { "▏" } else { "" };
         let bold = if on { Modifier::BOLD } else { Modifier::empty() };
         let val = |v: &str, hint: String| -> Vec<Span> {
@@ -1508,21 +1713,28 @@ fn draw_pform(f: &mut Frame, app: &App, pf: &PForm, title: Style) {
             }
         }
         l.push(Line::from(spans));
-        l.push(Line::raw(""));
+        // подсказка — одной строкой под активным полем
+        let tip = match i {
+            0 if pf.create => "латиница, цифры и «-»; потом не меняется",
+            1 => "Пробел / ←→ — цвет из темы",
+            2 | 3 => "пусто — папка в ~/profiles/<имя>/",
+            4 | 5 => "git профиля: у агентов nest и в терминале внутри папки проектов",
+            6 => "ключ создаёшь сам (ssh-keygen); здесь — только путь к нему",
+            7 => "хосты профиля: ssh/scp/sftp его агентов и git (ssh -F)",
+            8 => "git откажет в push в другой репозиторий (хук pre-push)",
+            _ => "",
+        };
+        l.push(if on && !tip.is_empty() { Line::styled(format!("{:15}{tip}", ""), style::muted(&app.c)) } else { Line::raw("") });
     }
-    l.push(Line::styled(" git профиля — у агентов nest и в обычном терминале внутри папки проектов.", Style::new().fg(app.col("muted"))));
-    l.push(Line::styled(" Ключ создаёшь сам (ssh-keygen); здесь — только путь к нему.", Style::new().fg(app.col("muted"))));
-    l.push(Line::styled(" ssh config — хосты профиля: ssh/scp/sftp его агентов и git (ssh -F).", Style::new().fg(app.col("muted"))));
-    l.push(Line::styled(" «Пуш только в» — git откажет в push в другой репозиторий (хук pre-push).", Style::new().fg(app.col("muted"))));
     if !pf.create {
-        l.push(Line::styled(" Имя не меняется: по нему пространства и аккаунты знают свой профиль.", Style::new().fg(app.col("muted"))));
+        l.push(Line::styled(" Имя не меняется: по нему пространства и аккаунты знают свой профиль.", style::muted(&app.c)));
     }
     f.render_widget(Paragraph::new(l).block(b).wrap(Wrap { trim: false }), area);
 }
 
 /// `?` — все клавиши экрана.
 fn draw_help(f: &mut Frame, app: &App, title: Style) {
-    const KEYS: [(&str, &str); 36] = [
+    const KEYS: [(&str, &str); 37] = [
         ("Enter", "открыть пространство в окне (спящее — поднять)"),
         ("↑↓ / j k", "выбор"),
         ("n", "новое пространство"),
@@ -1538,6 +1750,7 @@ fn draw_help(f: &mut Frame, app: &App, title: Style) {
         ("a", "взять агента из обычного терминала под nest"),
         ("x", "закрыть: s — усыпить, d — удалить из списка"),
         ("Tab", "вид: все профили → один профиль → …"),
+        ("f / F", "статус: ждут тебя → работают → готово → спят → все"),
         ("u", "профили: список, n новый, Enter изменить,"),
         ("", "a аккаунт (окно входа), x удалить пустой,"),
         ("", "←→ аккаунт: почта, вход, лимиты; l войти заново,"),
