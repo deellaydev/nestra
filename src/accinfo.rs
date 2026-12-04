@@ -171,6 +171,19 @@ impl Info {
         Some(parts.join(" · "))
     }
 
+    /// Коротко для дашборда: («вход до 08:20» | «нет входа» | …, уровень ok/warn/none).
+    pub fn login_short(&self) -> (String, &'static str) {
+        use crate::util::{now, stamp};
+        if !self.logged { return ("нет входа".into(), "none"); }
+        if self.refresh_until.map(|r| r <= now()).unwrap_or(false) { return ("вход истёк".into(), "warn"); }
+        match self.expires {
+            Some(e) if e > now() => (format!("вход · токен до {}", stamp(e)), "ok"),
+            Some(_) if self.refresh => ("вход · обновится сам".into(), "ok"),
+            Some(_) => ("токен истёк".into(), "warn"),
+            None => ("вход есть".into(), "ok"),
+        }
+    }
+
     pub fn who(&self) -> String {
         match (&self.email, &self.plan) {
             (Some(e), Some(p)) => format!("{e} · {p}"),

@@ -47,6 +47,7 @@ fn main() {
         ["hook", kind] => { hook::run(kind, ""); 0 }
         ["hook", kind, "--account", acc] => { hook::run(kind, acc); 0 }
         ["bar"] => { bar(); 0 }
+        ["dash"] => { dash(); 0 }
         ["ls"] => { ls(); 0 }
         ["setup"] => setup(false),
         ["setup", "--remove"] => setup(true),
@@ -341,6 +342,36 @@ fn ls() {
     }
     for a in agents.iter().filter(|a| a.ws.as_ref().map(|w| !sessions.iter().any(|s| &s.name == w)).unwrap_or(true)) {
         println!("{:<20} {:<10} {:<10} {:>4}  {} (обычный терминал)", clip(&a.name(), 20), clip(&a.profile(), 10), a.state.label(), age(a.since), clip(&a.cwd, 60));
+    }
+}
+
+/// Для дашборда (conky/Lua, раз в 6 с): профили, аккаунты и пространства строками через табуляцию —
+/// Lua не разбирает JSON и не читает файлы входа. Токенов здесь нет: почта, тариф, состояние входа.
+///   P⇥профиль⇥цвет
+///   A⇥профиль⇥аккаунт⇥агент⇥почта⇥тариф⇥ok|warn|none⇥коротко о входе
+///   W⇥профиль⇥пространство⇥агент⇥бот 0/1⇥бот-хозяин⇥working|waiting|done|idle|shell|sleep⇥аккаунт
+fn dash() {
+    let tab = |s: &str| s.replace(['\t', '\n'], " ");
+    for p in profile::all() {
+        println!("P\t{}\t{}", tab(&p.name), tab(&p.color));
+    }
+    for a in profile::accounts() {
+        let i = accinfo::get(&a);
+        let (login, lvl) = i.login_short();
+        println!("A\t{}\t{}\t{}\t{}\t{}\t{lvl}\t{}", tab(&a.profile), tab(&a.name), tab(&a.agent),
+                 tab(i.email.as_deref().unwrap_or("")), tab(i.plan.as_deref().unwrap_or("")), tab(&login));
+    }
+    let live: Vec<String> = tmux::sessions().into_iter().map(|s| s.name).collect();
+    let agents = state::all();
+    for w in reg::all() {
+        let st = match agents.iter().find(|a| a.ws.as_deref() == Some(w.name.as_str())) {
+            Some(a) => a.state.key(),
+            None if live.contains(&w.name) => "shell",
+            None => "sleep",
+        };
+        let agent = agents::Kind::parse(&w.agent).key();
+        println!("W\t{}\t{}\t{}\t{}\t{}\t{st}\t{}", tab(&w.profile_name()), tab(&w.name), tab(&agent),
+                 w.bot as u8, tab(&w.parent), tab(&w.account_name()));
     }
 }
 
