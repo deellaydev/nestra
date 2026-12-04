@@ -1,7 +1,8 @@
 // Профили и аккаунты.
 // ПРОФИЛЬ — свои боты, проекты, пространства и свой git (имя, почта, SSH-ключ). Все профили работают
 //   одновременно; в экране nest переключается только вид.
-//   ~/.local/share/nest/profiles/<имя>.json        {name, color, projects, bots, git_name, git_email, ssh_key}
+//   ~/.local/share/nest/profiles/<имя>.json        {name, color, projects, bots, git_name, git_email, ssh_key, ssh_config}
+//   ~/.local/share/nest/profiles/<имя>/bin/        ssh, scp, sftp с -F <ssh_config> — впереди PATH агентов профиля
 //   ~/.local/share/nest/profiles/<имя>.git.conf    [user] и core.sshCommand профиля (для includeIf)
 //   ~/.local/share/nest/profiles/<имя>.gitconfig   GIT_CONFIG_GLOBAL агентов: общий ~/.gitconfig + .git.conf
 // АККАУНТ — отдельная папка конфигурации агента (логин, настройки, история, доверие папкам):
@@ -28,6 +29,7 @@ pub struct Profile {
     pub git_name: String,
     pub git_email: String,
     pub ssh_key: String,  // путь к ключу; сам ключ создаёт владелец
+    pub ssh_config: String, // путь к ssh config профиля; пусто — <папка профиля>/.ssh/config, если есть (кроме deellay)
     pub remotes: Vec<String>, // куда можно пушить: шаблоны «gitlab.com:deellaydev/*»; пусто — куда угодно
 }
 
@@ -70,6 +72,7 @@ pub fn get(name: &str) -> Profile {
         git_name: s("git_name"),
         git_email: s("git_email"),
         ssh_key: s("ssh_key"),
+        ssh_config: s("ssh_config"),
         remotes: match v.get("remotes") {
             Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
             Some(Value::String(x)) => parse_remotes(x),
@@ -101,7 +104,7 @@ pub fn save(p: &Profile) -> Result<(), String> {
     let path = profiles_dir().join(format!("{}.json", p.name));
     let mut v = read_json(&path).filter(Value::is_object).unwrap_or_else(|| json!({}));
     for (k, x) in [("name", &p.name), ("color", &p.color), ("projects", &p.projects), ("bots", &p.bots),
-                   ("git_name", &p.git_name), ("git_email", &p.git_email), ("ssh_key", &p.ssh_key)] {
+                   ("git_name", &p.git_name), ("git_email", &p.git_email), ("ssh_key", &p.ssh_key), ("ssh_config", &p.ssh_config)] {
         v[k] = json!(x);
     }
     v["remotes"] = json!(p.remotes);
@@ -149,6 +152,9 @@ pub fn store(p: &Profile, create: bool) -> Result<Vec<String>, String> {
             return Err(format!("папка {what}: полный путь или ~/… («{d}»)"));
         }
     }
+    if !p.ssh_config.is_empty() && !(p.ssh_config.starts_with('/') || p.ssh_config.starts_with('~')) {
+        return Err(format!("ssh config: полный путь или ~/… («{}»)", p.ssh_config));
+    }
     for r in &p.remotes {
         if r.chars().any(|c| c.is_whitespace() || c == '"' || c == '\\' || c == '\n') {
             return Err(format!("адрес репозитория без пробелов и кавычек: «{r}»"));
@@ -163,6 +169,9 @@ pub fn store(p: &Profile, create: bool) -> Result<Vec<String>, String> {
     }
     if !p.ssh_key.is_empty() && !expand(&p.ssh_key).is_file() {
         warn.push(format!("ключа {} пока нет — создай сам: ssh-keygen -t ed25519 -f {}", p.ssh_key, p.ssh_key));
+    }
+    if !p.ssh_config.is_empty() && !expand(&p.ssh_config).is_file() {
+        warn.push(format!("файла {} пока нет — ssh профиля заработает, когда он появится", p.ssh_config));
     }
     for d in [&p.projects, &p.bots] {
         fs::create_dir_all(expand(d)).map_err(|e| format!("{}: {e}", expand(d).display()))?;
@@ -196,6 +205,7 @@ pub fn remove(name: &str) -> Result<String, String> {
     for f in [format!("{name}.json"), format!("{name}.git.conf"), format!("{name}.gitconfig")] {
         let _ = fs::remove_file(profiles_dir().join(f));
     }
+    let _ = fs::remove_dir_all(ssh_bin(name)); // обёртки ssh; общая история профиля остаётся
     let accs: Vec<String> = accounts().into_iter().filter(|a| a.profile == name && a.dir.is_some()).map(|a| a.name).collect();
     for a in &accs {
         let _ = fs::remove_file(accounts_dir().join(format!("{a}.json")));
@@ -235,7 +245,9 @@ fn git_quote(s: &str) -> String {
 /// поэтому includeIf указывает на .git.conf.
 /// И ещё: includeIf в ~/.gitconfig — для обычных терминалов (папка проектов профиля).
 fn write_git(p: &Profile) -> Result<(), String> {
-    if p.git_name.is_empty() && p.git_email.is_empty() && p.ssh_key.is_empty() && p.remotes.is_empty() {
+    write_ssh_bin(p)?;
+    let ssh_cmd = ssh_command(p);
+    if p.git_name.is_empty() && p.git_email.is_empty() && ssh_cmd.is_none() && p.remotes.is_empty() {
         // git профиля не настроен (или его очистили) — своих файлов нет, всё как обычно
         for f in [git_conf(&p.name), profiles_dir().join(format!("{}.gitconfig", p.name))] {
             if f.is_file() { let _ = fs::remove_file(f); }
@@ -249,14 +261,11 @@ fn write_git(p: &Profile) -> Result<(), String> {
         if !p.git_name.is_empty() { own.push_str(&format!("\tname = {}\n", git_quote(&p.git_name))); }
         if !p.git_email.is_empty() { own.push_str(&format!("\temail = {}\n", git_quote(&p.git_email))); }
     }
-    if !p.ssh_key.is_empty() || !p.remotes.is_empty() {
+    if ssh_cmd.is_some() || !p.remotes.is_empty() {
         own.push_str("[core]\n");
     }
-    if !p.ssh_key.is_empty() {
-        let key = expand(&p.ssh_key).to_string_lossy().into_owned();
-        // IdentitiesOnly — только ключ профиля, а не все из ssh-agent (иначе GitLab узнает по первому)
-        own.push_str(&format!("\tsshCommand = {}\n",
-            git_quote(&format!("ssh -i '{}' -o IdentitiesOnly=yes", key.replace('\'', "")))));
+    if let Some(c) = &ssh_cmd {
+        own.push_str(&format!("\tsshCommand = {}\n", git_quote(c)));
     }
     if !p.remotes.is_empty() {
         // не пушить в чужие репозитории: общий pre-push сверяет адрес с nest.allowedRemote.
@@ -283,6 +292,105 @@ fn write_git(p: &Profile) -> Result<(), String> {
         return Err(format!("~/.gitconfig: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
     Ok(())
+}
+
+// ---------- ssh профиля ----------
+
+/// Путь без одинарных кавычек — для '…' в командах sh.
+fn sq(p: &std::path::Path) -> String {
+    format!("'{}'", p.to_string_lossy().replace('\'', ""))
+}
+
+/// ssh config профиля: поле ssh_config, а если оно пустое — <папка профиля>/.ssh/config, если файл есть.
+/// Папка профиля — родитель папок проектов и ботов, или ~/profiles/<имя>. У deellay — только явно заданный
+/// (его ssh — обычный ~/.ssh, не меняем).
+pub fn ssh_config(p: &Profile) -> Option<PathBuf> {
+    if !p.ssh_config.is_empty() {
+        let c = expand(&p.ssh_config);
+        return c.is_file().then_some(c);
+    }
+    if p.name == DEFAULT {
+        return None;
+    }
+    let mut dirs: Vec<PathBuf> = [&p.projects, &p.bots].iter()
+        .filter_map(|d| expand(d).parent().map(PathBuf::from))
+        .filter(|d| d != &home() && d.parent().is_some())
+        .collect();
+    dirs.push(home().join("profiles").join(&p.name));
+    dirs.into_iter().map(|d| d.join(".ssh/config")).find(|c| c.is_file())
+}
+
+/// core.sshCommand профиля: -F <config> и/или -i <ключ> (IdentitiesOnly — только ключ профиля, а не все
+/// из ssh-agent: иначе GitLab узнает по первому). None — ssh у git обычный.
+fn ssh_command(p: &Profile) -> Option<String> {
+    let mut c = String::from("ssh");
+    if let Some(cfg) = ssh_config(p) {
+        c.push_str(&format!(" -F {}", sq(&cfg)));
+    }
+    if !p.ssh_key.is_empty() {
+        c.push_str(&format!(" -i {} -o IdentitiesOnly=yes", sq(&expand(&p.ssh_key))));
+    }
+    (c != "ssh").then_some(c)
+}
+
+/// Папка обёрток ssh, scp, sftp профиля (впереди PATH его агентов).
+fn ssh_bin(name: &str) -> PathBuf {
+    profiles_dir().join(name).join("bin")
+}
+
+const SSH_TOOLS: [&str; 3] = ["ssh", "scp", "sftp"];
+
+/// Обёртки: `exec /usr/bin/ssh -F <config> "$@"` (scp и sftp так же — они сами зовут ssh с этим -F).
+/// Нет config — обёрток нет. Пишет только изменившееся.
+fn write_ssh_bin(p: &Profile) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = ssh_bin(&p.name);
+    let Some(cfg) = ssh_config(p) else {
+        if bin.is_dir() {
+            for t in SSH_TOOLS { let _ = fs::remove_file(bin.join(t)); }
+            let _ = fs::remove_dir(&bin);
+        }
+        return Ok(());
+    };
+    fs::create_dir_all(&bin).map_err(|e| format!("{}: {e}", bin.display()))?;
+    for t in SSH_TOOLS {
+        let f = bin.join(t);
+        let text = format!("#!/bin/sh\n# nest: {t} профиля «{}» — не правь руками, меняй: nest profile set {} --ssh-config …\nexec /usr/bin/{t} -F {} \"$@\"\n",
+            p.name, p.name, sq(&cfg));
+        if fs::read_to_string(&f).ok().as_deref() != Some(text.as_str()) {
+            fs::write(&f, &text).map_err(|e| format!("{}: {e}", f.display()))?;
+        }
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Перед запуском агента: ssh config могли положить или убрать после `nest profile set` — тогда
+/// переписать обёртки и git профиля. Ничего не изменилось — ничего не пишет.
+fn sync_ssh(p: &Profile) {
+    let cfg = ssh_config(p);
+    let has_bin = ssh_bin(&p.name).join("ssh").is_file();
+    let want = ssh_command(p);
+    let conf = fs::read_to_string(git_conf(&p.name)).unwrap_or_default();
+    let in_git = conf.lines().find_map(|l| l.trim().strip_prefix("sshCommand = ").map(str::to_string));
+    if cfg.is_some() != has_bin || in_git != want.as_deref().map(git_quote) {
+        let _ = write_git(p);
+    }
+}
+
+/// PATH агента: обёртки ssh профиля впереди, обёртки других профилей (агента запустил агент другого
+/// профиля) — убраны. None — PATH как есть.
+fn agent_path(p: &Profile) -> Option<String> {
+    let cur = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
+    let base = profiles_dir();
+    let theirs = |d: &str| { let d = std::path::Path::new(d); d.starts_with(&base) && d.ends_with("bin") };
+    let mut parts: Vec<String> = cur.split(':').filter(|d| !d.is_empty() && !theirs(d)).map(str::to_string).collect();
+    let bin = ssh_bin(&p.name);
+    if bin.join("ssh").is_file() {
+        parts.insert(0, bin.to_string_lossy().into_owned());
+    }
+    let path = parts.join(":");
+    (path != cur).then_some(path)
 }
 
 /// Список разрешённых репозиториев из строки: через запятую или пробел.
@@ -403,8 +511,15 @@ pub fn env(profile: &str, account: Option<&Account>) -> Vec<(String, String)> {
         out.extend(a.env());
         out.push(("NEST_ACCOUNT".into(), a.name.clone()));
     }
+    let p = get(profile);
+    if exists(&p.name) && (p.name != DEFAULT || !p.ssh_config.is_empty()) {
+        sync_ssh(&p);
+    }
     if let Some(g) = gitconfig(profile) {
         out.push(("GIT_CONFIG_GLOBAL".into(), g.to_string_lossy().into_owned()));
+    }
+    if let Some(path) = agent_path(&p) {
+        out.push(("PATH".into(), path));
     }
     out
 }

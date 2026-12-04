@@ -62,7 +62,12 @@ fn main() {
         ["toggle"] => { toggle(); 0 }
         ["statusline"] => { limits::statusline(""); 0 }
         ["statusline", "--account", acc] => { limits::statusline(acc); 0 }
-        ["profile", "list"] | ["profiles"] => { profile_list(); 0 }
+        ["profile", "list"] | ["profile", "ls"] | ["profiles"] => { profile_list(); 0 }
+        ["profile", "env", name] => {
+            // окружение, с которым nest запустит агента профиля (аккаунт по умолчанию — без папки аккаунта)
+            if !profile::exists(name) { eprintln!("nest: нет профиля «{name}»"); 1 }
+            else { for (k, v) in profile::env(name, None) { println!("{k}={v}"); } 0 }
+        }
         ["profile", "new", name, rest @ ..] => profile_set(name, rest, true),
         ["profile", "set", name, rest @ ..] => profile_set(name, rest, false),
         ["profile", "rm", name] => match profile::remove(name) {
@@ -153,10 +158,13 @@ fn help() {
   nest profile list
   nest profile new <имя> [--color green] [--projects папка] [--bots папка]
                          [--git-name «Имя»] [--git-email почта] [--ssh-key ~/.ssh/ключ]
+                         [--ssh-config ~/profiles/<имя>/.ssh/config]  ssh агентов и git профиля
+                                          (пусто — <папка профиля>/.ssh/config, если есть; не у deellay)
                          [--remotes «gitlab.com:deellaydev/*, github.com:me/*»]  куда можно пушить
                                           (pre-push откажет в чужой; пусто — без ограничений)
   nest profile set <имя> …                те же ключи — поменять (git профиля: GIT_CONFIG_GLOBAL у
                                           агентов nest, includeIf по папке проектов в ~/.gitconfig)
+  nest profile env <имя>                  окружение агентов профиля (PATH с ssh профиля, GIT_CONFIG_GLOBAL)
   nest profile rm <имя>                   удалить пустой профиль (папки на диске остаются)
   (всё это и в экране nest: u — профили)
   nest account add <имя> [--agent codex] [--profile П]   папка аккаунта + хуки, затем вход
@@ -471,12 +479,18 @@ fn profile_list() {
         let mut git = if p.git_email.is_empty() && p.ssh_key.is_empty() { "git общий".to_string() }
                   else { format!("git {} {}", p.git_email, p.ssh_key) };
         if !p.remotes.is_empty() { git.push_str(&format!("  пуш только в: {}", p.remotes.join(", "))); }
-        println!("{:<12} {:<8} проекты {}  боты {}  {}\n             аккаунты: {}", p.name, p.color, p.projects, p.bots, git,
+        let ssh = match (profile::ssh_config(&p), p.ssh_config.is_empty()) {
+            (Some(c), true) => format!("{} (найден сам)", util::tilde(&c)),
+            (Some(c), false) => util::tilde(&c),
+            (None, false) => format!("{} — файла нет", p.ssh_config),
+            (None, true) => "общий (~/.ssh)".into(),
+        };
+        println!("{:<12} {:<8} проекты {}  боты {}  {}\n             ssh: {}\n             аккаунты: {}", p.name, p.color, p.projects, p.bots, git, ssh,
                  if mine.is_empty() { "—".into() } else { mine.join(", ") });
     }
 }
 
-/// nest profile new|set <имя> [--color c] [--projects d] [--bots d] [--git-name n] [--git-email e] [--ssh-key k]
+/// nest profile new|set <имя> [--color c] [--projects d] [--bots d] [--git-name n] [--git-email e] [--ssh-key k] [--ssh-config f]
 /// Проверка и запись — profile::store (та же, что у экрана профилей).
 fn profile_set(name: &str, rest: &[&str], create: bool) -> i32 {
     let mut p = profile::get(name);
@@ -493,6 +507,7 @@ fn profile_set(name: &str, rest: &[&str], create: bool) -> i32 {
             "--git-name" => p.git_name = v,
             "--git-email" => p.git_email = v,
             "--ssh-key" => p.ssh_key = v,
+            "--ssh-config" => p.ssh_config = v,
             "--remotes" => p.remotes = profile::parse_remotes(&v),
             k => { eprintln!("nest: не знаю ключ {k}"); return 2; }
         }

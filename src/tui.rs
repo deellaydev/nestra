@@ -192,11 +192,12 @@ struct PForm {
     git_name: String,
     git_email: String,
     ssh_key: String,
+    ssh_config: String,
     remotes: String, // через запятую
     back: usize, // какой профиль выбрать в списке после формы
 }
 
-const PFORM_FIELDS: [&str; 8] = ["имя", "цвет", "проекты", "боты", "git: имя", "git: почта", "SSH-ключ", "пуш только в"];
+const PFORM_FIELDS: [&str; 9] = ["имя", "цвет", "проекты", "боты", "git: имя", "git: почта", "SSH-ключ", "ssh config", "пуш только в"];
 
 impl PForm {
     fn new(p: &crate::profile::Profile, create: bool, back: usize) -> PForm {
@@ -205,7 +206,8 @@ impl PForm {
         let color = colors.iter().position(|c| c == &p.color).unwrap_or(0);
         PForm { create, field: if create { 0 } else { 1 }, name: p.name.clone(), color, colors,
                 projects: p.projects.clone(), bots: p.bots.clone(), git_name: p.git_name.clone(),
-                git_email: p.git_email.clone(), ssh_key: p.ssh_key.clone(), remotes: p.remotes.join(", "), back }
+                git_email: p.git_email.clone(), ssh_key: p.ssh_key.clone(), ssh_config: p.ssh_config.clone(),
+                remotes: p.remotes.join(", "), back }
     }
     fn text(&mut self) -> Option<&mut String> {
         match self.field {
@@ -215,7 +217,8 @@ impl PForm {
             4 => Some(&mut self.git_name),
             5 => Some(&mut self.git_email),
             6 => Some(&mut self.ssh_key),
-            7 => Some(&mut self.remotes),
+            7 => Some(&mut self.ssh_config),
+            8 => Some(&mut self.remotes),
             _ => None,
         }
     }
@@ -223,7 +226,7 @@ impl PForm {
         crate::profile::Profile { name: self.name.trim().to_string(), color: self.colors[self.color].clone(),
             projects: self.projects.trim().to_string(), bots: self.bots.trim().to_string(),
             git_name: self.git_name.trim().to_string(), git_email: self.git_email.trim().to_string(),
-            ssh_key: self.ssh_key.trim().to_string(), remotes: crate::profile::parse_remotes(&self.remotes) }
+            ssh_key: self.ssh_key.trim().to_string(), ssh_config: self.ssh_config.trim().to_string(), remotes: crate::profile::parse_remotes(&self.remotes) }
     }
 }
 
@@ -734,7 +737,7 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                     np.color = crate::profile::next_color();
                     np.projects = String::new();
                     np.bots = String::new();
-                    np.git_name.clear(); np.git_email.clear(); np.ssh_key.clear(); np.remotes.clear();
+                    np.git_name.clear(); np.git_email.clear(); np.ssh_key.clear(); np.ssh_config.clear(); np.remotes.clear();
                     app.mode = Mode::ProfileForm(Box::new(PForm::new(&np, true, *sel)));
                     app.status.clear();
                 }
@@ -764,8 +767,8 @@ fn key(app: &mut App, code: KeyCode) -> bool {
             let first = if pf.create { 0 } else { 1 }; // имя существующего профиля не меняется
             match code {
                 KeyCode::Esc => { let back = pf.back; app.mode = Mode::Profiles { sel: back, confirm: false, acc: 0 }; }
-                KeyCode::Tab | KeyCode::Down => pf.field = if pf.field >= 7 { first } else { pf.field + 1 },
-                KeyCode::BackTab | KeyCode::Up => pf.field = if pf.field <= first { 7 } else { pf.field - 1 },
+                KeyCode::Tab | KeyCode::Down => pf.field = if pf.field >= 8 { first } else { pf.field + 1 },
+                KeyCode::BackTab | KeyCode::Up => pf.field = if pf.field <= first { 8 } else { pf.field - 1 },
                 KeyCode::Char(' ') | KeyCode::Right | KeyCode::Left if pf.field == 1 => {
                     let n = pf.colors.len();
                     step(&mut pf.color, n, code != KeyCode::Left);
@@ -1337,6 +1340,12 @@ fn draw_profiles(f: &mut Frame, app: &App, sel: usize, confirm: bool, acc: usize
             gl.push(Span::styled("  нет файла ключа", Style::new().fg(app.col("yellow"))));
         }
         rows.push((i, Line::from(gl)));
+        let ssh = match crate::profile::ssh_config(p) {
+            Some(c) => Span::raw(clip(&format!("{}{}", crate::util::tilde(&c), if p.ssh_config.is_empty() { " (найден сам)" } else { "" }), w.saturating_sub(13))),
+            None if !p.ssh_config.is_empty() => Span::styled(clip(&format!("{} — нет файла", p.ssh_config), w.saturating_sub(13)), Style::new().fg(app.col("yellow"))),
+            None => Span::styled("общий (~/.ssh)", muted),
+        };
+        rows.push((i, Line::from(vec![Span::styled("        ssh  ", muted), ssh])));
         let mine: Vec<&crate::profile::Account> = accs.iter().filter(|a| a.profile == p.name).collect();
         if mine.is_empty() {
             rows.push((i, Line::from(vec![Span::styled("   аккаунты  ", muted), Span::styled("нет — a: добавить", Style::new().fg(app.col("yellow")))])));
@@ -1390,7 +1399,7 @@ fn draw_profiles(f: &mut Frame, app: &App, sel: usize, confirm: bool, acc: usize
 }
 
 fn draw_pform(f: &mut Frame, app: &App, pf: &PForm, title: Style) {
-    let area = centered(f.area(), 84, 25);
+    let area = centered(f.area(), 84, 28);
     f.render_widget(Clear, area);
     let color = pf.colors[pf.color].clone();
     let head = if pf.create { " новый профиль ".to_string() } else { format!(" профиль {} ", pf.name) };
@@ -1423,7 +1432,20 @@ fn draw_pform(f: &mut Frame, app: &App, pf: &PForm, title: Style) {
             3 => spans.extend(val(&pf.bots, def("bots"))),
             4 => spans.extend(val(&pf.git_name, "пусто — общий git".into())),
             5 => spans.extend(val(&pf.git_email, String::new())),
-            7 => spans.extend(val(&pf.remotes, "gitlab.com:deellaydev/*, … — пусто: куда угодно".into())),
+            7 => {
+                let p = pf.profile();
+                let found = crate::profile::ssh_config(&p);
+                let hint = match &found {
+                    Some(c) => format!("пусто — {} (найден)", crate::util::tilde(c)),
+                    None if p.name == crate::profile::DEFAULT => "пусто — обычный ~/.ssh".into(),
+                    None => format!("пусто — {}/.ssh/config, если появится", def("").trim_end_matches('/')),
+                };
+                spans.extend(val(&pf.ssh_config, hint));
+                if !pf.ssh_config.trim().is_empty() && found.is_none() {
+                    spans.push(Span::styled("  нет файла", Style::new().fg(app.col("yellow"))));
+                }
+            }
+            8 => spans.extend(val(&pf.remotes, "gitlab.com:deellaydev/*, … — пусто: куда угодно".into())),
             _ => {
                 spans.extend(val(&pf.ssh_key, "~/.ssh/<ключ> — только путь".into()));
                 if !pf.ssh_key.trim().is_empty() && !crate::util::expand(pf.ssh_key.trim()).is_file() {
@@ -1436,6 +1458,7 @@ fn draw_pform(f: &mut Frame, app: &App, pf: &PForm, title: Style) {
     }
     l.push(Line::styled(" git профиля — у агентов nest и в обычном терминале внутри папки проектов.", Style::new().fg(app.col("muted"))));
     l.push(Line::styled(" Ключ создаёшь сам (ssh-keygen); здесь — только путь к нему.", Style::new().fg(app.col("muted"))));
+    l.push(Line::styled(" ssh config — хосты профиля: ssh/scp/sftp его агентов и git (ssh -F).", Style::new().fg(app.col("muted"))));
     l.push(Line::styled(" «Пуш только в» — git откажет в push в другой репозиторий (хук pre-push).", Style::new().fg(app.col("muted"))));
     if !pf.create {
         l.push(Line::styled(" Имя не меняется: по нему пространства и аккаунты знают свой профиль.", Style::new().fg(app.col("muted"))));

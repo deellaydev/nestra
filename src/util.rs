@@ -35,6 +35,14 @@ pub fn expand(p: &str) -> PathBuf {
     }
 }
 
+/// Путь для показа: домашняя папка — «~».
+pub fn tilde(p: &std::path::Path) -> String {
+    match p.strip_prefix(home()) {
+        Ok(r) => format!("~/{}", r.display()),
+        Err(_) => p.display().to_string(),
+    }
+}
+
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
