@@ -7,10 +7,12 @@
 //   nest hook                    — вызывается Claude Code (не вручную)
 //   nest profile … · nest account …  — профили и аккаунты (profile.rs)
 //   nest docker [--profile П]    — Docker профилей: демон, контейнеры, память (docker.rs)
+//   nest board [имя]             — доски профиля: Excalidraw в окне Chrome (boards.rs)
 //   nest bar                     — строка для polybar
 mod accinfo;
 mod agents;
 mod atlas;
+mod boards;
 mod bots;
 mod chain;
 mod docker;
@@ -68,6 +70,7 @@ fn main() {
         ["skills", rest @ ..] => skills::cli(rest),
         ["settings", rest @ ..] => settings::cli(rest),
         ["docker", rest @ ..] => docker::cli(rest),
+        ["board", rest @ ..] | ["boards", rest @ ..] => boards::cli(rest),
         ["plugins", rest @ ..] => skills::plugins_cli(rest),
         ["side", rest @ ..] => side::cli(rest),
         ["setup"] => setup(false),
@@ -196,6 +199,8 @@ fn help() {
                                           (пусто — <папка профиля>/.ssh/config, если есть; не у deellay)
                          [--remotes «gitlab.com:deellaydev/*, github.com:me/*»]  куда можно пушить
                                           (pre-push откажет в чужой; пусто — без ограничений)
+                         [--boards ~/папка]  доски профиля (Excalidraw; по умолчанию ~/boards у deellay,
+                                          ~/profiles/<имя>/boards у других; вернуть — default)
                          [--docker-mem 6G]  лимит памяти Docker профиля (dockerd + контейнеры;
                                           по умолчанию 4G/5G, вернуть — default)
   nest profile set <имя> …                те же ключи — поменять (git профиля: GIT_CONFIG_GLOBAL у
@@ -206,6 +211,8 @@ fn help() {
                                           DOCKER_HOST — свой rootless Docker у каждого профиля)
   nest docker [--profile П]               Docker профилей: работает/спит, контейнеры (состояние, код выхода,
                                           время, порты, compose-проект, память, CPU), всего против лимита
+  nest board [имя] [--profile П]          доски профиля (Excalidraw локально, окно Chrome; W в nest):
+                                          list · new <имя> · mv <старое> <новое> · dir (nest board help)
   nest rules [--profile П]                правила агентов: общие (все профили) или профиля — в $EDITOR,
                                           потом собрать в CLAUDE.md / AGENTS.md каждого аккаунта
   nest rules show [--profile П]           что получат агенты профиля;  nest rules sync — только собрать
@@ -591,7 +598,7 @@ fn profile_list() {
             (None, true) => "общий (~/.ssh)".into(),
         };
         let mem = docker::mem_of(&p.name);
-        println!("{:<12} {:<8} проекты {}  боты {}  {}\n             ssh: {}\n             docker: {} · лимит {}\n             аккаунты: {}", p.name, p.color, p.projects, p.bots, git, ssh,
+        println!("{:<12} {:<8} проекты {}  боты {}  доски {}  {}\n             ssh: {}\n             docker: {} · лимит {}\n             аккаунты: {}", p.name, p.color, p.projects, p.bots, boards::dir_spec(&p.name), git, ssh,
                  util::tilde(&docker::sock(&p.name)), if mem.is_empty() { "по умолчанию".into() } else { mem },
                  if mine.is_empty() { "—".into() } else { mine.join(", ") });
     }
@@ -628,6 +635,7 @@ fn profile_set(name: &str, rest: &[&str], create: bool) -> i32 {
         p.color = profile::next_color();
     }
     let mut docker_mem: Option<String> = None;
+    let mut boards_dir: Option<String> = None;
     let mut i = 0;
     while i + 1 < rest.len() {
         let v = rest[i + 1].to_string();
@@ -640,6 +648,14 @@ fn profile_set(name: &str, rest: &[&str], create: bool) -> i32 {
             "--ssh-key" => p.ssh_key = v,
             "--ssh-config" => p.ssh_config = v,
             "--remotes" => p.remotes = profile::parse_remotes(&v),
+            "--boards" => {
+                let v = if v == "-" || v == "default" { String::new() } else { v };
+                if !(v.is_empty() || v.starts_with('/') || v.starts_with('~')) {
+                    eprintln!("nest: --boards: полный путь или ~/… (вернуть по умолчанию — default)");
+                    return 2;
+                }
+                boards_dir = Some(v);
+            }
             "--docker-mem" => {
                 let v = if v == "-" || v == "default" { String::new() } else { v };
                 if !v.is_empty() && docker::parse_mem(&v).is_none() {
@@ -660,6 +676,10 @@ fn profile_set(name: &str, rest: &[&str], create: bool) -> i32 {
         Ok(warn) => {
             for w in warn { println!("внимание: {w}"); }
             println!("профиль «{name}»: проекты {}, боты {}", p.projects, p.bots);
+            if let Some(b) = boards_dir {
+                if let Err(e) = profile::set_field(name, "boards", &b) { eprintln!("nest: {e}"); return 1; }
+                println!("доски: {}", boards::dir_spec(name));
+            }
             if let Some(m) = docker_mem {
                 let r = profile::set_field(name, "docker_mem", &m).and_then(|_| docker::apply_mem(name));
                 match r {
