@@ -200,41 +200,33 @@ pub fn fit(name: &str) {
 
 // ---------- общее для обеих панелей ----------
 
-/// Статус пространства для панелей: порядок (срочное — меньше), значок, слово, цвет темы, с какого
-/// времени, строка (ответ или задача).
+/// Статус пространства для панелей: порядок (срочное — меньше), значок, слово, цвет темы, с какого времени.
+/// Текста ответа/задачи нет: в панелях одна строка на пункт, подробности — в окне агента и в главном экране nest.
 pub struct Status {
     pub rank: u8,
     pub icon: &'static str,
     pub label: &'static str,
     pub color: &'static str,
     pub since: u64,
-    pub line: String,
-    pub msg: String,  // вопрос / ответ агента целиком (у выбранного — с переносом)
-    pub task: String, // задача целиком
 }
 
 pub fn status(x: &Ws, agents: &[state::Agent], live: &[String]) -> Status {
     let a = agents.iter().find(|a| a.ws.as_deref() == Some(x.name.as_str()));
-    let task = a.map(|a| a.task.clone()).filter(|t| !t.is_empty()).unwrap_or_else(|| x.task.clone());
-    let first = |s: &str| s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
-    let msg = a.filter(|a| matches!(a.state, St::Waiting | St::Done)).map(|a| a.msg.trim().to_string()).unwrap_or_default();
-    let full = task.trim().to_string();
-    let st = |rank, mk: style::Mark, since, line| Status { rank, icon: mk.icon, label: mk.label, color: mk.color, since, line,
-                                                          msg: msg.clone(), task: full.clone() };
+    let st = |rank, mk: style::Mark, since| Status { rank, icon: mk.icon, label: mk.label, color: mk.color, since };
     match a {
         Some(a) => match a.state {
-            St::Waiting => st(0, style::WAITING, a.since, first(&a.msg)),
-            St::Working => st(1, style::WORKING, a.since, first(&task)),
-            St::Done => st(2, style::DONE, a.since, first(if a.msg.is_empty() { &task } else { &a.msg })),
-            St::Idle => st(3, style::IDLE, a.since, first(&task)),
+            St::Waiting => st(0, style::WAITING, a.since),
+            St::Working => st(1, style::WORKING, a.since),
+            St::Done => st(2, style::DONE, a.since),
+            St::Idle => st(3, style::IDLE, a.since),
         },
         None => {
             let ev = crate::watch::last_event(&x.name);
             let (ts, what) = ev.unwrap_or((x.touched.max(x.created), String::new()));
-            if what.starts_with("упал") { st(0, style::CRASHED, ts, first(&task)) }
-            else if live.iter().any(|l| l == &x.name) && what.starts_with("закрылся") { st(4, style::CLOSED, ts, first(&task)) }
-            else if live.iter().any(|l| l == &x.name) { st(4, style::START, x.touched.max(x.created), first(&task)) }
-            else { st(5, style::SLEEP, ts, first(&task)) }
+            if what.starts_with("упал") { st(0, style::CRASHED, ts) }
+            else if live.iter().any(|l| l == &x.name) && what.starts_with("закрылся") { st(4, style::CLOSED, ts) }
+            else if live.iter().any(|l| l == &x.name) { st(4, style::START, x.touched.max(x.created)) }
+            else { st(5, style::SLEEP, ts) }
         }
     }
 }
@@ -281,7 +273,6 @@ struct Item {
 struct Job {
     n: u32,
     spec: String,
-    task: String,
     last: Option<(u64, String, String)>, // когда, quiet|answer|fail|run, ответ
     unread: bool,                        // ответ ещё лежит в «Нужно тебе»
 }
@@ -320,7 +311,7 @@ fn load(bot: &str) -> Data {
     let jobs = crate::bots::jobs(bot).into_iter().map(|(n, spec, task)| Job {
         last: crate::bots::last(bot, n),
         unread: inbox.iter().any(|i| i.bot == bot && i.task == task),
-        n, spec, task,
+        n, spec,
     }).collect();
     let mut d = Data { items, jobs, ..Default::default() };
     if let Some(acc) = w.account() {
@@ -670,52 +661,25 @@ fn draw(f: &mut Frame, app: &mut App) {
         body.push((Line::styled(" пока нет — бот заводит их", muted), None));
         body.push((Line::styled(" командой nest new <имя> -- задача", muted), None));
     }
-    // строка раскрытого пункта: черта, отступ, текст с фоном выделения на всю ширину
-    let more = |text: &str, st: Style| -> Vec<Line<'static>> {
-        let bg = style::sel(c, true);
-        style::wrap(text, w.saturating_sub(5)).into_iter().map(|t| {
-            style::spread(vec![style::bar(c, true), Span::styled(format!("   {t}"), bg.patch(st))], vec![], w, bg)
-        }).collect()
-    };
     for (i, it) in d.items.iter().enumerate() {
         let on = i == app.sel;
         let bg = style::sel(c, on);
         let sc = bg.fg(col(c, it.st.color));
-        let left = vec![style::bar(c, on), Span::styled(format!("{} ", it.st.icon), sc),
+        let mut left = vec![style::bar(c, on), Span::styled(format!("{} ", it.st.icon), sc),
                         Span::styled(it.name.clone(), bg.add_modifier(Modifier::BOLD))];
         let name_w = style::width(&left);
         let time = Span::styled(format!("{:>3} ", age(it.st.since)), bg.patch(muted));
-        if on {
-            // выбранный: статус словом; ниже — вопрос/ответ, задача, ветка и MR целиком
-            let word = if w >= name_w + it.st.label.chars().count() + 8 { vec![Span::styled(format!("{}  ", it.st.label), sc)] } else { vec![] };
-            body.push((style::spread(left, [word, vec![time]].concat(), w, bg), Some(i)));
-            if !it.st.msg.is_empty() {
-                let mc = if it.st.label == style::WAITING.label { style::fg(c, "red") } else { Style::new() };
-                for l in more(&it.st.msg, mc) { body.push((l, Some(i))); }
-            }
-            if !it.st.task.is_empty() && it.st.task != it.st.msg {
-                for l in more(&format!("задача: {}", it.st.task), muted) { body.push((l, Some(i))); }
-            }
-            if let Some(b) = &it.branch {
-                let mr = it.mr.as_ref().map(|m| mr_spans(m, app, bg)).unwrap_or_default();
-                let mut r = mr;
-                if !r.is_empty() { r.push(Span::styled(" ", bg)); }
-                body.push((style::spread(vec![style::bar(c, true), Span::styled("   ⎇ ", bg.patch(muted)), Span::styled(b.clone(), bg.fg(col(c, "cyan")))], r, w, bg), Some(i)));
-            }
-        } else {
-            // одна строка: значок, имя, ветка (muted, уходит первой), MR, время
-            let mr = it.mr.as_ref().map(|m| mr_spans(m, app, bg)).unwrap_or_default();
-            let mr_w = style::width(&mr);
-            let mut right = Vec::new();
-            if mr_w > 0 && w >= name_w + mr_w + 6 { right.extend(mr); right.push(Span::raw(" ")); }
-            right.push(time);
-            let mut left = left;
-            let room = w.saturating_sub(name_w + style::width(&right) + 3);
-            if let Some(b) = it.branch.as_ref().filter(|_| room >= 6) {
-                left.push(Span::styled(format!("  {}", style::cut(b, room)), muted));
-            }
-            body.push((style::spread(left, right, w, bg), Some(i)));
+        // одна строка: значок, имя, ветка (muted, уходит первой), MR, время
+        let mr = it.mr.as_ref().map(|m| mr_spans(m, app, bg)).unwrap_or_default();
+        let mr_w = style::width(&mr);
+        let mut right = Vec::new();
+        if mr_w > 0 && w >= name_w + mr_w + 6 { right.extend(mr); right.push(Span::raw(" ")); }
+        right.push(time);
+        let room = w.saturating_sub(name_w + style::width(&right) + 3);
+        if let Some(b) = it.branch.as_ref().filter(|_| room >= 6) {
+            left.push(Span::styled(format!("  {}", style::cut(b, room)), muted));
         }
+        body.push((style::spread(left, right, w, bg), Some(i)));
     }
     body.push((Line::raw(""), None));
     body.push((Line::raw(""), None));
@@ -729,7 +693,7 @@ fn draw(f: &mut Frame, app: &mut App) {
         let i = d.items.len() + k;
         let on = i == app.sel;
         let bg = style::sel(c, on);
-        let (icon, word, color) = job_mark(j);
+        let (icon, _, color) = job_mark(j);
         let next = app.next.get(&j.n).map(|t| format!("→ {} ", stamp(*t))).unwrap_or_else(|| "без таймера ".into());
         body.push((style::spread(vec![
             style::bar(c, on),
@@ -737,11 +701,6 @@ fn draw(f: &mut Frame, app: &mut App) {
             Span::styled(format!("{} ", j.n), bg.patch(muted)),
             Span::styled(human_spec(&j.spec), bg.add_modifier(Modifier::BOLD)),
         ], vec![Span::styled(next, bg.patch(muted))], w, bg), Some(i)));
-        if on {
-            for l in more(&j.task, muted) { body.push((l, Some(i))); }
-            let when = j.last.as_ref().map(|l| format!("итог: {word}, {} назад", age(l.0))).unwrap_or_else(|| format!("итог: {word}"));
-            for l in more(&when, style::fg(c, color)) { body.push((l, Some(i))); }
-        }
     }
 
     // прокрутка: выбранный пункт — на экране

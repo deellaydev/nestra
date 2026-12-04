@@ -1,7 +1,6 @@
 // Левая панель окна бота (`nest side --left <бот>`, её ставит side::fit): навигация по профилю бота.
-// Сверху БОТЫ профиля — значок и слово статуса (работает / ждёт тебя / готово / спит…), сколько времени;
-// текущий выделен. Ниже АГЕНТЫ профиля — пространства без бота (свои проекты владельца), кратко:
-// значок, имя, время. Enter или клик — открыть окно бота / агента (ws::open: открытое — перейти,
+// Сверху БОТЫ профиля, ниже АГЕНТЫ профиля — пространства без бота (свои проекты владельца). Каждый —
+// одна строка: значок, имя, время (и у выбранного тоже; подробности — в окне или в главном экране nest). Enter или клик — открыть окно бота / агента (ws::open: открытое — перейти,
 // спящее — поднять), фокус возвращается агенту бота. q — убрать панель у этого бота (Ctrl+B B — вернуть).
 // Обновление — как у правой панели: по времени изменения файлов состояния, раз в 2 с.
 use crate::reg;
@@ -12,7 +11,7 @@ use crate::util::{age, Colors};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind};
 use ratatui::crossterm::execute;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
@@ -168,14 +167,6 @@ fn draw(f: &mut Frame, app: &mut App) {
             Span::styled(format!("{} ", r.st.icon), sc),
             Span::styled(r.name.clone(), name_style),
         ], vec![Span::styled(format!("{:>3} ", age(r.st.since)), bg.patch(muted))], w, bg), Some(i)));
-        if on {
-            // выбранный: статус словом и что делает
-            let more = |t: String, st: Style| style::spread(vec![style::bar(c, true), Span::styled(format!("  {t}"), bg.patch(st))], vec![], w, bg);
-            body.push((more(r.st.label.to_string(), style::fg(c, r.st.color)), Some(i)));
-            for t in style::wrap(&r.st.line, w.saturating_sub(4)).into_iter().take(4) {
-                body.push((more(t, muted), Some(i)));
-            }
-        }
     }
     if d.rows.len() == d.bots {
         body.push((Line::raw(""), None));
