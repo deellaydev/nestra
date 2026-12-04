@@ -207,3 +207,44 @@ pub fn open(name: &str) {
         .process_group(0)
         .spawn();
 }
+
+/// Сменить аккаунт агента пространства (или бота): тот же профиль и тот же агент. Работающий агент
+/// засыпает и сразу поднимается с --resume <id> уже на новом аккаунте (история у аккаунтов профиля
+/// общая — profile::share_history), открытое окно открывается снова. Ok — что сделано.
+pub fn switch_account(name: &str, account: &str) -> Result<String, String> {
+    let mut w = reg::load(name).ok_or(format!("нет пространства «{name}»"))?;
+    let kind = Kind::parse(&w.agent);
+    if !kind.has_hooks() {
+        return Err("у своей команды нет аккаунта".into());
+    }
+    let acc = crate::profile::account(account).ok_or(format!("нет аккаунта «{account}»"))?;
+    if acc.profile != w.profile_name() || acc.agent != kind.key() {
+        return Err(format!("«{account}» — аккаунт {} профиля «{}», а «{name}» — {} профиля «{}»",
+            Kind::parse(&acc.agent).title(), acc.profile, kind.title(), w.profile_name()));
+    }
+    if w.account_name() == account {
+        return Ok(format!("«{name}» уже на аккаунте {account}"));
+    }
+    if running_elsewhere(&w.session) {
+        return Err(format!("«{name}» сейчас открыт в обычном терминале — закрой его там"));
+    }
+    // разговор должен найтись с нового аккаунта: общая история (ошибка — не страшно, если уже общая)
+    for a in [w.account(), Some(acc.clone())].into_iter().flatten() {
+        if let Err(e) = crate::profile::share_history(&a) {
+            if a.name == acc.name && !w.session.is_empty() { return Err(e); }
+        }
+    }
+    let live = tmux::exists(name);
+    let shown = live && tmux::attached(name);
+    let old = w.account_name();
+    w.account = account.to_string();
+    reg::save(&w);
+    if live {
+        // не ws::sleep: боту-хозяину не о чем сообщать — агент тут же поднимется
+        tmux::kill(name);
+        crate::state::forget_ws(name);
+        wake(name)?;
+        if shown { open(name); }
+    }
+    Ok(format!("«{name}»: {old} → {account}{}", if live { " — поднят с тем же разговором" } else { " (спит; Enter — поднять)" }))
+}

@@ -70,6 +70,10 @@ fn main() {
         ["account", "list"] | ["accounts"] => { account_list(); 0 }
         ["account", "add", name, rest @ ..] => account_add(name, rest),
         ["account", "login", name] => account_login(name),
+        ["account", "use", ws_name, acc] => match ws::switch_account(ws_name, acc) {
+            Ok(m) => { println!("{m}"); hook::bar_refresh(); 0 }
+            Err(e) => { eprintln!("nest: {e}"); 1 }
+        },
         ["account", "history"] => {
             // только общая история (без хуков): то же делает nest setup
             let mut code = 0;
@@ -154,6 +158,9 @@ fn help() {
   nest account add <имя> [--agent codex] [--profile П]   папка аккаунта + хуки, затем вход
   nest account login <имя>                войти заново (агент в папке аккаунта; Claude — /login)
   nest account list                       почта, тариф, вход (срок токена), лимиты 5ч/неделя
+  nest account use <пространство> <аккаунт>
+                                          сменить аккаунт (тот же профиль и агент): агент
+                                          засыпает и поднимается с тем же разговором
   nest account history                    общая история разговоров у аккаунтов профиля (делает и nest setup)
   (профиль по умолчанию — {def}: ~/projects, ~/bots, аккаунты claude = ~/.claude, codex = ~/.codex)
 
