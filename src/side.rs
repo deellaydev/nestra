@@ -356,7 +356,7 @@ fn files_of(bot: &str) -> Vec<PathBuf> {
 
 /// Когда следующий запуск джоб бота (unix-время; нет таймера или он не запланирован — нет записи):
 /// один вызов systemctl на все таймеры бота.
-fn next_runs(bot: &str, ns: &[u32]) -> HashMap<u32, u64> {
+pub fn next_runs(bot: &str, ns: &[u32]) -> HashMap<u32, u64> {
     if ns.is_empty() { return HashMap::new(); }
     let units: Vec<String> = ns.iter().map(|n| format!("nest-bot-{bot}-{n}.timer")).collect();
     let out = Command::new("systemctl").args(["--user", "show", "--timestamp=unix", "-p", "Id,NextElapseUSecRealtime"])
@@ -378,7 +378,7 @@ fn parse_next(bot: &str, text: &str) -> HashMap<u32, u64> {
 }
 
 /// «Mon..Fri *-*-* 09:00» → «будни 09:00» — как его задают в `nest bot every`.
-fn human_spec(spec: &str) -> String {
+pub fn human_spec(spec: &str) -> String {
     let s = spec.trim();
     if s == "hourly" { return "каждый час".into(); }
     let time = s.split_whitespace().last().filter(|t| t.contains(':')).unwrap_or("");
@@ -398,13 +398,18 @@ fn human_spec(spec: &str) -> String {
 
 /// Итог джобы: значок, слово, цвет.
 fn job_mark(j: &Job) -> (&'static str, &'static str, &'static str) {
-    match j.last.as_ref().map(|l| l.1.as_str()) {
+    mark(j.last.as_ref(), j.unread)
+}
+
+/// Итог последнего запуска (bots::last) значком, словом и ключом цвета; unread — ответ ещё в «Нужно тебе».
+pub fn mark(last: Option<&(u64, String, String)>, unread: bool) -> (&'static str, &'static str, &'static str) {
+    match last.map(|l| l.1.as_str()) {
         Some("quiet") => ("✓", "тихо", "green"),
-        Some("answer") if j.unread => ("◐", "ответ ждёт", "yellow"),
+        Some("answer") if unread => ("◐", "ответ ждёт", "yellow"),
         Some("answer") => ("◐", "ответ", "accent"),
         Some("fail") => ("✗", "упал", "red"),
         // запуск идёт; дольше получаса — его оборвали (TimeoutStartSec службы — 30 мин)
-        Some("run") if j.last.as_ref().map(|l| now().saturating_sub(l.0) > 1800).unwrap_or(false) => ("✗", "прерван", "red"),
+        Some("run") if last.map(|l| now().saturating_sub(l.0) > 1800).unwrap_or(false) => ("✗", "прерван", "red"),
         Some("run") => ("…", "идёт", "yellow"),
         _ => ("·", "не было", "muted"),
     }

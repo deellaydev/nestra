@@ -481,6 +481,11 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                 app.status.clear();
             }
             KeyCode::Char('?') => app.mode = Mode::Help,
+            KeyCode::Char('A') | KeyCode::Char('Ф') => {
+                // карта настроек агентов — своё окно на весь экран; экран nest прячем (он плавает поверх)
+                crate::atlas::open();
+                return true;
+            }
             KeyCode::Char('c') => {
                 let pick = app.current().filter(|r| r.note.is_none() && (r.session.is_some() || r.sleep.is_some()))
                     .map(|r| (r.name.clone(), r.profile.clone(), r.kind.clone(), r.account.clone()));
@@ -1517,7 +1522,7 @@ fn draw_pform(f: &mut Frame, app: &App, pf: &PForm, title: Style) {
 
 /// `?` — все клавиши экрана.
 fn draw_help(f: &mut Frame, app: &App, title: Style) {
-    const KEYS: [(&str, &str); 35] = [
+    const KEYS: [(&str, &str); 36] = [
         ("Enter", "открыть пространство в окне (спящее — поднять)"),
         ("↑↓ / j k", "выбор"),
         ("n", "новое пространство"),
@@ -1539,6 +1544,7 @@ fn draw_help(f: &mut Frame, app: &App, title: Style) {
         ("", "  Codex: l — браузер, L — код на другом устройстве,"),
         ("", "r правила профиля, g общие правила (всем агентам),"),
         ("", "m MCP профиля: аккаунты, боты, проекты (только имена)"),
+        ("A", "nest atlas: карта настроек агентов на весь экран"),
         ("?", "эта подсказка"),
         ("", ""),
         ("", "Окно бота: слева боты и агенты профиля, справа воркеры,"),

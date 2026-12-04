@@ -56,19 +56,36 @@ fn level(profile: Option<&str>) -> String {
 
 /// Серверы уровня: имя → описание (битые файлы — предупреждение в stderr и пропуск).
 pub fn list(profile: Option<&str>) -> BTreeMap<String, Value> {
+    let (out, bad) = list_checked(profile);
+    for b in bad { eprintln!("nest: {b}"); }
+    out
+}
+
+/// То же, но битые файлы — списком строк (для экрана: stderr там не виден).
+pub fn list_checked(profile: Option<&str>) -> (BTreeMap<String, Value>, Vec<String>) {
     let mut out = BTreeMap::new();
-    let Ok(rd) = fs::read_dir(store(profile)) else { return out };
+    let mut bad = Vec::new();
+    let Ok(rd) = fs::read_dir(store(profile)) else { return (out, bad) };
     for e in rd.flatten() {
         let p = e.path();
         let Some(name) = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".json")) else { continue };
         if !valid(name) { continue; }
         match fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
             Some(v) if check_spec(&v).is_ok() => { out.insert(name.to_string(), v); }
-            Some(v) => eprintln!("nest: {}: {} — пропускаю", tilde(&p), check_spec(&v).unwrap_err()),
-            None => eprintln!("nest: {}: не JSON — пропускаю", tilde(&p)),
+            Some(v) => bad.push(format!("{}: {} — пропускаю", tilde(&p), check_spec(&v).unwrap_err())),
+            None => bad.push(format!("{}: не JSON — пропускаю", tilde(&p))),
         }
     }
-    out
+    (out, bad)
+}
+
+/// Подключит ли nest сервер у Codex-аккаунта: None — да, Some(почему нет).
+pub fn codex_skip(name: &str, spec: &Value, profile: &str, acc: &str) -> Option<String> {
+    let mut notes = Vec::new();
+    match codex_entry(name, spec, profile, &mut notes, acc) {
+        Some(_) => None,
+        None => Some(notes.join("; ").trim_start_matches("внимание: ").to_string()),
+    }
 }
 
 /// Что получают аккаунты профиля: общие, поверх — профиля.
@@ -78,7 +95,7 @@ pub fn wanted(profile: &str) -> BTreeMap<String, Value> {
     m
 }
 
-fn kind(spec: &Value) -> &str {
+pub fn kind(spec: &Value) -> &str {
     match spec["type"].as_str() {
         Some(t) => t,
         None if spec.get("url").is_some() => "http",
@@ -152,6 +169,17 @@ fn obj<'a>(spec: &'a Value, k: &str) -> Vec<(&'a String, Ref)> {
     spec[k].as_object().map(|m| m.iter().map(|(k, v)| (k, parse_ref(v.as_str().unwrap_or("")))).collect()).unwrap_or_default()
 }
 
+/// Ключи env/headers сервера для показа: (ключ, откуда значение: «секрет KEY» / «$VAR» / «файл» / «значение»,
+/// имя секрета профиля, если ссылка на него). Значений не возвращает.
+pub fn refs(spec: &Value) -> Vec<(String, String, Option<String>)> {
+    ["env", "headers"].iter().flat_map(|k| obj(spec, k).into_iter().map(|(key, r)| match r {
+        Ref::Secret(s) => (key.clone(), format!("секрет {s}"), Some(s)),
+        Ref::Var(v) => (key.clone(), format!("${v}"), None),
+        Ref::File(_) => (key.clone(), "файл".into(), None),
+        _ => (key.clone(), "значение".into(), None),
+    })).collect()
+}
+
 fn has_refs(spec: &Value, k: &str) -> bool {
     obj(spec, k).iter().any(|(_, r)| !matches!(r, Ref::Lit(_)))
 }
@@ -164,7 +192,7 @@ fn exe() -> String {
     std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "nest".into())
 }
 
-fn args_of(spec: &Value) -> Vec<String> {
+pub fn args_of(spec: &Value) -> Vec<String> {
     spec["args"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
 }
 
@@ -439,7 +467,7 @@ fn secretish(a: &str) -> bool {
 }
 
 /// Аргумент для показа: похожее на секрет — скрыто.
-fn show_arg(a: &str) -> String {
+pub fn show_arg(a: &str) -> String {
     if secretish(a) { "«скрыто»".into() } else { a.to_string() }
 }
 
@@ -463,7 +491,7 @@ fn exact(v: &str) -> bool {
 }
 
 /// Пакет, который запустит npx/uvx/…, и закреплена ли версия.
-fn package(cmd: &str, args: &[String]) -> Option<(String, bool)> {
+pub fn package(cmd: &str, args: &[String]) -> Option<(String, bool)> {
     let base = Path::new(cmd).file_name()?.to_str()?;
     let mut it = args.iter().map(String::as_str).peekable();
     let mut pkg_flag = None;

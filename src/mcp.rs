@@ -20,6 +20,8 @@ pub struct Server {
     pub kind: String,      // stdio | http | sse | ?
     pub keys: Vec<String>, // имена ключей env / headers — без значений
     pub note: String,      // «выкл», «ждёт одобрения» (.mcp.json, который Claude ещё не разрешил)
+    pub cmd: String,       // команда (stdio) или url без параметров — для показа (nest atlas)
+    pub args: Vec<String>, // аргументы команды — показывать только через mcpsync::show_arg (похожее на секрет скрыто)
 }
 
 impl Server {
@@ -50,7 +52,10 @@ fn claude_servers(v: &Value) -> Vec<Server> {
         for k in ["env", "headers"] {
             if let Some(m) = s[k].as_object() { keys.extend(m.keys().cloned()); }
         }
-        Server { name: name.clone(), kind, keys, note: String::new() }
+        let cmd = s["command"].as_str().map(str::to_string)
+            .or_else(|| s["url"].as_str().map(|u| u.split('?').next().unwrap_or("").to_string())).unwrap_or_default();
+        let args = s["args"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+        Server { name: name.clone(), kind, keys, note: String::new(), cmd, args }
     }).collect()
 }
 
@@ -96,6 +101,48 @@ fn toml_path(h: &str) -> Vec<String> {
     parts
 }
 
+/// Строка TOML «"…"» / «'…'» → текст (экранирование — только \" и \\; для показа хватает).
+fn toml_str(v: &str) -> String {
+    let v = v.trim();
+    let q = v.chars().next().unwrap_or(' ');
+    if q != '"' && q != '\'' { return v.split('#').next().unwrap_or("").trim().to_string(); }
+    let mut out = String::new();
+    let mut esc = false;
+    for c in v[1..].chars() {
+        if esc { out.push(c); esc = false; continue; }
+        if c == '\\' && q == '"' { esc = true; continue; }
+        if c == q { break; }
+        out.push(c);
+    }
+    out
+}
+
+/// Массив строк TOML в одну строку: ["-y", "pkg@1"] → [-y, pkg@1].
+fn toml_strs(v: &str) -> Vec<String> {
+    let v = v.trim();
+    let Some(inner) = v.strip_prefix('[') else { return vec![] };
+    let mut out = Vec::new();
+    let mut rest = inner;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c == ',' || c.is_whitespace());
+        if rest.is_empty() || rest.starts_with(']') { break; }
+        let q = rest.chars().next().unwrap();
+        if q != '"' && q != '\'' { break; }
+        let item = toml_str(rest);
+        // пропустить строку целиком (с учётом экранирования)
+        let mut esc = false;
+        let mut end = rest.len();
+        for (i, c) in rest.char_indices().skip(1) {
+            if esc { esc = false; continue; }
+            if c == '\\' && q == '"' { esc = true; continue; }
+            if c == q { end = i + 1; break; }
+        }
+        out.push(item);
+        rest = &rest[end..];
+    }
+    out
+}
+
 /// [mcp_servers.<имя>] из config.toml Codex: command → stdio, url → http; env / http_headers /
 /// env_http_headers — только имена ключей; enabled = false — «выкл». Свой маленький разбор, без зависимостей.
 fn codex_servers(p: &Path) -> Vec<Server> {
@@ -115,7 +162,7 @@ pub fn codex_text(text: &str) -> Vec<Server> {
             if parts.len() >= 2 && parts[0] == "mcp_servers" {
                 let i = match out.iter().position(|s| s.name == parts[1]) {
                     Some(i) => i,
-                    None => { out.push(Server { name: parts[1].clone(), kind: "?".into(), keys: vec![], note: String::new() }); out.len() - 1 }
+                    None => { out.push(Server { name: parts[1].clone(), kind: "?".into(), keys: vec![], note: String::new(), cmd: String::new(), args: vec![] }); out.len() - 1 }
                 };
                 let sub = parts.get(2).map(|s| matches!(s.as_str(), "env" | "http_headers" | "env_http_headers")).unwrap_or(false);
                 if parts.len() == 2 || sub { cur = Some((i, sub)); }
@@ -132,8 +179,9 @@ pub fn codex_text(text: &str) -> Vec<Server> {
             continue;
         }
         match k.as_str() {
-            "command" => s.kind = "stdio".into(),
-            "url" => if s.kind == "?" { s.kind = "http".into() },
+            "command" => { s.kind = "stdio".into(); s.cmd = toml_str(v); }
+            "url" => { if s.kind == "?" { s.kind = "http".into() } if s.cmd.is_empty() { s.cmd = toml_str(v).split('?').next().unwrap_or("").to_string(); } }
+            "args" => s.args = toml_strs(v),
             "env" | "http_headers" | "env_http_headers" => s.keys.extend(inline_keys(v)),
             "enabled" if v.trim().starts_with("false") => s.note = "выкл".into(),
             _ => {}
@@ -218,72 +266,95 @@ fn push(out: &mut Vec<String>, indent: &str, scope: &str, list: &[Server]) {
     }
 }
 
+/// Аккаунты профиля с их .claude.json (у Codex — None): по ним видны local-серверы и одобрения .mcp.json.
+pub fn account_jsons(profile: &str) -> Vec<(Account, Option<Value>)> {
+    crate::profile::accounts().into_iter().filter(|a| a.profile == profile)
+        .map(|a| { let cj = if a.agent == "codex" { None } else { claude_json(&a) }; (a, cj) }).collect()
+}
+
+/// Папки профиля, где могут быть свои MCP: боты профиля, пространства, подпапки проектов с .mcp.json или
+/// .codex/config.toml, папки с local-серверами. (что: бот|проект|папка, имя, папка без «/» в конце)
+pub fn places(p: &crate::profile::Profile, cjs: &[(Account, Option<Value>)]) -> Vec<(String, String, String)> {
+    let all_ws = reg::all();
+    let mut places: Vec<(String, String, String)> = Vec::new();
+    let add = |what: &str, name: &str, dir: &str, places: &mut Vec<(String, String, String)>| {
+        let d = norm(dir);
+        if !d.is_empty() && !places.iter().any(|x| x.2 == d) { places.push((what.into(), name.into(), d)); }
+    };
+    for w in all_ws.iter().filter(|w| w.profile_name() == p.name && w.bot) { add("бот", &w.name, &w.dir, &mut places); }
+    if let Ok(rd) = fs::read_dir(expand(&p.bots)) {
+        for e in rd.flatten().filter(|e| e.path().is_dir()) {
+            add("бот", &e.file_name().to_string_lossy(), &e.path().to_string_lossy(), &mut places);
+        }
+    }
+    for w in all_ws.iter().filter(|w| w.profile_name() == p.name && !w.bot) { add("проект", &w.name, &w.dir, &mut places); }
+    if let Ok(rd) = fs::read_dir(expand(&p.projects)) {
+        for e in rd.flatten().filter(|e| e.path().join(".mcp.json").is_file() || e.path().join(".codex/config.toml").is_file()) {
+            add("проект", &e.file_name().to_string_lossy(), &e.path().to_string_lossy(), &mut places);
+        }
+    }
+    for (_, cj) in cjs {
+        if let Some(cj) = cj {
+            for d in local_dirs(cj) {
+                let name = Path::new(&d).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                add("папка", &name, &d, &mut places);
+            }
+        }
+    }
+    places
+}
+
+/// Серверы папки: project (.mcp.json с одобрением, .codex/config.toml) и local каждого Claude-аккаунта.
+/// Уровень — «project» или «local·<аккаунт>».
+pub fn place_servers(dir: &str, cjs: &[(Account, Option<Value>)]) -> Vec<(String, Server)> {
+    let mut out = Vec::new();
+    if !project(dir, "claude", None).is_empty() {
+        // одобрение — по первому Claude-аккаунту профиля, у которого есть запись об этой папке
+        let cj = cjs.iter().filter_map(|(_, c)| c.as_ref()).find(|c| c["projects"][dir].is_object());
+        out.extend(project(dir, "claude", cj).into_iter().map(|s| ("project".to_string(), s)));
+    }
+    out.extend(project(dir, "codex", None).into_iter().map(|s| ("project".to_string(), s)));
+    for (a, cj) in cjs {
+        if let Some(cj) = cj {
+            out.extend(local_in(cj, dir).into_iter().map(|s| (format!("local·{}", a.name), s)));
+        }
+    }
+    out
+}
+
+/// -s user аккаунта с пометкой «от nest» у тех, что разложил nest (mcpsync).
+pub fn user_marked(a: &Account) -> Vec<Server> {
+    let mut list = user(a);
+    let ours = crate::mcpsync::managed(a);
+    for s in list.iter_mut().filter(|s| ours.contains(&s.name)) {
+        s.note = if s.note.is_empty() { "от nest".into() } else { format!("{}, от nest", s.note) };
+    }
+    list
+}
+
 /// `nest mcp [--profile П]` и экран в TUI: по профилю → аккаунты (user) → боты и проекты (project, local).
 pub fn report(only: Option<&str>) -> Vec<String> {
     let mut out = Vec::new();
-    let accs = crate::profile::accounts();
-    let all_ws = reg::all();
     for p in crate::profile::all().into_iter().filter(|p| only.map(|o| o == p.name).unwrap_or(true)) {
         out.push(format!("профиль {}", p.name));
-        let mine: Vec<&Account> = accs.iter().filter(|a| a.profile == p.name).collect();
-        let cjs: Vec<(&Account, Option<Value>)> = mine.iter().map(|a| (*a, if a.agent == "codex" { None } else { claude_json(a) })).collect();
-        if mine.is_empty() { out.push("  аккаунтов нет".into()); }
+        let cjs = account_jsons(&p.name);
+        if cjs.is_empty() { out.push("  аккаунтов нет".into()); }
         out.extend(crate::mcpsync::levels_report(&p.name));
-        for a in &mine {
-            let mut list = user(a);
-            let ours = crate::mcpsync::managed(a);
-            for s in list.iter_mut().filter(|s| ours.contains(&s.name)) {
-                s.note = if s.note.is_empty() { "от nest".into() } else { format!("{}, от nest", s.note) };
-            }
+        for (a, _) in &cjs {
+            let list = user_marked(a);
             out.push(format!("  аккаунт {} ({}) — -s user, у всех его агентов: {}", a.name,
                 crate::agents::Kind::parse(&a.agent).title(), if list.is_empty() { "нет" } else { "" }).trim_end().to_string());
             push(&mut out, "    ", "user", &list);
         }
-        // папки: боты профиля, пространства, подпапки проектов с .mcp.json, папки с local-серверами
-        let mut places: Vec<(String, String, String)> = Vec::new(); // (что, имя, папка)
-        let add = |what: &str, name: &str, dir: &str, places: &mut Vec<(String, String, String)>| {
-            let d = norm(dir);
-            if !d.is_empty() && !places.iter().any(|x| x.2 == d) { places.push((what.into(), name.into(), d)); }
-        };
-        for w in all_ws.iter().filter(|w| w.profile_name() == p.name && w.bot) { add("бот", &w.name, &w.dir, &mut places); }
-        if let Ok(rd) = fs::read_dir(expand(&p.bots)) {
-            for e in rd.flatten().filter(|e| e.path().is_dir()) {
-                add("бот", &e.file_name().to_string_lossy(), &e.path().to_string_lossy(), &mut places);
-            }
-        }
-        for w in all_ws.iter().filter(|w| w.profile_name() == p.name && !w.bot) { add("проект", &w.name, &w.dir, &mut places); }
-        if let Ok(rd) = fs::read_dir(expand(&p.projects)) {
-            for e in rd.flatten().filter(|e| e.path().join(".mcp.json").is_file() || e.path().join(".codex/config.toml").is_file()) {
-                add("проект", &e.file_name().to_string_lossy(), &e.path().to_string_lossy(), &mut places);
-            }
-        }
-        for (_, cj) in &cjs {
-            if let Some(cj) = cj {
-                for d in local_dirs(cj) {
-                    let name = Path::new(&d).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    add("папка", &name, &d, &mut places);
-                }
-            }
-        }
         let mut shown = 0;
-        for (what, name, dir) in &places {
+        for (what, name, dir) in places(&p, &cjs) {
             let mut lines = Vec::new();
-            let claude_proj = project(dir, "claude", None);
-            if !claude_proj.is_empty() {
-                // одобрение — по первому Claude-аккаунту профиля, у которого есть запись об этой папке
-                let cj = cjs.iter().filter_map(|(_, c)| c.as_ref()).find(|c| c["projects"][dir.as_str()].is_object());
-                push(&mut lines, "    ", "project", &project(dir, "claude", cj));
-            }
-            push(&mut lines, "    ", "project", &project(dir, "codex", None));
-            for (a, cj) in &cjs {
-                if let Some(cj) = cj {
-                    let l = local_in(cj, dir);
-                    if !l.is_empty() { push(&mut lines, "    ", &format!("local·{}", a.name), &l); }
-                }
+            for (scope, s) in place_servers(&dir, &cjs) {
+                push(&mut lines, "    ", &scope, std::slice::from_ref(&s));
             }
             if lines.is_empty() && what != "бот" { continue; }
             shown += 1;
-            out.push(format!("  {what} {name}  {}{}", tilde(Path::new(dir)), if lines.is_empty() { " — своих нет" } else { "" }));
+            out.push(format!("  {what} {name}  {}{}", tilde(Path::new(&dir)), if lines.is_empty() { " — своих нет" } else { "" }));
             out.extend(lines);
         }
         if shown == 0 { out.push("  в папках ботов и проектов своих MCP нет".into()); }

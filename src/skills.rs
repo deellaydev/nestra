@@ -71,7 +71,7 @@ pub fn list(profile: Option<&str>) -> BTreeMap<String, PathBuf> {
 }
 
 /// Что получают аккаунты профиля: общие, поверх — профиля.
-fn wanted(profile: &str) -> BTreeMap<String, PathBuf> {
+pub fn wanted(profile: &str) -> BTreeMap<String, PathBuf> {
     let mut m = list(None);
     m.extend(list(Some(profile)));
     m
@@ -141,6 +141,11 @@ fn link(acc: &Account, remove: bool, dry: bool) -> Linked {
     r
 }
 
+/// Что сейчас у аккаунта, ничего не меняя (для `nest skills` и nest atlas).
+pub fn status(acc: &Account) -> Linked {
+    link(acc, false, true)
+}
+
 /// Печать итогов sync для CLI (setup, account add, skills …).
 pub fn sync_print(acc: &Account, remove: bool) {
     let r = sync(acc, remove);
@@ -159,6 +164,14 @@ struct Source { url: String, path: String, git_ref: String, commit: String, adde
 
 fn source_file(profile: Option<&str>, name: &str) -> PathBuf {
     store(profile).join(format!("{name}.source"))
+}
+
+/// Откуда скилл одной строкой: «github.com/o/r path @abc1234 (дата)» или «положен руками»; и файл .source.
+pub fn origin(profile: Option<&str>, name: &str) -> (String, PathBuf) {
+    let s = read_source(profile, name).map(|s| format!("{} {} @{} ({})",
+        s.url.trim_start_matches("https://").trim_end_matches(".git"), s.path, &s.commit[..s.commit.len().min(7)], stamp(s.added)))
+        .unwrap_or_else(|| "положен руками".into());
+    (s, source_file(profile, name))
 }
 
 fn read_source(profile: Option<&str>, name: &str) -> Option<Source> {
@@ -697,6 +710,25 @@ fn disabled(acc: &Account, id: &str) -> bool {
     let v: serde_json::Value = fs::read_to_string(acc.config_dir().join("settings.json")).ok()
         .and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     v.get("enabledPlugins").and_then(|e| e.get(id)).and_then(|b| b.as_bool()) == Some(false)
+}
+
+/// Плагины уровня: (плагин@маркетплейс, источник маркетплейса).
+pub fn plugin_list(profile: Option<&str>) -> Vec<(String, String)> {
+    plugins(profile).into_iter().map(|p| (p.id, p.source)).collect()
+}
+
+pub fn plugin_file(profile: Option<&str>) -> PathBuf {
+    plugins_file(profile)
+}
+
+/// Плагин у аккаунта: (стоит, выключен владельцем, поставил nest).
+pub fn plugin_state(acc: &Account, id: &str) -> (bool, bool, bool) {
+    (installed(acc).contains(id), disabled(acc, id), recorded(acc).contains(id))
+}
+
+/// Все стоящие у аккаунта плагины (installed_plugins.json).
+pub fn plugins_installed(acc: &Account) -> BTreeSet<String> {
+    installed(acc)
 }
 
 fn record_file(acc: &Account) -> PathBuf {

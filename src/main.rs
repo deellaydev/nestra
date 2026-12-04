@@ -9,6 +9,7 @@
 //   nest bar                     — строка для polybar
 mod accinfo;
 mod agents;
+mod atlas;
 mod bots;
 mod inbox;
 mod limits;
@@ -58,6 +59,7 @@ fn main() {
         ["ls"] => { ls(); 0 }
         ["rules", rest @ ..] => rules::cli(rest),
         ["mcp", rest @ ..] => mcp::cli(rest),
+        ["atlas", rest @ ..] => atlas::cli(rest),
         ["skills", rest @ ..] => skills::cli(rest),
         ["plugins", rest @ ..] => skills::plugins_cli(rest),
         ["side", rest @ ..] => side::cli(rest),
@@ -334,16 +336,22 @@ fn last(name: &str) -> i32 {
 /// Win+O: экран nest в фокусе — спрятать (закрыть, он открывается мгновенно);
 /// открыт, но не в фокусе — перейти к нему; нет — открыть.
 fn toggle() {
+    toggle_window("nest", &[]);
+}
+
+/// Окно nest по классу: нет — открыть (alacritty с `nest <args>`), открыто и в фокусе — закрыть,
+/// открыто не в фокусе — перейти к нему. Экран nest (Win+O) и nest atlas (Win+Alt+O).
+pub fn toggle_window(class: &str, args: &[&str]) {
     let tree = std::process::Command::new("i3-msg").args(["-t", "get_tree"]).output()
         .ok().and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok());
-    // (есть окно nest, оно в фокусе)
-    fn find(n: &Value) -> Option<bool> {
-        if n["window_properties"]["class"].as_str() == Some("nest") {
+    // (есть окно, оно в фокусе)
+    fn find(n: &Value, class: &str) -> Option<bool> {
+        if n["window_properties"]["class"].as_str() == Some(class) {
             return Some(n["focused"].as_bool().unwrap_or(false));
         }
         for key in ["nodes", "floating_nodes"] {
             for c in n[key].as_array().into_iter().flatten() {
-                if let Some(r) = find(c) {
+                if let Some(r) = find(c, class) {
                     return Some(r);
                 }
             }
@@ -351,10 +359,16 @@ fn toggle() {
         None
     }
     let i3 = |cmd: &str| { let _ = std::process::Command::new("i3-msg").args(["-q", cmd]).status(); };
-    match tree.as_ref().and_then(find) {
-        Some(true) => i3("[class=\"^nest$\"] kill"),
-        Some(false) => i3("[class=\"^nest$\"] focus"),
-        None => util::fire("setsid", &["-f", "alacritty", "--class", "nest", "--title", "nest", "-e", "nest"]),
+    match tree.as_ref().and_then(|t| find(t, class)) {
+        Some(true) => i3(&format!("[class=\"^{class}$\"] kill")),
+        Some(false) => i3(&format!("[class=\"^{class}$\"] focus")),
+        None => {
+            let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "nest".into());
+            let title = if args.is_empty() { "nest".to_string() } else { format!("nest {}", args.join(" ")) };
+            let mut a: Vec<&str> = vec!["-f", "alacritty", "--class", class, "--title", &title, "-e", &exe];
+            a.extend_from_slice(args);
+            util::fire("setsid", &a);
+        }
     }
 }
 
