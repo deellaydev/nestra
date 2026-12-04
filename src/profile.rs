@@ -28,6 +28,7 @@ pub struct Profile {
     pub git_name: String,
     pub git_email: String,
     pub ssh_key: String,  // путь к ключу; сам ключ создаёт владелец
+    pub remotes: Vec<String>, // куда можно пушить: шаблоны «gitlab.com:deellaydev/*»; пусто — куда угодно
 }
 
 #[derive(Clone, Debug)]
@@ -69,6 +70,11 @@ pub fn get(name: &str) -> Profile {
         git_name: s("git_name"),
         git_email: s("git_email"),
         ssh_key: s("ssh_key"),
+        remotes: match v.get("remotes") {
+            Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+            Some(Value::String(x)) => parse_remotes(x),
+            _ => vec![],
+        },
     }
 }
 
@@ -98,6 +104,7 @@ pub fn save(p: &Profile) -> Result<(), String> {
                    ("git_name", &p.git_name), ("git_email", &p.git_email), ("ssh_key", &p.ssh_key)] {
         v[k] = json!(x);
     }
+    v["remotes"] = json!(p.remotes);
     fs::write(&path, serde_json::to_string_pretty(&v).unwrap() + "\n").map_err(|e| e.to_string())?;
     write_git(p)
 }
@@ -142,10 +149,18 @@ pub fn store(p: &Profile, create: bool) -> Result<Vec<String>, String> {
             return Err(format!("папка {what}: полный путь или ~/… («{d}»)"));
         }
     }
+    for r in &p.remotes {
+        if r.chars().any(|c| c.is_whitespace() || c == '"' || c == '\\' || c == '\n') {
+            return Err(format!("адрес репозитория без пробелов и кавычек: «{r}»"));
+        }
+    }
     if !p.git_email.is_empty() && !p.git_email.contains('@') {
         return Err(format!("почта git без «@»: {}", p.git_email));
     }
     let mut warn = Vec::new();
+    if !p.remotes.is_empty() && hooks_dir().is_none() {
+        warn.push("хук pre-push не установлен (/usr/share/delyos/git-hooks — его ставит install.sh): ограничение заработает после него".into());
+    }
     if !p.ssh_key.is_empty() && !expand(&p.ssh_key).is_file() {
         warn.push(format!("ключа {} пока нет — создай сам: ssh-keygen -t ed25519 -f {}", p.ssh_key, p.ssh_key));
     }
@@ -220,7 +235,7 @@ fn git_quote(s: &str) -> String {
 /// поэтому includeIf указывает на .git.conf.
 /// И ещё: includeIf в ~/.gitconfig — для обычных терминалов (папка проектов профиля).
 fn write_git(p: &Profile) -> Result<(), String> {
-    if p.git_name.is_empty() && p.git_email.is_empty() && p.ssh_key.is_empty() {
+    if p.git_name.is_empty() && p.git_email.is_empty() && p.ssh_key.is_empty() && p.remotes.is_empty() {
         // git профиля не настроен (или его очистили) — своих файлов нет, всё как обычно
         for f in [git_conf(&p.name), profiles_dir().join(format!("{}.gitconfig", p.name))] {
             if f.is_file() { let _ = fs::remove_file(f); }
@@ -234,11 +249,24 @@ fn write_git(p: &Profile) -> Result<(), String> {
         if !p.git_name.is_empty() { own.push_str(&format!("\tname = {}\n", git_quote(&p.git_name))); }
         if !p.git_email.is_empty() { own.push_str(&format!("\temail = {}\n", git_quote(&p.git_email))); }
     }
+    if !p.ssh_key.is_empty() || !p.remotes.is_empty() {
+        own.push_str("[core]\n");
+    }
     if !p.ssh_key.is_empty() {
         let key = expand(&p.ssh_key).to_string_lossy().into_owned();
         // IdentitiesOnly — только ключ профиля, а не все из ssh-agent (иначе GitLab узнает по первому)
-        own.push_str(&format!("[core]\n\tsshCommand = {}\n",
+        own.push_str(&format!("\tsshCommand = {}\n",
             git_quote(&format!("ssh -i '{}' -o IdentitiesOnly=yes", key.replace('\'', "")))));
+    }
+    if !p.remotes.is_empty() {
+        // не пушить в чужие репозитории: общий pre-push сверяет адрес с nest.allowedRemote.
+        // Свой core.hooksPath в .git/config репозитория (husky и т.п.) важнее — тогда проверки нет.
+        let dir = hooks_dir().unwrap_or_else(|| PathBuf::from(HOOKS_DIRS[HOOKS_DIRS.len() - 1]));
+        own.push_str(&format!("\thooksPath = {}\n", git_quote(&dir.to_string_lossy())));
+        own.push_str(&format!("[nest]\n\tprofile = {}\n", git_quote(&p.name)));
+        for r in &p.remotes {
+            own.push_str(&format!("\tallowedRemote = {}\n", git_quote(r)));
+        }
     }
     fs::write(git_conf(&p.name), own).map_err(|e| e.to_string())?;
     let global = format!("# nest: GIT_CONFIG_GLOBAL агентов профиля «{}»\n[include]\n\tpath = {}\n[include]\n\tpath = {}\n",
@@ -255,6 +283,24 @@ fn write_git(p: &Profile) -> Result<(), String> {
         return Err(format!("~/.gitconfig: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
     Ok(())
+}
+
+/// Список разрешённых репозиториев из строки: через запятую или пробел.
+pub fn parse_remotes(s: &str) -> Vec<String> {
+    s.split([',', ' ', '\n']).map(str::trim).filter(|x| !x.is_empty()).map(str::to_string).collect()
+}
+
+/// Где лежат общие хуки git (pre-push): $DELYOS_DATA (проверка из репозитория), потом установленные.
+const HOOKS_DIRS: [&str; 1] = ["/usr/share/delyos/git-hooks"];
+pub fn hooks_dir() -> Option<PathBuf> {
+    let mut c: Vec<PathBuf> = Vec::new();
+    if let Ok(d) = std::env::var("DELYOS_DATA") {
+        c.push(PathBuf::from(&d).join("git-hooks"));
+        c.push(PathBuf::from(&d).join("files/git-hooks"));
+    }
+    c.push(home().join(".local/share/delyos/git-hooks"));
+    c.extend(HOOKS_DIRS.iter().map(PathBuf::from));
+    c.into_iter().find(|d| d.join("pre-push").is_file())
 }
 
 // ---------- аккаунты ----------

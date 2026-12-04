@@ -153,6 +153,8 @@ fn help() {
   nest profile list
   nest profile new <имя> [--color green] [--projects папка] [--bots папка]
                          [--git-name «Имя»] [--git-email почта] [--ssh-key ~/.ssh/ключ]
+                         [--remotes «gitlab.com:deellaydev/*, github.com:me/*»]  куда можно пушить
+                                          (pre-push откажет в чужой; пусто — без ограничений)
   nest profile set <имя> …                те же ключи — поменять (git профиля: GIT_CONFIG_GLOBAL у
                                           агентов nest, includeIf по папке проектов в ~/.gitconfig)
   nest profile rm <имя>                   удалить пустой профиль (папки на диске остаются)
@@ -466,8 +468,9 @@ fn profile_list() {
     for p in profile::all() {
         let mine: Vec<String> = accs.iter().filter(|a| a.profile == p.name)
             .map(|a| format!("{} ({})", a.name, agents::Kind::parse(&a.agent).title())).collect();
-        let git = if p.git_email.is_empty() && p.ssh_key.is_empty() { "git общий".to_string() }
+        let mut git = if p.git_email.is_empty() && p.ssh_key.is_empty() { "git общий".to_string() }
                   else { format!("git {} {}", p.git_email, p.ssh_key) };
+        if !p.remotes.is_empty() { git.push_str(&format!("  пуш только в: {}", p.remotes.join(", "))); }
         println!("{:<12} {:<8} проекты {}  боты {}  {}\n             аккаунты: {}", p.name, p.color, p.projects, p.bots, git,
                  if mine.is_empty() { "—".into() } else { mine.join(", ") });
     }
@@ -490,6 +493,7 @@ fn profile_set(name: &str, rest: &[&str], create: bool) -> i32 {
             "--git-name" => p.git_name = v,
             "--git-email" => p.git_email = v,
             "--ssh-key" => p.ssh_key = v,
+            "--remotes" => p.remotes = profile::parse_remotes(&v),
             k => { eprintln!("nest: не знаю ключ {k}"); return 2; }
         }
         i += 2;
