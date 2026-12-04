@@ -173,7 +173,7 @@ enum Mode {
     Profiles { sel: usize, confirm: bool, acc: usize }, // acc — выбранный аккаунт профиля (←→ / Tab)
     ProfileForm(Box<PForm>),
     // `a` в профилях — новый аккаунт: поля 0 имя · 1 агент
-    AddAccount { profile: String, field: usize, name: String, codex: bool, back: usize },
+    AddAccount { profile: String, field: usize, name: String, codex: bool, device: bool, back: usize },
     Help, // `?` — все клавиши
     // `c` — сменить аккаунт пространства: аккаунты того же профиля и агента
     Switch { ws: String, accs: Vec<String>, sel: usize },
@@ -395,7 +395,7 @@ fn key(app: &mut App, code: KeyCode) -> bool {
     // в режимах-командах буквы русской раскладки = те же клавиши латиницы; в полях ввода — как есть
     let code = match (&app.mode, code) {
         (Mode::List | Mode::Kill | Mode::History { .. } | Mode::Actions(_) | Mode::Profiles { .. } | Mode::Help | Mode::Switch { .. } | Mode::Mcp { .. }, KeyCode::Char(c)) => KeyCode::Char(latin(c)),
-        (Mode::AddAccount { field: 1, .. }, KeyCode::Char(c)) => KeyCode::Char(latin(c)),
+        (Mode::AddAccount { field: 1 | 2, .. }, KeyCode::Char(c)) => KeyCode::Char(latin(c)),
         (Mode::Review(r), KeyCode::Char(c)) if r.input.is_none() => KeyCode::Char(latin(c)),
         (_, c) => c,
     };
@@ -733,10 +733,13 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                 KeyCode::Up | KeyCode::Char('k') => { *sel = sel.saturating_sub(1); *acc = 0; }
                 KeyCode::Tab | KeyCode::Right => step(acc, mine.len(), true),
                 KeyCode::BackTab | KeyCode::Left => step(acc, mine.len(), false),
-                KeyCode::Char('l') => match cur_acc {
-                    // войти заново: окно агента в папке аккаунта (Claude — /login, Codex — codex login)
+                KeyCode::Char('l') | KeyCode::Char('L') => match cur_acc {
+                    // войти заново: окно агента в папке аккаунта (Claude — /login, Codex — codex login;
+                    // L у Codex — по коду на другом устройстве: codex login --device-auth)
                     Some(a) => {
-                        nest_window(&format!("nest: вход {}", a.name), &["account", "login", &a.name]);
+                        let mut args = vec!["account", "login", a.name.as_str()];
+                        if code == KeyCode::Char('L') && a.agent == "codex" { args.push("--device"); }
+                        nest_window(&format!("nest: вход {}", a.name), &args);
                         return true;
                     }
                     None => app.status = "у профиля нет аккаунтов — a: добавить".into(),
@@ -767,7 +770,7 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                     app.status.clear();
                 }
                 KeyCode::Char('a') => {
-                    app.mode = Mode::AddAccount { name: format!("{}-claude", p.name), profile: p.name, field: 0, codex: false, back: *sel };
+                    app.mode = Mode::AddAccount { name: format!("{}-claude", p.name), profile: p.name, field: 0, codex: false, device: false, back: *sel };
                     app.status.clear();
                 }
                 KeyCode::Char('x') | KeyCode::Char('d') | KeyCode::Delete => {
@@ -816,14 +819,18 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                 _ => {}
             }
         }
-        Mode::AddAccount { profile, field, name, codex, back } => match code {
+        Mode::AddAccount { profile, field, name, codex, device, back } => match code {
             KeyCode::Esc => { let b = *back; app.mode = Mode::Profiles { sel: b, confirm: false, acc: 0 }; }
-            KeyCode::Tab | KeyCode::BackTab | KeyCode::Down | KeyCode::Up => *field = 1 - *field,
+            // поле «вход» (браузер / код устройства) — только у Codex
+            KeyCode::Tab | KeyCode::Down => { let n = if *codex { 3 } else { 2 }; *field = (*field + 1) % n; }
+            KeyCode::BackTab | KeyCode::Up => { let n = if *codex { 3 } else { 2 }; *field = (*field + n - 1) % n; }
+            KeyCode::Char(' ') | KeyCode::Right | KeyCode::Left if *field == 2 => *device = !*device,
             KeyCode::Char(' ') | KeyCode::Right | KeyCode::Left if *field == 1 => {
                 // имя по умолчанию следует за агентом, если его не меняли
                 let (from, to) = if *codex { ("-codex", "-claude") } else { ("-claude", "-codex") };
                 if *name == format!("{profile}{from}") { *name = format!("{profile}{to}"); }
                 *codex = !*codex;
+                if !*codex { *device = false; }
             }
             KeyCode::Enter => {
                 let kind = if *codex { crate::agents::Kind::Codex } else { crate::agents::Kind::Claude };
@@ -831,7 +838,10 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                 // проверка — та же, что у `nest account add`; само добавление и вход — им же, в отдельном окне
                 match crate::profile::check_account(&n, &kind, profile) {
                     Ok(()) => {
-                        nest_window(&format!("nest: вход {n}"), &["account", "add", &n, "--agent", &kind.key(), "--profile", profile]);
+                        let key = kind.key();
+                        let mut args = vec!["account", "add", n.as_str(), "--agent", key.as_str(), "--profile", profile.as_str()];
+                        if *codex && *device { args.push("--device"); }
+                        nest_window(&format!("nest: вход {n}"), &args);
                         return true; // окно входа откроется поверх — экран nest не должен его закрывать
                     }
                     Err(e) => app.status = e,
@@ -1130,9 +1140,9 @@ fn draw(f: &mut Frame, app: &App) {
         Mode::Mcp { .. } => "↑↓/Пробел — прокрутка · Esc — назад · подключают агенты: claude mcp add -s project (бот/проект) или -s user (профиль)",
         Mode::Switch { .. } => "↑↓ — аккаунт · Enter — перейти (агент поднимется с тем же разговором) · Esc — отмена",
         Mode::Profiles { confirm: true, .. } => "y / Enter — удалить профиль · другая — отмена",
-        Mode::Profiles { .. } => "↑↓ профиль · ←→/Tab аккаунт · l войти заново · m MCP · n новый · Enter/e изменить · r правила профиля · g общие правила · a добавить аккаунт · x удалить (пустой) · Esc назад",
+        Mode::Profiles { .. } => "↑↓ профиль · ←→/Tab аккаунт · l войти заново (Codex: L — кодом) · m MCP · n новый · Enter/e изменить · r правила профиля · g общие правила · a добавить аккаунт · x удалить (пустой) · Esc назад",
         Mode::ProfileForm(_) => "Tab — поле · Пробел/←→ — цвет · пустые папки = ~/profiles/<имя>/… · Enter — сохранить · Esc — отмена",
-        Mode::AddAccount { .. } => "Tab — поле · Пробел/←→ — Claude/Codex · Enter — создать и открыть окно входа · Esc — отмена",
+        Mode::AddAccount { .. } => "Tab — поле · Пробел/←→ — Claude/Codex, вход: браузер/код · Enter — создать и открыть окно входа · Esc — отмена",
         Mode::NewBot { .. } => "Tab — поле · Пробел/←→ — профиль, агент, аккаунт · Enter — создать · Esc — отмена",
         Mode::Search(_) => "печатай — список сужается · Enter — оставить фильтр · Esc — сбросить",
         Mode::Rename(_) => "Enter — сохранить название (пусто — вернуть имя) · Esc — отмена",
@@ -1257,22 +1267,32 @@ fn draw(f: &mut Frame, app: &App) {
         }
         Mode::Profiles { sel, confirm, acc } => draw_profiles(f, app, *sel, *confirm, *acc, title),
         Mode::ProfileForm(pf) => draw_pform(f, app, pf, title),
-        Mode::AddAccount { profile, field, name, codex, .. } => {
-            let area = centered(f.area(), 70, 10);
+        Mode::AddAccount { profile, field, name, codex, device, .. } => {
+            let area = centered(f.area(), 70, if *codex { 11 } else { 10 });
             f.render_widget(Clear, area);
             let b = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(app.profile_color(profile)))
                 .title(Span::styled(format!(" новый аккаунт · профиль {profile} "), title));
             let (agent, ac) = if *codex { ("Codex", "cyan") } else { ("Claude", "accent2") };
             let label = |i: usize, k: &str| Span::styled(format!(" {:>8}  ", k), Style::new().fg(if i == *field { app.col("accent") } else { app.col("muted") }));
-            let l = vec![
+            let mut l = vec![
                 Line::raw(""),
                 Line::from(vec![label(0, "имя"), Span::raw(format!("{name}{}", if *field == 0 { "▏" } else { "" }))]),
                 Line::from(vec![label(1, "агент"), Span::styled(format!(" {agent} "), Style::new().fg(app.col("bg")).bg(app.col(ac)).add_modifier(Modifier::BOLD))]),
+            ];
+            if *codex {
+                let way = if *device { "код на другом устройстве" } else { "ссылка в браузере" };
+                l.push(Line::from(vec![label(2, "вход"), Span::raw(way)]));
+            }
+            l.extend([
                 Line::raw(""),
                 Line::styled(" Папка ~/.local/share/nest/accounts/<имя> (700), хуки nest в ней.", Style::new().fg(app.col("muted"))),
                 Line::styled(" Потом откроется окно агента в этой папке — войди сам", Style::new().fg(app.col("muted"))),
-                Line::styled(if *codex { " (codex login)." } else { " (Claude спросит тему и предложит войти; потом /exit)." }, Style::new().fg(app.col("muted"))),
-            ];
+                Line::styled(match (*codex, *device) {
+                    (true, true) => " (codex login --device-auth).",
+                    (true, false) => " (codex login).",
+                    _ => " (Claude спросит тему и предложит войти; потом /exit).",
+                }, Style::new().fg(app.col("muted"))),
+            ]);
             f.render_widget(Paragraph::new(l).block(b), area);
         }
         Mode::Help => draw_help(f, app, title),
@@ -1497,7 +1517,7 @@ fn draw_pform(f: &mut Frame, app: &App, pf: &PForm, title: Style) {
 
 /// `?` — все клавиши экрана.
 fn draw_help(f: &mut Frame, app: &App, title: Style) {
-    const KEYS: [(&str, &str); 34] = [
+    const KEYS: [(&str, &str); 35] = [
         ("Enter", "открыть пространство в окне (спящее — поднять)"),
         ("↑↓ / j k", "выбор"),
         ("n", "новое пространство"),
@@ -1516,6 +1536,7 @@ fn draw_help(f: &mut Frame, app: &App, title: Style) {
         ("u", "профили: список, n новый, Enter изменить,"),
         ("", "a аккаунт (окно входа), x удалить пустой,"),
         ("", "←→ аккаунт: почта, вход, лимиты; l войти заново,"),
+        ("", "  Codex: l — браузер, L — код на другом устройстве,"),
         ("", "r правила профиля, g общие правила (всем агентам),"),
         ("", "m MCP профиля: аккаунты, боты, проекты (только имена)"),
         ("?", "эта подсказка"),

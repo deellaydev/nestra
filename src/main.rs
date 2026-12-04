@@ -95,7 +95,8 @@ fn main() {
         },
         ["account", "list"] | ["accounts"] => { account_list(); 0 }
         ["account", "add", name, rest @ ..] => account_add(name, rest),
-        ["account", "login", name] => account_login(name),
+        ["account", "login", name] => account_login(name, false),
+        ["account", "login", name, "--device"] | ["account", "login", "--device", name] => account_login(name, true),
         ["account", "use", ws_name, acc] => match ws::switch_account(ws_name, acc) {
             Ok(m) => { println!("{m}"); hook::bar_refresh(); 0 }
             Err(e) => { eprintln!("nest: {e}"); 1 }
@@ -203,8 +204,9 @@ fn help() {
                                           плагины Claude для всех аккаунтов (claude plugin install в каждом)
   nest profile rm <имя>                   удалить пустой профиль (папки на диске остаются)
   (всё это и в экране nest: u — профили)
-  nest account add <имя> [--agent codex] [--profile П]   папка аккаунта + хуки, затем вход
-  nest account login <имя>                войти заново (агент в папке аккаунта; Claude — /login)
+  nest account add <имя> [--agent codex] [--profile П] [--device]   папка аккаунта + хуки, затем вход
+  nest account login <имя> [--device]     войти заново (агент в папке аккаунта; Claude — /login;
+                                          --device — Codex по коду на другом устройстве: codex login --device-auth)
   nest account list                       почта, тариф, вход (срок токена), лимиты 5ч/неделя
   nest account use <пространство> <аккаунт>
                                           сменить аккаунт (тот же профиль и агент): агент
@@ -624,10 +626,13 @@ fn account_list() {
     }
 }
 
-/// nest account add <имя> [--agent codex] [--profile П]: папка аккаунта, хуки и строка статуса в ней,
+/// nest account add <имя> [--agent codex] [--profile П] [--device]: папка аккаунта, хуки и строка статуса в ней,
 /// потом вход — агент запускается прямо здесь, в папке аккаунта (логин и пароль вводит владелец).
 fn account_add(name: &str, rest: &[&str]) -> i32 {
-    let o = Opts::parse(rest);
+    // --device — способ входа, не папка: Opts иначе принял бы его за dir
+    let device = rest.contains(&"--device");
+    let rest: Vec<&str> = rest.iter().copied().filter(|a| *a != "--device").collect();
+    let o = Opts::parse(&rest);
     let kind = agents::Kind::parse(&o.agent);
     let acc = match profile::add_account(name, &kind, &o.profile) {
         Ok(a) => a,
@@ -635,14 +640,30 @@ fn account_add(name: &str, rest: &[&str]) -> i32 {
     };
     setup_account(&acc, false);
     println!("аккаунт «{name}» ({}) профиля «{}»: {}", kind.title(), acc.profile, acc.config_dir().display());
-    account_login(name)
+    account_login(name, device)
 }
 
-fn account_login(name: &str) -> i32 {
+/// Аргументы входа: Codex — `codex login` (ссылка в браузере) или `codex login --device-auth`
+/// (код вводится на другом устройстве); Claude — сам агент, /login предлагает способы сам (device не влияет).
+fn login_cmd(agent: &str, device: bool) -> (&'static str, &'static [&'static str]) {
+    match (agent, device) {
+        ("codex", true) => ("codex", &["login", "--device-auth"]),
+        ("codex", false) => ("codex", &["login"]),
+        _ => ("claude", &[]),
+    }
+}
+
+fn account_login(name: &str, device: bool) -> i32 {
     let Some(acc) = profile::account(name) else { eprintln!("nest: нет аккаунта «{name}»"); return 1; };
-    let (bin, args): (&str, &[&str]) = if acc.agent == "codex" { ("codex", &["login"]) } else { ("claude", &[]) };
+    let (bin, args) = login_cmd(&acc.agent, device);
+    if std::env::var_os("NEST_LOGIN_DRY").is_some() {
+        // проверка разбора без настоящего входа
+        println!("{bin} {}", args.join(" "));
+        return 0;
+    }
     if acc.agent == "codex" {
-        println!("вход: codex login в папке аккаунта «{name}»");
+        println!("вход: {bin} {} в папке аккаунта «{name}»{}", args.join(" "),
+                 if device { " — открой показанную ссылку на другом устройстве и введи код" } else { "" });
     } else if accinfo::get(&acc).logged {
         println!("вход заново: Claude в папке аккаунта «{name}» — набери /login, войди, потом /exit");
     } else {
