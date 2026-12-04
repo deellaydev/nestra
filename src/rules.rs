@@ -19,7 +19,7 @@ use std::path::PathBuf;
 const BEGIN: &str = "<!-- nest:rules begin";
 const END: &str = "<!-- nest:rules end -->";
 
-fn conf_dir() -> PathBuf {
+pub fn conf_dir() -> PathBuf {
     std::env::var("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|_| home().join(".config")).join("nest")
 }
 

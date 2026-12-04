@@ -19,6 +19,7 @@ mod profile;
 mod reg;
 mod review;
 mod rules;
+mod skills;
 mod side;
 mod state;
 mod tmux;
@@ -54,6 +55,8 @@ fn main() {
         ["ls"] => { ls(); 0 }
         ["rules", rest @ ..] => rules::cli(rest),
         ["mcp", rest @ ..] => mcp::cli(rest),
+        ["skills", rest @ ..] => skills::cli(rest),
+        ["plugins", rest @ ..] => skills::plugins_cli(rest),
         ["side", rest @ ..] => side::cli(rest),
         ["setup"] => setup(false),
         ["setup", "--remove"] => setup(true),
@@ -184,6 +187,14 @@ fn help() {
   nest rules [--profile П]                правила агентов: общие (все профили) или профиля — в $EDITOR,
                                           потом собрать в CLAUDE.md / AGENTS.md каждого аккаунта
   nest rules show [--profile П]           что получат агенты профиля;  nest rules sync — только собрать
+  nest skills                             скиллы Claude для всех аккаунтов: общие и профилей, что где подключено
+  nest skills add <git-url|owner/repo> <путь-в-репо|имя> [--profile П] [--ref ветка] [-y]
+                                          клон в ~/.cache/nest, ПРОВЕРКА (скрипты, сеть, пакеты, хуки) и вопрос,
+                                          копия в ~/.config/nest/skills[-П]/<имя> (+ <имя>.source), ссылки в аккаунты
+  nest skills update [имя] [--profile П]  свежий коммит: что изменилось + проверка, потом вопрос
+  nest skills rm <имя> [--profile П]      убрать;  nest skills check <папка> — только проверка;  sync — ссылки
+  nest plugins [add|rm <плагин@маркетплейс> [--source owner/repo] [--profile П] | sync]
+                                          плагины Claude для всех аккаунтов (claude plugin install в каждом)
   nest profile rm <имя>                   удалить пустой профиль (папки на диске остаются)
   (всё это и в экране nest: u — профили)
   nest account add <имя> [--agent codex] [--profile П]   папка аккаунта + хуки, затем вход
@@ -454,6 +465,9 @@ fn setup_account(acc: &profile::Account, remove: bool) -> i32 {
         Ok(false) => {}
         Err(e) => eprintln!("nest: {e}"),
     }
+    // общие скиллы (ссылки в <аккаунт>/skills) и плагины Claude; --remove убирает то, что ставил nest
+    skills::sync_print(acc, remove);
+    for n in skills::sync_plugins(acc, remove) { println!("{n}"); }
     // общая история профиля (у стандартных аккаунтов ничего не делает)
     if !remove {
         match profile::share_history(acc) {
