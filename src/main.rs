@@ -6,10 +6,12 @@
 //   nest setup [--remove]        — подключить/убрать хуки в settings.json каждого аккаунта
 //   nest hook                    — вызывается Claude Code (не вручную)
 //   nest profile … · nest account …  — профили и аккаунты (profile.rs)
+//   nest docker [--profile П]    — Docker профилей: демон, контейнеры, память (docker.rs)
 //   nest bar                     — строка для polybar
 mod accinfo;
 mod agents;
 mod bots;
+mod docker;
 mod inbox;
 mod limits;
 mod mcp;
@@ -59,6 +61,7 @@ fn main() {
         ["rules", rest @ ..] => rules::cli(rest),
         ["mcp", rest @ ..] => mcp::cli(rest),
         ["skills", rest @ ..] => skills::cli(rest),
+        ["docker", rest @ ..] => docker::cli(rest),
         ["plugins", rest @ ..] => skills::plugins_cli(rest),
         ["side", rest @ ..] => side::cli(rest),
         ["setup"] => setup(false),
@@ -187,11 +190,16 @@ fn help() {
                                           (пусто — <папка профиля>/.ssh/config, если есть; не у deellay)
                          [--remotes «gitlab.com:deellaydev/*, github.com:me/*»]  куда можно пушить
                                           (pre-push откажет в чужой; пусто — без ограничений)
+                         [--docker-mem 6G]  лимит памяти Docker профиля (dockerd + контейнеры;
+                                          по умолчанию 4G/5G, вернуть — default)
   nest profile set <имя> …                те же ключи — поменять (git профиля: GIT_CONFIG_GLOBAL у
                                           агентов nest, includeIf по папке проектов в ~/.gitconfig)
   nest profile glab <имя> [хост]          вход glab профиля (свой токен: GLAB_CONFIG_DIR у агентов профиля);
                                           хост — по умолчанию из «пуш только в»
-  nest profile env <имя> [--account А]    окружение агентов профиля (PATH с ssh профиля, GIT_CONFIG_GLOBAL)
+  nest profile env <имя> [--account А]    окружение агентов профиля (PATH с ssh профиля, GIT_CONFIG_GLOBAL,
+                                          DOCKER_HOST — свой rootless Docker у каждого профиля)
+  nest docker [--profile П]               Docker профилей: работает/спит, контейнеры (состояние, код выхода,
+                                          время, порты, compose-проект, память, CPU), всего против лимита
   nest rules [--profile П]                правила агентов: общие (все профили) или профиля — в $EDITOR,
                                           потом собрать в CLAUDE.md / AGENTS.md каждого аккаунта
   nest rules show [--profile П]           что получат агенты профиля;  nest rules sync — только собрать
@@ -203,7 +211,7 @@ fn help() {
   nest skills rm <имя> [--profile П]      убрать;  nest skills check <папка> — только проверка;  sync — ссылки
   nest plugins [add|rm <плагин@маркетплейс> [--source owner/repo] [--profile П] | sync]
                                           плагины Claude для всех аккаунтов (claude plugin install в каждом)
-  nest profile rm <имя>                   удалить пустой профиль (папки на диске остаются)
+  nest profile rm <имя>                   удалить пустой профиль (папки и данные Docker на диске остаются)
   (всё это и в экране nest: u — профили)
   nest account add <имя> [--agent codex] [--profile П] [--device]   папка аккаунта + хуки, затем вход
   nest account login <имя> [--device]     войти заново (агент в папке аккаунта; Claude — /login;
@@ -474,6 +482,15 @@ fn setup(remove: bool) -> i32 {
     for acc in profile::accounts() {
         code |= setup_account(&acc, remove);
     }
+    // свой rootless Docker у каждого профиля (сокет-юнит, подсети, лимит); --remove его не трогает
+    if !remove {
+        for p in profile::all() {
+            match docker::enable(&p.name) {
+                Ok(notes) => for n in notes { println!("{n}"); },
+                Err(e) => eprintln!("nest: {e}"),
+            }
+        }
+    }
     code
 }
 
@@ -553,7 +570,9 @@ fn profile_list() {
             (None, false) => format!("{} — файла нет", p.ssh_config),
             (None, true) => "общий (~/.ssh)".into(),
         };
-        println!("{:<12} {:<8} проекты {}  боты {}  {}\n             ssh: {}\n             аккаунты: {}", p.name, p.color, p.projects, p.bots, git, ssh,
+        let mem = docker::mem_of(&p.name);
+        println!("{:<12} {:<8} проекты {}  боты {}  {}\n             ssh: {}\n             docker: {} · лимит {}\n             аккаунты: {}", p.name, p.color, p.projects, p.bots, git, ssh,
+                 util::tilde(&docker::sock(&p.name)), if mem.is_empty() { "по умолчанию".into() } else { mem },
                  if mine.is_empty() { "—".into() } else { mine.join(", ") });
     }
 }
@@ -588,6 +607,7 @@ fn profile_set(name: &str, rest: &[&str], create: bool) -> i32 {
     if create {
         p.color = profile::next_color();
     }
+    let mut docker_mem: Option<String> = None;
     let mut i = 0;
     while i + 1 < rest.len() {
         let v = rest[i + 1].to_string();
@@ -600,6 +620,14 @@ fn profile_set(name: &str, rest: &[&str], create: bool) -> i32 {
             "--ssh-key" => p.ssh_key = v,
             "--ssh-config" => p.ssh_config = v,
             "--remotes" => p.remotes = profile::parse_remotes(&v),
+            "--docker-mem" => {
+                let v = if v == "-" || v == "default" { String::new() } else { v };
+                if !v.is_empty() && docker::parse_mem(&v).is_none() {
+                    eprintln!("nest: --docker-mem: например 6G или 1500M (не меньше 256M); вернуть общий — default");
+                    return 2;
+                }
+                docker_mem = Some(v);
+            }
             k => { eprintln!("nest: не знаю ключ {k}"); return 2; }
         }
         i += 2;
@@ -612,6 +640,16 @@ fn profile_set(name: &str, rest: &[&str], create: bool) -> i32 {
         Ok(warn) => {
             for w in warn { println!("внимание: {w}"); }
             println!("профиль «{name}»: проекты {}, боты {}", p.projects, p.bots);
+            if let Some(m) = docker_mem {
+                let r = profile::set_field(name, "docker_mem", &m).and_then(|_| docker::apply_mem(name));
+                match r {
+                    Ok(_) => println!("Docker: лимит памяти {} (dockerd и все контейнеры профиля)", if m.is_empty() { "по умолчанию (4G/5G)".into() } else { m }),
+                    Err(e) => { eprintln!("nest: {e}"); return 1; }
+                }
+            }
+            if create {
+                println!("Docker профиля: DOCKER_HOST=unix://{} (свой rootless dockerd, поднимется при первой команде)", docker::sock(name).display());
+            }
             if create && profile::accounts().iter().all(|a| a.profile != name) {
                 println!("аккаунта у него пока нет: nest account add {name}-claude --profile {name}");
             }
