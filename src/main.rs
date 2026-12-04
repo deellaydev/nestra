@@ -26,6 +26,7 @@ mod profile;
 mod reg;
 mod review;
 mod rules;
+mod settings;
 mod skills;
 mod side;
 mod state;
@@ -65,6 +66,7 @@ fn main() {
         ["mcp", rest @ ..] => mcp::cli(rest),
         ["atlas", rest @ ..] => atlas::cli(rest),
         ["skills", rest @ ..] => skills::cli(rest),
+        ["settings", rest @ ..] => settings::cli(rest),
         ["docker", rest @ ..] => docker::cli(rest),
         ["plugins", rest @ ..] => skills::plugins_cli(rest),
         ["side", rest @ ..] => side::cli(rest),
@@ -524,6 +526,8 @@ fn setup_account(acc: &profile::Account, remove: bool) -> i32 {
     for n in skills::sync_plugins(acc, remove) { println!("{n}"); }
     // общие MCP-серверы (mcpServers в .claude.json / блок в config.toml); --remove убирает поставленное nest
     mcpsync::sync_print(acc, remove);
+    // общие настройки Claude (фрагменты → settings.json аккаунта); --remove убирает поставленное nest
+    settings::sync_print(acc, remove);
     // общая история профиля (у стандартных аккаунтов ничего не делает)
     if !remove {
         match profile::share_history(acc) {

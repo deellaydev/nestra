@@ -237,7 +237,7 @@ fn save_record(acc: &Account, rec: &Map<String, Value>) {
 }
 
 /// Записать файл атомарно: временный рядом (с правами mode) → rename.
-fn write_atomic(path: &Path, text: &str, mode: u32) -> Result<(), String> {
+pub fn write_atomic(path: &Path, text: &str, mode: u32) -> Result<(), String> {
     let tmp = path.with_extension("nest-tmp");
     fs::OpenOptions::new().write(true).create(true).truncate(true).mode(mode).open(&tmp)
         .and_then(|mut f| f.write_all(text.as_bytes()))
@@ -246,7 +246,7 @@ fn write_atomic(path: &Path, text: &str, mode: u32) -> Result<(), String> {
     fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", tilde(path)))
 }
 
-fn mtime(p: &Path) -> Option<std::time::SystemTime> {
+pub fn mtime(p: &Path) -> Option<std::time::SystemTime> {
     fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
@@ -459,7 +459,7 @@ fn sync_all() {
 // ───────────────────────── проверка ─────────────────────────
 
 /// Похоже на секрет прямо в аргументах? (длинная строка без пробелов из букв-цифр, или --token=…)
-fn secretish(a: &str) -> bool {
+pub fn secretish(a: &str) -> bool {
     let l = a.to_lowercase();
     let flag = ["token", "secret", "password", "passwd", "api-key", "apikey", "api_key", "bearer"].iter().any(|k| l.contains(k));
     (flag && a.contains('=')) || (a.len() >= 24 && !a.contains('/') && !a.contains(' ') && a.chars().filter(|c| c.is_ascii_digit()).count() >= 4
