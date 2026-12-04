@@ -144,7 +144,7 @@ pub fn calendar(when: &str) -> Result<String, String> {
     if ok { Ok(spec) } else { Err(format!("не понял время «{when}» (пример: «будни 09:00», «ежедневно 21:00», «каждый час»)")) }
 }
 
-fn units_dir() -> PathBuf {
+pub fn units_dir() -> PathBuf {
     home().join(".config/systemd/user")
 }
 
@@ -220,6 +220,35 @@ pub fn off(bot: &str, n: u32) -> Result<(), String> {
 /// Запуск без окна (таймер или `nest run <бот> <n|"задача">`): агент в папке бота, ответ —
 /// в журнал и, если есть что сказать, в «Нужно тебе» с уведомлением.
 pub fn run(bot: &str, job: &str) -> Result<(), String> {
+    // итог запуска задачи по номеру — в jobs/<n>.last (панель бота: ✓ тихо / ◐ ответ / ✗ упал)
+    let n = job.parse::<u32>().ok();
+    if let Some(n) = n { set_last(bot, n, "run", ""); }
+    let r = run_job(bot, job);
+    if let Some(n) = n {
+        match &r {
+            Ok((st, answer)) => set_last(bot, n, st, answer),
+            Err(e) => set_last(bot, n, "fail", e),
+        }
+    }
+    r.map(|_| ())
+}
+
+/// Итог последнего запуска задачи n: (когда, quiet|answer|fail|run, ответ).
+pub fn last(bot: &str, n: u32) -> Option<(u64, String, String)> {
+    let w = reg::load(bot)?;
+    let v: Value = serde_json::from_str(&fs::read_to_string(PathBuf::from(&w.dir).join("jobs").join(format!("{n}.last"))).ok()?).ok()?;
+    let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    Some((v.get("ts").and_then(Value::as_u64).unwrap_or(0), s("status"), s("answer")))
+}
+
+fn set_last(bot: &str, n: u32, status: &str, answer: &str) {
+    let Some(w) = reg::load(bot) else { return };
+    let p = PathBuf::from(&w.dir).join("jobs").join(format!("{n}.last")); // в .gitignore бота
+    let _ = fs::write(p, json!({ "ts": now(), "status": status, "answer": answer }).to_string());
+}
+
+/// Сам запуск: Ok((quiet|answer|fail, ответ)).
+fn run_job(bot: &str, job: &str) -> Result<(&'static str, String), String> {
     let w = reg::load(bot).filter(|w| w.bot).ok_or(format!("бота «{bot}» нет"))?;
     let task = match job.parse::<u32>() {
         Ok(n) => jobs(bot).into_iter().find(|(i, _, _)| *i == n).map(|(_, _, t)| t).ok_or(format!("задачи {n} нет"))?,
@@ -259,12 +288,14 @@ pub fn run(bot: &str, job: &str) -> Result<(), String> {
     git(&PathBuf::from(&w.dir), &["add", "-A"]);
     git(&PathBuf::from(&w.dir), &["commit", "-qm", &format!("плановый запуск: {}", clip(&task, 50))]);
     // «Нужно тебе» — только если есть что сказать
-    if !answer.is_empty() && !answer.contains("[тихо]") {
+    let quiet = answer.is_empty() || answer.contains("[тихо]");
+    if !quiet {
         crate::inbox::add(bot, &task, &answer);
         fire("notify-send", &["-a", "nest", "-i", "mail-unread", &format!("{bot}: {}", clip(&task, 40)), &clip(&answer, 200)]);
         crate::hook::bar_refresh();
     }
-    Ok(())
+    let st = if !out.status.success() { "fail" } else if quiet { "quiet" } else { "answer" };
+    Ok((st, answer))
 }
 
 /// Аккаунт для планового запуска бота: свой (с входом и не исчерпанный) → лучший по остатку лимита

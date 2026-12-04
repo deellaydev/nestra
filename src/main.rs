@@ -13,6 +13,8 @@ mod bots;
 mod inbox;
 mod limits;
 mod mcp;
+mod nav;
+mod gitinfo;
 mod history;
 mod hook;
 mod profile;
@@ -126,6 +128,10 @@ fn main() {
             for (n, spec, task) in j { println!("{n}. {spec} — {task}"); }
             0
         }
+        ["bot", "last", bot, n] => match n.parse::<u32>() {
+            Ok(n) => { print!("{}", side::job_report(bot, n)); 0 }
+            Err(_) => { eprintln!("nest: номер задачи — число"); 2 }
+        },
         ["bot", "off", bot, n] => match n.parse().map_err(|_| "номер задачи — число".to_string()).and_then(|n| bots::off(bot, n)) {
             Ok(()) => { println!("задача {n} бота «{bot}» убрана"); 0 }
             Err(e) => { eprintln!("nest: {e}"); 1 }
@@ -217,10 +223,14 @@ fn help() {
                                           новый бот; в первом разговоре он спросит, чем заниматься
   nest bot every <бот> «когда» <задача>   по расписанию: «будни 09:00», «ежедневно 21:00», «каждый час»
   nest bot jobs <бот> · nest bot off <бот> <номер> · nest bot list
+  nest bot last <бот> <номер>              итог последнего запуска задачи (тихо / ответ / упал) и ответ
   nest run <бот> <номер|задача>            запустить сейчас без окна (ответ — в журнал и «Нужно тебе»)
   nest inbox                               сообщения ботов («Нужно тебе»)
-  nest side on|off|toggle <бот>            панель воркеров справа в окне бота (по умолчанию включена;
-                                          в окне — Ctrl+B S; уже 100 колонок — без панели)
+  nest side on|off|toggle [--left|--right] <бот>
+                                          панели в окне бота (без флага — обе): слева боты и агенты
+                                          профиля, справа воркеры, джобы и аккаунт бота. В окне —
+                                          Ctrl+B B (левая), Ctrl+B S (правая), q в панели; Ctrl+B ←→ —
+                                          между панелями. Узкое окно: <150 колонок — без левой, <100 — без обеих
 
 MCP (подключают сами агенты: claude mcp add -s project|user, у Codex — config.toml):
   nest mcp [--profile П]                   у кого какие MCP: аккаунты (user), боты и проекты
