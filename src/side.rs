@@ -18,8 +18,9 @@
 // раза в 60 с. Агентов, сети и tmux на каждом шаге не зовёт.
 use crate::reg::{self, Ws};
 use crate::state::{self, St};
+use crate::style;
 use crate::tmux;
-use crate::util::{age, clip, now, stamp, Colors};
+use crate::util::{age, now, stamp, Colors};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind};
 use ratatui::crossterm::execute;
 use ratatui::layout::Rect;
@@ -208,27 +209,32 @@ pub struct Status {
     pub color: &'static str,
     pub since: u64,
     pub line: String,
+    pub msg: String,  // вопрос / ответ агента целиком (у выбранного — с переносом)
+    pub task: String, // задача целиком
 }
 
 pub fn status(x: &Ws, agents: &[state::Agent], live: &[String]) -> Status {
     let a = agents.iter().find(|a| a.ws.as_deref() == Some(x.name.as_str()));
     let task = a.map(|a| a.task.clone()).filter(|t| !t.is_empty()).unwrap_or_else(|| x.task.clone());
     let first = |s: &str| s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
-    let st = |rank, icon, label, color, since, line| Status { rank, icon, label, color, since, line };
+    let msg = a.filter(|a| matches!(a.state, St::Waiting | St::Done)).map(|a| a.msg.trim().to_string()).unwrap_or_default();
+    let full = task.trim().to_string();
+    let st = |rank, mk: style::Mark, since, line| Status { rank, icon: mk.icon, label: mk.label, color: mk.color, since, line,
+                                                          msg: msg.clone(), task: full.clone() };
     match a {
         Some(a) => match a.state {
-            St::Waiting => st(0, "●", "ждёт тебя", "red", a.since, first(&a.msg)),
-            St::Working => st(1, "◐", "работает", "yellow", a.since, first(&task)),
-            St::Done => st(2, "✓", "готово", "green", a.since, first(if a.msg.is_empty() { &task } else { &a.msg })),
-            St::Idle => st(3, "○", "свободен", "muted", a.since, first(&task)),
+            St::Waiting => st(0, style::WAITING, a.since, first(&a.msg)),
+            St::Working => st(1, style::WORKING, a.since, first(&task)),
+            St::Done => st(2, style::DONE, a.since, first(if a.msg.is_empty() { &task } else { &a.msg })),
+            St::Idle => st(3, style::IDLE, a.since, first(&task)),
         },
         None => {
             let ev = crate::watch::last_event(&x.name);
             let (ts, what) = ev.unwrap_or((x.touched.max(x.created), String::new()));
-            if what.starts_with("упал") { st(0, "✗", "упал", "red", ts, first(&task)) }
-            else if live.iter().any(|l| l == &x.name) && what.starts_with("закрылся") { st(4, "■", "закрылся", "muted", ts, first(&task)) }
-            else if live.iter().any(|l| l == &x.name) { st(4, "…", "запуск", "muted", x.touched.max(x.created), first(&task)) }
-            else { st(5, "☾", "спит", "muted", ts, first(&task)) }
+            if what.starts_with("упал") { st(0, style::CRASHED, ts, first(&task)) }
+            else if live.iter().any(|l| l == &x.name) && what.starts_with("закрылся") { st(4, style::CLOSED, ts, first(&task)) }
+            else if live.iter().any(|l| l == &x.name) { st(4, style::START, x.touched.max(x.created), first(&task)) }
+            else { st(5, style::SLEEP, ts, first(&task)) }
         }
     }
 }
@@ -253,18 +259,7 @@ pub fn back(bot: &str) {
 }
 
 pub fn col(c: &Colors, k: &str) -> Color {
-    let (r, g, b) = c.rgb(k);
-    Color::Rgb(r, g, b)
-}
-
-/// Строка-заголовок раздела: « ── воркеры · 3 ───».
-pub fn section(c: &Colors, title: &str, w: usize) -> Line<'static> {
-    let t = format!(" {title} ");
-    let rest = w.saturating_sub(t.chars().count() + 1);
-    Line::from(vec![
-        Span::styled(t, Style::new().fg(col(c, "accent")).add_modifier(Modifier::BOLD)),
-        Span::styled("─".repeat(rest), Style::new().fg(col(c, "surface"))),
-    ])
+    style::col(c, k)
 }
 
 /// Окно списка: с какой строки показывать, чтобы выбранный пункт (строки from..to) был виден.
@@ -613,132 +608,147 @@ fn mr_spans(m: &crate::gitinfo::Mr, app: &App, bg: Style) -> Vec<Span<'static>> 
 fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
     let w = area.width as usize;
-    let muted = Style::new().fg(app.col("muted"));
+    let c = &app.c;
+    let muted = style::muted(c);
     app.hits.clear();
     let d = &app.data;
     if d.missing {
         f.render_widget(Paragraph::new(Line::styled(format!(" бота «{}» нет в nest", app.bot), muted)), area);
         return;
     }
-    // низ: аккаунт, лимиты, MCP, подсказка
-    let mut foot: Vec<Line> = Vec::new();
-    foot.push(section(&app.c, if d.account.is_empty() { "аккаунт" } else { &d.account }, w));
+    // низ: аккаунт, лимиты, MCP, Docker, подсказка
+    let lab = |t: &str| Span::styled(format!(" {t:<7}"), muted);
+    let mut foot: Vec<Line> = vec![style::section(c, "аккаунт", vec![], w)];
+    if !d.account.is_empty() {
+        foot.push(Line::from(vec![Span::raw(" "), Span::styled(style::cut(&d.account, w.saturating_sub(2)), Style::new().add_modifier(Modifier::BOLD))]));
+    }
     if !d.login.0.is_empty() {
-        let c = match d.login.1 { "ok" => "green", "warn" => "yellow", _ => "red" };
-        foot.push(Line::styled(format!(" {}", clip(&d.login.0, w.saturating_sub(1))), Style::new().fg(app.col(c))));
+        let k = match d.login.1 { "ok" => "green", "warn" => "yellow", _ => "red" };
+        foot.push(Line::from(vec![lab("вход"), Span::styled(style::cut(d.login.0.trim_start_matches("вход · "), w.saturating_sub(9)), style::fg(c, k))]));
     }
     if d.limits.is_empty() && !d.account.is_empty() {
-        foot.push(Line::styled(" лимиты: ещё не видел", muted));
+        foot.push(Line::from(vec![lab("лимиты"), Span::styled("ещё не видел", muted)]));
     }
     for l in &d.limits {
         let reset = l.resets != 0 && l.resets <= now();
         let used = if reset { 0.0 } else { l.used };
-        let c = if used >= 85.0 { "red" } else if used >= 60.0 { "yellow" } else { "green" };
-        let name = if l.name.starts_with('5') { "5ч" } else if l.name.starts_with("нед") { "нед" } else { &l.name };
+        let k = if used >= 85.0 { "red" } else if used >= 60.0 { "yellow" } else { "green" };
+        let name = if l.name.starts_with('5') { "5ч" } else if l.name.starts_with("нед") { "неделя" } else { &l.name };
         let n = 8usize;
         let fill = ((used / 100.0 * n as f64).round() as usize).min(n);
-        let when = if reset { "сброшен".to_string() } else if l.resets > 0 { format!("↻{}", stamp(l.resets)) } else { String::new() };
-        foot.push(Line::from(vec![
-            Span::styled(format!(" {name:<4}"), muted),
-            Span::styled("▰".repeat(fill), Style::new().fg(app.col(c))),
-            Span::styled("▱".repeat(n - fill), muted),
-            Span::styled(format!(" {:>3.0}% ", used), Style::new().fg(app.col(c))),
-            Span::styled(clip(&when, w.saturating_sub(19)), muted),
-        ]));
+        let when = if reset { "сброшен".to_string() } else if l.resets > 0 { format!("↻ {}", stamp(l.resets)) } else { String::new() };
+        // узко — сначала уходит время сброса
+        let right = if w >= 9 + n + 5 + when.chars().count() + 2 { vec![Span::styled(format!("{when} "), muted)] } else { vec![] };
+        foot.push(style::spread(vec![
+            lab(name),
+            Span::styled("▰".repeat(fill), style::fg(c, k)),
+            Span::styled("▱".repeat(n - fill), style::border(c)),
+            Span::styled(format!(" {:>3.0}%", used), style::fg(c, k)),
+        ], right, w, Style::new()));
     }
     let mcp = if d.mcp.is_empty() { "нет".to_string() } else { d.mcp.join(", ") };
-    foot.push(Line::from(vec![Span::styled(" MCP ", muted), Span::raw(clip(&mcp, w.saturating_sub(6)))]));
+    foot.push(Line::from(vec![lab("MCP"), Span::styled(style::cut(&mcp, w.saturating_sub(9)), if d.mcp.is_empty() { muted } else { Style::new() })]));
     if !d.docker.0.is_empty() {
         let st = if d.docker.1 { Style::new() } else { muted };
-        foot.push(Line::from(vec![Span::styled(" Docker ", muted), Span::styled(clip(&d.docker.0, w.saturating_sub(9)), st)]));
+        foot.push(Line::from(vec![lab("Docker"), Span::styled(style::cut(&d.docker.0, w.saturating_sub(9)), st)]));
     }
     let has_mr = d.items.get(app.sel).map(|it| it.mr.is_some()).unwrap_or(false);
     let hint = if app.job(app.sel).is_some() { "Enter ответ · r запустить · q убрать" }
-               else if has_mr { "Enter открыть · o MR · q убрать" } else { "Enter/клик открыть · q убрать" };
-    foot.push(Line::styled(format!(" {}", clip(hint, w.saturating_sub(1))), muted));
+               else if has_mr { "Enter открыть · o MR · q убрать" } else { "Enter открыть · q убрать" };
+    foot.push(Line::styled("─".repeat(w), style::border(c)));
+    foot.push(style::hints(c, "", hint, w));
 
     // список: (строка, пункт) — воркеры, потом джобы
-    let mut body: Vec<(Line, Option<usize>)> = Vec::new();
-    let busy = d.items.iter().filter(|i| i.st.label == "работает").count();
-    let wait = d.items.iter().filter(|i| i.st.label == "ждёт тебя" || i.st.label == "упал").count();
-    let mut head = vec![Span::styled(format!(" ⑂ воркеры · {}", d.items.len()), Style::new().fg(app.col("accent")).add_modifier(Modifier::BOLD))];
-    if wait > 0 { head.push(Span::styled(format!("  ●{wait}"), Style::new().fg(app.col("red")))); }
-    if busy > 0 { head.push(Span::styled(format!("  ◐{busy}"), Style::new().fg(app.col("yellow")))); }
-    body.push((Line::from(head), None));
+    let mut body: Vec<(Line, Option<usize>)> = vec![(Line::raw(""), None)];
+    let cnt = |lab: &str| d.items.iter().filter(|i| i.st.label == lab).count();
+    let sum = style::counts(c, &[(style::WAITING, cnt(style::WAITING.label) + cnt(style::CRASHED.label)),
+                                 (style::WORKING, cnt(style::WORKING.label)), (style::DONE, cnt(style::DONE.label))]);
+    let right = if sum.is_empty() { vec![Span::styled(d.items.len().to_string(), muted)] } else { sum };
+    body.push((style::section(c, "воркеры", right, w), None));
+    body.push((Line::raw(""), None));
     if d.items.is_empty() {
         body.push((Line::styled(" пока нет — бот заводит их", muted), None));
         body.push((Line::styled(" командой nest new <имя> -- задача", muted), None));
     }
-    let row = |on: bool, icon: &str, color: &str, name: &str, tail: String, app: &App| -> Line<'static> {
-        let bg = if on { Style::new().bg(app.col("surface")) } else { Style::new() };
-        let c = Style::new().fg(app.col(color));
-        let name_w = w.saturating_sub(tail.chars().count() + 4);
-        let name = clip(name, name_w);
-        // хвост (статус и время / следующий запуск) — по правому краю
-        let gap = w.saturating_sub(3 + name.chars().count() + tail.chars().count());
-        Line::from(vec![
-            Span::styled(if on { "▸" } else { " " }, bg.fg(app.col("accent"))),
-            Span::styled(format!("{icon} "), bg.patch(c)),
-            Span::styled(name, bg.add_modifier(Modifier::BOLD)),
-            Span::styled(" ".repeat(gap), bg),
-            Span::styled(tail, bg.patch(c)),
-        ])
+    // строка раскрытого пункта: черта, отступ, текст с фоном выделения на всю ширину
+    let more = |text: &str, st: Style| -> Vec<Line<'static>> {
+        let bg = style::sel(c, true);
+        style::wrap(text, w.saturating_sub(5)).into_iter().map(|t| {
+            style::spread(vec![style::bar(c, true), Span::styled(format!("   {t}"), bg.patch(st))], vec![], w, bg)
+        }).collect()
     };
     for (i, it) in d.items.iter().enumerate() {
-        // «▸◐ bp-529 работает 1м ⎇ nest/bp-529 !123 ✓»: имя не уже 8, остальное — ветке (обрезается с …)
         let on = i == app.sel;
-        let bg = if on { Style::new().bg(app.col("surface")) } else { Style::new() };
-        let c = Style::new().fg(app.col(it.st.color));
-        let tail = format!(" {} {}", it.st.label, age(it.st.since));
-        let mr = it.mr.as_ref().map(|m| mr_spans(m, app, bg)).unwrap_or_default();
-        let mr_w: usize = mr.iter().map(|s| s.content.chars().count()).sum::<usize>() + if mr.is_empty() { 0 } else { 1 };
-        let tail_w = tail.chars().count();
-        let name_min = it.name.chars().count().min(8);
-        let room = w.saturating_sub(3 + name_min + tail_w + mr_w + 3);
-        let branch = it.branch.as_ref().filter(|_| room >= 4).map(|b| clip(b, room));
-        let br_w = branch.as_ref().map(|b| b.chars().count() + 3).unwrap_or(0);
-        let name = clip(&it.name, w.saturating_sub(3 + tail_w + br_w + mr_w).max(1));
-        let gap = w.saturating_sub(3 + name.chars().count() + tail_w + br_w + mr_w);
-        let mut l = vec![
-            Span::styled(if on { "▸" } else { " " }, bg.fg(app.col("accent"))),
-            Span::styled(format!("{} ", it.st.icon), bg.patch(c)),
-            Span::styled(name, bg.add_modifier(Modifier::BOLD)),
-            Span::styled(" ".repeat(gap), bg),
-            Span::styled(tail, bg.patch(c)),
-        ];
-        if let Some(b) = branch {
-            l.push(Span::styled(" ⎇ ", bg.fg(app.col("muted"))));
-            l.push(Span::styled(b, bg.fg(app.col("cyan"))));
+        let bg = style::sel(c, on);
+        let sc = bg.fg(col(c, it.st.color));
+        let left = vec![style::bar(c, on), Span::styled(format!("{} ", it.st.icon), sc),
+                        Span::styled(it.name.clone(), bg.add_modifier(Modifier::BOLD))];
+        let name_w = style::width(&left);
+        let time = Span::styled(format!("{:>3} ", age(it.st.since)), bg.patch(muted));
+        if on {
+            // выбранный: статус словом; ниже — вопрос/ответ, задача, ветка и MR целиком
+            let word = if w >= name_w + it.st.label.chars().count() + 8 { vec![Span::styled(format!("{}  ", it.st.label), sc)] } else { vec![] };
+            body.push((style::spread(left, [word, vec![time]].concat(), w, bg), Some(i)));
+            if !it.st.msg.is_empty() {
+                let mc = if it.st.label == style::WAITING.label { style::fg(c, "red") } else { Style::new() };
+                for l in more(&it.st.msg, mc) { body.push((l, Some(i))); }
+            }
+            if !it.st.task.is_empty() && it.st.task != it.st.msg {
+                for l in more(&format!("задача: {}", it.st.task), muted) { body.push((l, Some(i))); }
+            }
+            if let Some(b) = &it.branch {
+                let mr = it.mr.as_ref().map(|m| mr_spans(m, app, bg)).unwrap_or_default();
+                let mut r = mr;
+                if !r.is_empty() { r.push(Span::styled(" ", bg)); }
+                body.push((style::spread(vec![style::bar(c, true), Span::styled("   ⎇ ", bg.patch(muted)), Span::styled(b.clone(), bg.fg(col(c, "cyan")))], r, w, bg), Some(i)));
+            }
+        } else {
+            // одна строка: значок, имя, ветка (muted, уходит первой), MR, время
+            let mr = it.mr.as_ref().map(|m| mr_spans(m, app, bg)).unwrap_or_default();
+            let mr_w = style::width(&mr);
+            let mut right = Vec::new();
+            if mr_w > 0 && w >= name_w + mr_w + 6 { right.extend(mr); right.push(Span::raw(" ")); }
+            right.push(time);
+            let mut left = left;
+            let room = w.saturating_sub(name_w + style::width(&right) + 3);
+            if let Some(b) = it.branch.as_ref().filter(|_| room >= 6) {
+                left.push(Span::styled(format!("  {}", style::cut(b, room)), muted));
+            }
+            body.push((style::spread(left, right, w, bg), Some(i)));
         }
-        if !mr.is_empty() {
-            l.push(Span::styled(" ", bg));
-            l.extend(mr);
-        }
-        body.push((Line::from(l), Some(i)));
-        body.push((Line::styled(format!("   {}", clip(&it.st.line, w.saturating_sub(4))), muted), Some(i)));
     }
     body.push((Line::raw(""), None));
-    body.push((section(&app.c, &format!("⏲ джобы · {}", d.jobs.len()), w), None));
+    body.push((Line::raw(""), None));
+    body.push((style::section(c, "джобы", vec![Span::styled(d.jobs.len().to_string(), muted)], w), None));
+    body.push((Line::raw(""), None));
     if d.jobs.is_empty() {
         body.push((Line::styled(" нет — бот ставит их сам:", muted), None));
         body.push((Line::styled(" nest bot every <бот> «когда» …", muted), None));
     }
     for (k, j) in d.jobs.iter().enumerate() {
         let i = d.items.len() + k;
+        let on = i == app.sel;
+        let bg = style::sel(c, on);
         let (icon, word, color) = job_mark(j);
-        let next = app.next.get(&j.n).map(|t| format!(" → {}", stamp(*t))).unwrap_or_else(|| " без таймера".into());
-        body.push((row(i == app.sel, icon, color, &format!("{} {}", j.n, human_spec(&j.spec)), next, app), Some(i)));
-        let when = j.last.as_ref().map(|l| format!(" · {} {}", word, age(l.0))).unwrap_or_else(|| format!(" · {word}"));
-        let room = w.saturating_sub(4 + when.chars().count());
-        body.push((Line::from(vec![Span::styled(format!("   {}", clip(&j.task, room)), muted),
-                                   Span::styled(when, Style::new().fg(app.col(color)))]), Some(i)));
+        let next = app.next.get(&j.n).map(|t| format!("→ {} ", stamp(*t))).unwrap_or_else(|| "без таймера ".into());
+        body.push((style::spread(vec![
+            style::bar(c, on),
+            Span::styled(format!("{icon} "), bg.fg(col(c, color))),
+            Span::styled(format!("{} ", j.n), bg.patch(muted)),
+            Span::styled(human_spec(&j.spec), bg.add_modifier(Modifier::BOLD)),
+        ], vec![Span::styled(next, bg.patch(muted))], w, bg), Some(i)));
+        if on {
+            for l in more(&j.task, muted) { body.push((l, Some(i))); }
+            let when = j.last.as_ref().map(|l| format!("итог: {word}, {} назад", age(l.0))).unwrap_or_else(|| format!("итог: {word}"));
+            for l in more(&when, style::fg(c, color)) { body.push((l, Some(i))); }
+        }
     }
 
     // прокрутка: выбранный пункт — на экране
     let body_h = (area.height as usize).saturating_sub(foot.len() + 1);
     let from = body.iter().position(|(_, i)| *i == Some(app.sel)).unwrap_or(0);
     let to = body.iter().rposition(|(_, i)| *i == Some(app.sel)).map(|x| x + 1).unwrap_or(0);
-    app.keep = scroll(if from <= 1 { 0 } else { from }, to, body_h, app.keep).min(body.len().saturating_sub(body_h.min(body.len())));
+    app.keep = scroll(if from <= 3 { 0 } else { from }, to, body_h, app.keep).min(body.len().saturating_sub(body_h.min(body.len())));
     let shown: Vec<(Line, Option<usize>)> = body.into_iter().skip(app.keep).take(body_h).collect();
     for (y, (_, i)) in shown.iter().enumerate() {
         if let Some(i) = i { app.hits.push((area.y + y as u16, *i)); }

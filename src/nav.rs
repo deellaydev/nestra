@@ -5,9 +5,10 @@
 // спящее — поднять), фокус возвращается агенту бота. q — убрать панель у этого бота (Ctrl+B B — вернуть).
 // Обновление — как у правой панели: по времени изменения файлов состояния, раз в 2 с.
 use crate::reg;
-use crate::side::{self, back, col, section, stamp_of, status, Status};
+use crate::side::{self, back, col, stamp_of, status, Status};
+use crate::style;
 use crate::tmux;
-use crate::util::{age, clip, Colors};
+use crate::util::{age, Colors};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind};
 use ratatui::crossterm::execute;
 use ratatui::layout::Rect;
@@ -127,7 +128,7 @@ fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
     let w = area.width as usize;
     let c = &app.c;
-    let muted = Style::new().fg(col(c, "muted"));
+    let muted = style::muted(c);
     app.hits.clear();
     let d = &app.data;
     if d.profile.is_empty() {
@@ -135,68 +136,54 @@ fn draw(f: &mut Frame, app: &mut App) {
         return;
     }
     let pc = if d.color.is_empty() { "accent" } else { d.color.as_str() };
+    let n_bots = d.bots;
+    let n_free = d.rows.len() - d.bots;
     let mut body: Vec<(Line, Option<usize>)> = vec![
-        (Line::from(vec![Span::styled(" ◆ ", Style::new().fg(col(c, pc))),
-                         Span::styled(clip(&d.profile, w.saturating_sub(4)), Style::new().fg(col(c, pc)).add_modifier(Modifier::BOLD))]), None),
         (Line::raw(""), None),
-        (section(c, &format!("боты · {}", d.bots), w), None),
+        (Line::from(vec![Span::styled(" ◆ ", style::fg(c, pc)),
+                         Span::styled(style::cut(&d.profile, w.saturating_sub(4)), style::fg(c, pc).add_modifier(Modifier::BOLD))]), None),
+        (Line::raw(""), None),
+        (style::section(c, "боты", vec![Span::styled(n_bots.to_string(), muted)], w), None),
+        (Line::raw(""), None),
     ];
     for (i, r) in d.rows.iter().enumerate() {
         if i == d.bots {
             body.push((Line::raw(""), None));
-            body.push((section(c, &format!("агенты · {}", d.rows.len() - d.bots), w), None));
+            body.push((style::section(c, "агенты", vec![Span::styled(n_free.to_string(), muted)], w), None));
+            body.push((Line::raw(""), None));
         }
         let on = i == app.sel;
         let me = r.ws == app.bot;
-        let bg = if on { Style::new().bg(col(c, "surface")) } else { Style::new() };
-        let sc = Style::new().fg(col(c, r.st.color));
-        let mark = if me { "▌" } else if on { "▸" } else { " " };
-        let name_style = if me { bg.fg(col(c, "accent")).add_modifier(Modifier::BOLD) } else { bg.add_modifier(Modifier::BOLD) };
-        let fill = |l: &mut Vec<Span<'static>>| {
-            let used: usize = l.iter().map(|s| s.content.chars().count()).sum();
-            l.push(Span::styled(" ".repeat(w.saturating_sub(used)), bg));
-        };
-        if r.bot {
-            // бот — две строки: имя; статус словом и время
-            let mut l1 = vec![
-                Span::styled(mark, bg.fg(col(c, "accent"))),
-                Span::styled(format!("{} ", r.st.icon), bg.patch(sc)),
-                Span::styled(clip(&r.name, w.saturating_sub(4)), name_style),
-            ];
-            fill(&mut l1);
-            let mut l2 = vec![
-                Span::styled(if me { "▌  " } else { "   " }, bg.fg(col(c, "accent"))),
-                Span::styled(clip(&format!("{} · {}", r.st.label, age(r.st.since)), w.saturating_sub(4)), bg.patch(sc)),
-            ];
-            fill(&mut l2);
-            body.push((Line::from(l1), Some(i)));
-            body.push((Line::from(l2), Some(i)));
-        } else {
-            // агент — одна строка: значок, имя, время
-            let t = format!(" {}", age(r.st.since));
-            let name = clip(&r.name, w.saturating_sub(4 + t.chars().count()));
-            let gap = w.saturating_sub(3 + name.chars().count() + t.chars().count());
-            let mut l = vec![
-                Span::styled(mark, bg.fg(col(c, "accent"))),
-                Span::styled(format!("{} ", r.st.icon), bg.patch(sc)),
-                Span::styled(name, bg),
-                Span::styled(" ".repeat(gap), bg),
-                Span::styled(t, bg.patch(muted)),
-            ];
-            fill(&mut l);
-            body.push((Line::from(l), Some(i)));
+        let bg = style::sel(c, on);
+        let sc = bg.fg(col(c, r.st.color));
+        // текущий бот (это окно) — имя цветом accent
+        let name_style = if me { bg.fg(col(c, "accent")).add_modifier(Modifier::BOLD) }
+                         else if r.bot { bg.add_modifier(Modifier::BOLD) } else { bg };
+        body.push((style::spread(vec![
+            style::bar(c, on),
+            Span::styled(format!("{} ", r.st.icon), sc),
+            Span::styled(r.name.clone(), name_style),
+        ], vec![Span::styled(format!("{:>3} ", age(r.st.since)), bg.patch(muted))], w, bg), Some(i)));
+        if on {
+            // выбранный: статус словом и что делает
+            let more = |t: String, st: Style| style::spread(vec![style::bar(c, true), Span::styled(format!("  {t}"), bg.patch(st))], vec![], w, bg);
+            body.push((more(r.st.label.to_string(), style::fg(c, r.st.color)), Some(i)));
+            for t in style::wrap(&r.st.line, w.saturating_sub(4)).into_iter().take(4) {
+                body.push((more(t, muted), Some(i)));
+            }
         }
     }
     if d.rows.len() == d.bots {
         body.push((Line::raw(""), None));
-        body.push((section(c, "агенты · 0", w), None));
+        body.push((style::section(c, "агенты", vec![Span::styled("0".to_string(), muted)], w), None));
+        body.push((Line::raw(""), None));
         body.push((Line::styled(" нет пространств без бота", muted), None));
     }
-    let foot = vec![Line::styled(format!(" {}", clip("Enter/клик открыть · q убрать", w.saturating_sub(1))), muted)];
+    let foot = vec![Line::styled("─".repeat(w), style::border(c)), style::hints(c, "", "Enter открыть · q убрать", w)];
     let body_h = (area.height as usize).saturating_sub(foot.len() + 1);
     let from = body.iter().position(|(_, i)| *i == Some(app.sel)).unwrap_or(0);
     let to = body.iter().rposition(|(_, i)| *i == Some(app.sel)).map(|x| x + 1).unwrap_or(0);
-    app.keep = side::scroll(if from <= 3 { 0 } else { from }, to, body_h, app.keep).min(body.len().saturating_sub(body_h.min(body.len())));
+    app.keep = side::scroll(if from <= 5 { 0 } else { from }, to, body_h, app.keep).min(body.len().saturating_sub(body_h.min(body.len())));
     let shown: Vec<(Line, Option<usize>)> = body.into_iter().skip(app.keep).take(body_h).collect();
     for (y, (_, i)) in shown.iter().enumerate() {
         if let Some(i) = i { app.hits.push((area.y + y as u16, *i)); }

@@ -29,6 +29,7 @@ mod rules;
 mod skills;
 mod side;
 mod state;
+mod style;
 mod tmux;
 mod tui;
 mod util;
