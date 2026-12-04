@@ -24,6 +24,7 @@ pub struct Ws {
     pub parent: String,  // бот, который завёл это пространство (`nest new` из его сессии); пусто — ничей
     pub asked: u64,      // когда агенту последний раз поручили: nest new / nest send / его UserPromptSubmit.
                          // `nest wait` считает «готово» только новее этого (а не начала ожидания)
+    pub side_off: bool,  // бот: панель nest side в его окне выключена (Ctrl+B S, q в панели, nest side off)
 }
 
 impl Ws {
@@ -60,7 +61,7 @@ pub fn load(name: &str) -> Option<Ws> {
     Some(Ws { name: s("name"), dir: s("dir"), created: n("created"), agent: s("agent"), session: s("session"),
               task: s("task"), touched: n("touched"), title: s("title"),
               bot: v.get("bot").and_then(Value::as_bool).unwrap_or(false), profile: s("profile"), account: s("account"),
-              parent: s("parent"), asked: n("asked") })
+              parent: s("parent"), asked: n("asked"), side_off: v.get("side_off").and_then(Value::as_bool).unwrap_or(false) })
 }
 
 pub fn save(w: &Ws) {
@@ -73,7 +74,8 @@ pub fn save(w: &Ws) {
     for (k, x) in [("name", json!(w.name)), ("dir", json!(w.dir)), ("created", json!(w.created)),
                    ("agent", json!(w.agent)), ("session", json!(w.session)), ("task", json!(w.task)),
                    ("touched", json!(w.touched)), ("title", json!(w.title)), ("bot", json!(w.bot)),
-                   ("profile", json!(w.profile)), ("account", json!(w.account)), ("parent", json!(w.parent)), ("asked", json!(w.asked))] {
+                   ("profile", json!(w.profile)), ("account", json!(w.account)), ("parent", json!(w.parent)), ("asked", json!(w.asked)),
+                   ("side_off", json!(w.side_off))] {
         v[k] = x;
     }
     let tmp = p.with_extension("tmp");

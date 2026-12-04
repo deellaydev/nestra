@@ -12,12 +12,14 @@ mod agents;
 mod bots;
 mod inbox;
 mod limits;
+mod mcp;
 mod history;
 mod hook;
 mod profile;
 mod reg;
 mod review;
 mod rules;
+mod side;
 mod state;
 mod tmux;
 mod tui;
@@ -51,6 +53,8 @@ fn main() {
         ["dash"] => { dash(); 0 }
         ["ls"] => { ls(); 0 }
         ["rules", rest @ ..] => rules::cli(rest),
+        ["mcp", rest @ ..] => mcp::cli(rest),
+        ["side", rest @ ..] => side::cli(rest),
         ["setup"] => setup(false),
         ["setup", "--remove"] => setup(true),
         ["open", name] => {
@@ -203,7 +207,13 @@ fn help() {
   nest bot every <бот> «когда» <задача>   по расписанию: «будни 09:00», «ежедневно 21:00», «каждый час»
   nest bot jobs <бот> · nest bot off <бот> <номер> · nest bot list
   nest run <бот> <номер|задача>            запустить сейчас без окна (ответ — в журнал и «Нужно тебе»)
-  nest inbox                               сообщения ботов («Нужно тебе»)", def = profile::DEFAULT);
+  nest inbox                               сообщения ботов («Нужно тебе»)
+  nest side on|off|toggle <бот>            панель воркеров справа в окне бота (по умолчанию включена;
+                                          в окне — Ctrl+B S; уже 100 колонок — без панели)
+
+MCP (подключают сами агенты: claude mcp add -s project|user, у Codex — config.toml):
+  nest mcp [--profile П]                   у кого какие MCP: аккаунты (user), боты и проекты
+                                          (.mcp.json, local); только имена, тип и имена ключей", def = profile::DEFAULT);
 }
 
 /// Win+C: агент сразу как пространство nest (переживёт перезагрузку, есть история и ревью).

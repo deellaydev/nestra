@@ -1,16 +1,32 @@
 // tmux на своём сокете (-L nest): сессия = рабочее пространство, агент живёт в ней в фоне.
+// У бота окно делится: слева агент, справа панель `nest side` (side.rs). Поэтому всё, что пишет в
+// агента или читает его экран (send, capture), адресует ПАНЕЛЬ АГЕНТА явно (agent_pane), а не сессию:
+// цель «=имя:» — активная панель, а ею после клика бывает и панель side.
 use crate::util::state_dir;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
 const CONF: &str = include_str!("tmux.conf");
 
-/// Конфиг вшит в бинарник; пишем в ~/.local/state/nest/tmux.conf, если отличается.
+/// Имя сокета: nest; NEST_TMUX=<имя> — свой сервер для проверок (не трогать сессии владельца).
+pub fn socket() -> String {
+    std::env::var("NEST_TMUX").ok().filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .unwrap_or_else(|| "nest".into())
+}
+
+/// Конфиг вшит в бинарник (@NEST@ — путь к nest, @SOCK@ — сокет: их зовут хуки tmux); пишем в
+/// ~/.local/state/nest/tmux.conf, если отличается. Поменялся, а сервер уже работает — перечитать
+/// (иначе новые хуки и клавиши появились бы только после того, как уснут все пространства).
 fn conf_path() -> PathBuf {
     let p = state_dir().join("tmux.conf");
-    if std::fs::read_to_string(&p).map(|t| t != CONF).unwrap_or(true) {
+    let exe = std::env::current_exe().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|_| "nest".into());
+    let text = CONF.replace("@NEST@", &exe).replace("@SOCK@", &socket());
+    if std::fs::read_to_string(&p).map(|t| t != text).unwrap_or(true) {
         let _ = std::fs::create_dir_all(state_dir());
-        let _ = std::fs::write(&p, CONF);
+        if std::fs::write(&p, &text).is_ok() {
+            let _ = Command::new("tmux").args(["-L", &socket(), "source-file"]).arg(&p)
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        }
     }
     p
 }
@@ -24,7 +40,7 @@ fn tmux(args: &[&str]) -> Option<Output> {
 fn tmux_env(args: &[&str], path: Option<&str>) -> Option<Output> {
     let conf = conf_path();
     let mut c = Command::new("tmux");
-    c.args(["-L", "nest", "-f", conf.to_str()?]).args(args).stdin(Stdio::null());
+    c.args(["-L", &socket(), "-f", conf.to_str()?]).args(args).stdin(Stdio::null());
     if let Some(p) = path {
         c.env("PATH", p);
     }
@@ -35,7 +51,7 @@ fn tmux_env(args: &[&str], path: Option<&str>) -> Option<Output> {
 pub fn attach_argv(name: &str) -> Vec<String> {
     let conf = conf_path();
     vec![
-        "tmux".into(), "-L".into(), "nest".into(), "-f".into(),
+        "tmux".into(), "-L".into(), socket(), "-f".into(),
         conf.to_string_lossy().into_owned(), "attach".into(), "-t".into(), format!("={name}"),
     ]
 }
@@ -94,6 +110,7 @@ pub fn new_session(name: &str, dir: &str, cmd: &str, env: &[(String, String)]) -
     let path = env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.as_str());
     let out = tmux_env(&a, path).ok_or("tmux не запускается")?;
     if out.status.success() {
+        mark_agent(&format!("={name}:"));
         Ok(())
     } else {
         Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
@@ -104,9 +121,41 @@ pub fn kill(name: &str) {
     let _ = tmux(&["kill-session", "-t", &format!("={name}")]);
 }
 
+/// Панели сессии: (id, это агент, это side). Порядок — как у tmux (окна, потом панели).
+pub fn panes(name: &str) -> Vec<(String, bool, bool)> {
+    let Some(out) = tmux(&["list-panes", "-s", "-t", &format!("={name}"), "-F", "#{pane_id}\t#{@nest_agent}\t#{@nest_side}"]) else {
+        return vec![];
+    };
+    if !out.status.success() {
+        return vec![];
+    }
+    String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| {
+        let f: Vec<&str> = l.split('\t').collect();
+        (f.len() == 3).then(|| (f[0].to_string(), !f[1].is_empty(), !f[2].is_empty()))
+    }).collect()
+}
+
+/// Цель для send/capture: панель агента. Помеченная @nest_agent (её метит new_session и side перед
+/// делением окна); у старых сессий — первая панель, которая не side; нет и такой — сессия (как раньше).
+pub fn agent_pane(name: &str) -> String {
+    let p = panes(name);
+    p.iter().find(|x| x.1).or_else(|| p.iter().find(|x| !x.2)).map(|x| x.0.clone())
+        .unwrap_or_else(|| format!("={name}:"))
+}
+
+/// Пометить панель агента (до того, как рядом появится side).
+pub fn mark_agent(pane: &str) {
+    let _ = tmux(&["set-option", "-p", "-t", pane, "@nest_agent", "1"]);
+}
+
+/// Любая команда tmux на сокете nest (side.rs: split-window, kill-pane, select-pane…). Some(stdout) — успех.
+pub fn run(args: &[&str]) -> Option<String> {
+    tmux(args).filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
 /// Видимая часть окна агента (без цветов).
 pub fn capture(name: &str) -> String {
-    tmux(&["capture-pane", "-p", "-t", &format!("={name}:")])
+    tmux(&["capture-pane", "-p", "-t", &agent_pane(name)])
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default()
@@ -114,7 +163,7 @@ pub fn capture(name: &str) -> String {
 
 /// Напечатать текст в окно агента и нажать Enter.
 pub fn send(name: &str, text: &str) {
-    let t = format!("={name}:");
+    let t = agent_pane(name);
     let _ = tmux(&["send-keys", "-t", &t, "-l", text]);
     let _ = tmux(&["send-keys", "-t", &t, "Enter"]);
 }

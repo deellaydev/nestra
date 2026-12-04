@@ -177,6 +177,8 @@ enum Mode {
     Help, // `?` — все клавиши
     // `c` — сменить аккаунт пространства: аккаунты того же профиля и агента
     Switch { ws: String, accs: Vec<String>, sel: usize },
+    // `m` в профилях — MCP профиля (mcp::report): аккаунты, боты, проекты; back — профиль для возврата
+    Mcp { lines: Vec<String>, top: usize, back: usize },
 }
 
 /// Форма профиля (создать / поменять). Поля: 0 имя (только при создании) · 1 цвет · 2 проекты · 3 боты ·
@@ -392,7 +394,7 @@ pub fn run() -> std::io::Result<()> {
 fn key(app: &mut App, code: KeyCode) -> bool {
     // в режимах-командах буквы русской раскладки = те же клавиши латиницы; в полях ввода — как есть
     let code = match (&app.mode, code) {
-        (Mode::List | Mode::Kill | Mode::History { .. } | Mode::Actions(_) | Mode::Profiles { .. } | Mode::Help | Mode::Switch { .. }, KeyCode::Char(c)) => KeyCode::Char(latin(c)),
+        (Mode::List | Mode::Kill | Mode::History { .. } | Mode::Actions(_) | Mode::Profiles { .. } | Mode::Help | Mode::Switch { .. } | Mode::Mcp { .. }, KeyCode::Char(c)) => KeyCode::Char(latin(c)),
         (Mode::AddAccount { field: 1, .. }, KeyCode::Char(c)) => KeyCode::Char(latin(c)),
         (Mode::Review(r), KeyCode::Char(c)) if r.input.is_none() => KeyCode::Char(latin(c)),
         (_, c) => c,
@@ -685,6 +687,14 @@ fn key(app: &mut App, code: KeyCode) -> bool {
             }
         }
         Mode::Help => app.mode = Mode::List,
+        Mode::Mcp { lines, top, back } => match code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('m') => { let b = *back; app.mode = Mode::Profiles { sel: b, confirm: false, acc: 0 }; }
+            KeyCode::Down | KeyCode::Char('j') => *top = (*top + 1).min(lines.len().saturating_sub(1)),
+            KeyCode::Up | KeyCode::Char('k') => *top = top.saturating_sub(1),
+            KeyCode::PageDown | KeyCode::Char(' ') => *top = (*top + 10).min(lines.len().saturating_sub(1)),
+            KeyCode::PageUp | KeyCode::Char('b') => *top = top.saturating_sub(10),
+            _ => {}
+        },
         Mode::Switch { ws, accs, sel } => match code {
             KeyCode::Esc | KeyCode::Char('q') => app.mode = Mode::List,
             KeyCode::Down | KeyCode::Char('j') => *sel = (*sel + 1).min(accs.len().saturating_sub(1)),
@@ -750,6 +760,10 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                 }
                 KeyCode::Char('e') | KeyCode::Enter => {
                     app.mode = Mode::ProfileForm(Box::new(PForm::new(&p, false, *sel)));
+                    app.status.clear();
+                }
+                KeyCode::Char('m') => {
+                    app.mode = Mode::Mcp { lines: crate::mcp::report(Some(&p.name)), top: 0, back: *sel };
                     app.status.clear();
                 }
                 KeyCode::Char('a') => {
@@ -1113,9 +1127,10 @@ fn draw(f: &mut Frame, app: &App) {
             "Enter — открыть разговор с ботом · x — убрать сообщение · b новый бот · q спрятать",
         Mode::List => "Enter открыть · n новое · b бот · Tab вид · u профили · d ревью · h история · p действия · / поиск · r имя · c аккаунт · i написать · y разрешить · x усыпить · ? все клавиши · q",
         Mode::Help => "любая клавиша — назад",
+        Mode::Mcp { .. } => "↑↓/Пробел — прокрутка · Esc — назад · подключают агенты: claude mcp add -s project (бот/проект) или -s user (профиль)",
         Mode::Switch { .. } => "↑↓ — аккаунт · Enter — перейти (агент поднимется с тем же разговором) · Esc — отмена",
         Mode::Profiles { confirm: true, .. } => "y / Enter — удалить профиль · другая — отмена",
-        Mode::Profiles { .. } => "↑↓ профиль · ←→/Tab аккаунт · l войти заново · n новый · Enter/e изменить · r правила профиля · g общие правила · a добавить аккаунт · x удалить (пустой) · Esc назад",
+        Mode::Profiles { .. } => "↑↓ профиль · ←→/Tab аккаунт · l войти заново · m MCP · n новый · Enter/e изменить · r правила профиля · g общие правила · a добавить аккаунт · x удалить (пустой) · Esc назад",
         Mode::ProfileForm(_) => "Tab — поле · Пробел/←→ — цвет · пустые папки = ~/profiles/<имя>/… · Enter — сохранить · Esc — отмена",
         Mode::AddAccount { .. } => "Tab — поле · Пробел/←→ — Claude/Codex · Enter — создать и открыть окно входа · Esc — отмена",
         Mode::NewBot { .. } => "Tab — поле · Пробел/←→ — профиль, агент, аккаунт · Enter — создать · Esc — отмена",
@@ -1261,6 +1276,7 @@ fn draw(f: &mut Frame, app: &App) {
             f.render_widget(Paragraph::new(l).block(b), area);
         }
         Mode::Help => draw_help(f, app, title),
+        Mode::Mcp { lines, top, back } => draw_mcp(f, app, lines, *top, *back, title),
         Mode::Switch { ws, accs, sel } => {
             let cur = reg::load(ws).map(|w| w.account_name()).unwrap_or_default();
             let area = centered(f.area(), 100, accs.len() as u16 * 3 + 5);
@@ -1479,7 +1495,7 @@ fn draw_pform(f: &mut Frame, app: &App, pf: &PForm, title: Style) {
 
 /// `?` — все клавиши экрана.
 fn draw_help(f: &mut Frame, app: &App, title: Style) {
-    const KEYS: [(&str, &str); 25] = [
+    const KEYS: [(&str, &str); 26] = [
         ("Enter", "открыть пространство в окне (спящее — поднять)"),
         ("↑↓ / j k", "выбор"),
         ("n", "новое пространство"),
@@ -1498,7 +1514,8 @@ fn draw_help(f: &mut Frame, app: &App, title: Style) {
         ("u", "профили: список, n новый, Enter изменить,"),
         ("", "a аккаунт (окно входа), x удалить пустой,"),
         ("", "←→ аккаунт: почта, вход, лимиты; l войти заново,"),
-        ("", "r правила профиля, g общие правила (всем агентам)"),
+        ("", "r правила профиля, g общие правила (всем агентам),"),
+        ("", "m MCP профиля: аккаунты, боты, проекты (только имена)"),
         ("?", "эта подсказка"),
         ("q / Esc", "спрятать экран"),
         ("", ""),
@@ -1514,6 +1531,29 @@ fn draw_help(f: &mut Frame, app: &App, title: Style) {
         Span::raw(*v),
     ]))).collect();
     f.render_widget(Paragraph::new(l).block(b), area);
+}
+
+/// MCP профиля: строки mcp::report; заголовки профиля/аккаунта/папки — цветом, серверы — как есть.
+fn draw_mcp(f: &mut Frame, app: &App, lines: &[String], top: usize, back: usize, title: Style) {
+    let full = f.area();
+    let area = Rect { x: full.x + 2, y: full.y + 1, width: full.width.saturating_sub(4), height: full.height.saturating_sub(3) };
+    f.render_widget(Clear, area);
+    let b = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(app.col("accent")))
+        .title(Span::styled(format!(" MCP · {} ", app.profile_at(back).name), title));
+    let inner = b.inner(area);
+    f.render_widget(b, area);
+    let w = inner.width as usize;
+    let view: Vec<Line> = lines.iter().skip(top).take(inner.height as usize).map(|l| {
+        let t = crate::util::trunc(l, w);
+        if l.starts_with("профиль") { Line::styled(t, Style::new().fg(app.col("accent")).add_modifier(Modifier::BOLD)) }
+        else if l.starts_with("  аккаунт") || l.starts_with("  бот") || l.starts_with("  проект") || l.starts_with("  папка") {
+            Line::styled(t, Style::new().fg(app.col("accent2")))
+        }
+        else if l.contains("(выкл)") || l.contains("одобрения") { Line::styled(t, Style::new().fg(app.col("yellow"))) }
+        else if l.starts_with("    ") { Line::raw(t) }
+        else { Line::styled(t, Style::new().fg(app.col("muted"))) }
+    }).collect();
+    f.render_widget(Paragraph::new(view), inner);
 }
 
 /// Ревью: дифф почти на весь экран — номер строки, код в цветах, замечания под своими строками.

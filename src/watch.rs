@@ -35,6 +35,11 @@ pub fn parent_of(ws: &str) -> Option<String> {
 /// Сообщить боту-хозяину пространства ws, что с ним случилось.
 pub fn report(ws: &str, what: &str) {
     if let Some(bot) = parent_of(ws) {
+        // последнее событие воркера — панели бота (side.rs): живого агента уже нет, а «упал» или
+        // «закрылся» видно только отсюда
+        let p = crate::util::state_dir().join("events").join(ws);
+        let _ = fs::create_dir_all(p.parent().unwrap());
+        let _ = fs::write(p, format!("{}\t{}", crate::util::now(), what.replace('\n', " ")));
         tell(&bot, &format!("[nest] воркер {ws}: {}", clip(what, 160)));
     }
 }
@@ -112,4 +117,11 @@ pub fn describe(ws: &str, st: St, msg: &str) -> Option<String> {
         St::Waiting => Some(format!("ждёт тебя — {}", clip(msg, 100))),
         _ => None,
     }
+}
+
+/// Последнее событие воркера бота: (когда, что) — «упал (…)», «закрылся», «усыплён…», «готово…».
+pub fn last_event(ws: &str) -> Option<(u64, String)> {
+    let t = fs::read_to_string(crate::util::state_dir().join("events").join(ws)).ok()?;
+    let (ts, what) = t.split_once('\t')?;
+    Some((ts.parse().ok()?, what.to_string()))
 }

@@ -81,7 +81,7 @@ pub fn create(name: &str, dir: &str, use_worktree: bool, prompt: &str, kind: &Ki
     let task = if matches!(kind, Kind::Cmd(_)) { String::new() } else { prompt.trim().to_string() };
     reg::save(&Ws { name: name.into(), dir: dir.clone(), created: now(), agent: kind.key(), session: String::new(),
                     task, touched: now(), title: String::new(), bot: false, profile: profile.into(),
-                    account: acc.map(|a| a.name).unwrap_or_default(), parent: parent.into(), asked: now() });
+                    account: acc.map(|a| a.name).unwrap_or_default(), parent: parent.into(), asked: now(), side_off: false });
     Ok(dir)
 }
 
@@ -134,7 +134,7 @@ pub fn adopt(a: &crate::state::Agent) -> Result<String, String> {
     let profile = crate::profile::account(&account).map(|x| x.profile).unwrap_or_default();
     reg::save(&Ws { name: name.clone(), dir: a.cwd.clone(), created: now(), agent: a.kind.clone(), session: a.session.clone(),
                     task: a.task.clone(), touched: now(), title: String::new(), bot: false, profile, account,
-                    parent: String::new(), asked: 0 });
+                    parent: String::new(), asked: 0, side_off: false });
     Ok(name)
 }
 
@@ -153,7 +153,7 @@ pub fn open_past(base: &str, kind: &Kind, dir: &str, session: &str, profile: &st
     }
     reg::save(&Ws { name: name.clone(), dir: dir.to_string(), created: now(), agent: kind.key(),
                     session: session.to_string(), task: String::new(), touched: now(), title: String::new(), bot: false,
-                    profile: profile.into(), account: account.into(), parent: String::new(), asked: 0 });
+                    profile: profile.into(), account: account.into(), parent: String::new(), asked: 0, side_off: false });
     open(&name);
     Ok(name)
 }

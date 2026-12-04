@@ -110,7 +110,7 @@ pub fn create(name: &str, kind: &Kind, profile: &str, account: &str) -> Result<P
     trust(&d, &acc);
     let w = Ws { name: name.into(), dir: d.clone(), created: now(), agent: kind.key(), session: String::new(),
                  task: String::new(), touched: now(), title: String::new(), bot: true,
-                 profile: profile.into(), account: acc.name.clone(), parent: String::new(), asked: now() };
+                 profile: profile.into(), account: acc.name.clone(), parent: String::new(), asked: now(), side_off: false };
     reg::save(&w);
     // первый разговор: бот здоровается и спрашивает, чем будет заниматься (см. AGENTS.md)
     let cmd = format!("{}; exec bash", kind.start("Ты только что создан. Поздоровайся и спроси, чем будешь заниматься."));
