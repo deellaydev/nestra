@@ -741,6 +741,13 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                     app.mode = Mode::ProfileForm(Box::new(PForm::new(&np, true, *sel)));
                     app.status.clear();
                 }
+                KeyCode::Char('r') | KeyCode::Char('g') => {
+                    // правила: r — профиля, g — общие; окно с $EDITOR, потом nest собирает их во все аккаунты
+                    let (title, args) = if code == KeyCode::Char('g') { ("nest: общие правила".to_string(), vec!["rules"]) }
+                                        else { (format!("nest: правила {}", p.name), vec!["rules", "--profile", p.name.as_str()]) };
+                    nest_window(&title, &args);
+                    return true;
+                }
                 KeyCode::Char('e') | KeyCode::Enter => {
                     app.mode = Mode::ProfileForm(Box::new(PForm::new(&p, false, *sel)));
                     app.status.clear();
@@ -1108,7 +1115,7 @@ fn draw(f: &mut Frame, app: &App) {
         Mode::Help => "любая клавиша — назад",
         Mode::Switch { .. } => "↑↓ — аккаунт · Enter — перейти (агент поднимется с тем же разговором) · Esc — отмена",
         Mode::Profiles { confirm: true, .. } => "y / Enter — удалить профиль · другая — отмена",
-        Mode::Profiles { .. } => "↑↓ профиль · ←→/Tab аккаунт · l войти заново · n новый · Enter/e изменить · a добавить аккаунт · x удалить (пустой) · Esc назад",
+        Mode::Profiles { .. } => "↑↓ профиль · ←→/Tab аккаунт · l войти заново · n новый · Enter/e изменить · r правила профиля · g общие правила · a добавить аккаунт · x удалить (пустой) · Esc назад",
         Mode::ProfileForm(_) => "Tab — поле · Пробел/←→ — цвет · пустые папки = ~/profiles/<имя>/… · Enter — сохранить · Esc — отмена",
         Mode::AddAccount { .. } => "Tab — поле · Пробел/←→ — Claude/Codex · Enter — создать и открыть окно входа · Esc — отмена",
         Mode::NewBot { .. } => "Tab — поле · Пробел/←→ — профиль, агент, аккаунт · Enter — создать · Esc — отмена",
@@ -1346,6 +1353,10 @@ fn draw_profiles(f: &mut Frame, app: &App, sel: usize, confirm: bool, acc: usize
             None => Span::styled("общий (~/.ssh)", muted),
         };
         rows.push((i, Line::from(vec![Span::styled("        ssh  ", muted), ssh])));
+        let (rf, rn) = crate::rules::summary(&p.name);
+        rows.push((i, Line::from(vec![Span::styled("    правила  ", muted),
+            if rn == 0 { Span::styled("только общие — r: свои", muted) }
+            else { Span::raw(clip(&format!("{rn} строк · {rf} · r: править", ), w.saturating_sub(13))) }])));
         let mine: Vec<&crate::profile::Account> = accs.iter().filter(|a| a.profile == p.name).collect();
         if mine.is_empty() {
             rows.push((i, Line::from(vec![Span::styled("   аккаунты  ", muted), Span::styled("нет — a: добавить", Style::new().fg(app.col("yellow")))])));
@@ -1468,7 +1479,7 @@ fn draw_pform(f: &mut Frame, app: &App, pf: &PForm, title: Style) {
 
 /// `?` — все клавиши экрана.
 fn draw_help(f: &mut Frame, app: &App, title: Style) {
-    const KEYS: [(&str, &str); 24] = [
+    const KEYS: [(&str, &str); 25] = [
         ("Enter", "открыть пространство в окне (спящее — поднять)"),
         ("↑↓ / j k", "выбор"),
         ("n", "новое пространство"),
@@ -1486,7 +1497,8 @@ fn draw_help(f: &mut Frame, app: &App, title: Style) {
         ("Tab", "вид: все профили → один профиль → …"),
         ("u", "профили: список, n новый, Enter изменить,"),
         ("", "a аккаунт (окно входа), x удалить пустой,"),
-        ("", "←→ аккаунт: почта, вход, лимиты; l войти заново"),
+        ("", "←→ аккаунт: почта, вход, лимиты; l войти заново,"),
+        ("", "r правила профиля, g общие правила (всем агентам)"),
         ("?", "эта подсказка"),
         ("q / Esc", "спрятать экран"),
         ("", ""),

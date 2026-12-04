@@ -17,6 +17,7 @@ mod hook;
 mod profile;
 mod reg;
 mod review;
+mod rules;
 mod state;
 mod tmux;
 mod tui;
@@ -49,6 +50,7 @@ fn main() {
         ["bar"] => { bar(); 0 }
         ["dash"] => { dash(); 0 }
         ["ls"] => { ls(); 0 }
+        ["rules", rest @ ..] => rules::cli(rest),
         ["setup"] => setup(false),
         ["setup", "--remove"] => setup(true),
         ["open", name] => {
@@ -63,10 +65,17 @@ fn main() {
         ["statusline"] => { limits::statusline(""); 0 }
         ["statusline", "--account", acc] => { limits::statusline(acc); 0 }
         ["profile", "list"] | ["profile", "ls"] | ["profiles"] => { profile_list(); 0 }
-        ["profile", "env", name] => {
-            // окружение, с которым nest запустит агента профиля (аккаунт по умолчанию — без папки аккаунта)
+        ["profile", "env", name, rest @ ..] => {
+            // окружение, с которым nest запустит агента профиля (как при запуске: заодно соберёт правила
+            // в папку аккаунта). Аккаунт — --account, иначе первый Claude-аккаунт профиля.
             if !profile::exists(name) { eprintln!("nest: нет профиля «{name}»"); 1 }
-            else { for (k, v) in profile::env(name, None) { println!("{k}={v}"); } 0 }
+            else {
+                let o = Opts::parse(rest);
+                let acc = profile::account(&o.account).filter(|a| a.profile == *name)
+                    .or_else(|| profile::of(name, &agents::Kind::Claude).into_iter().next());
+                for (k, v) in profile::env(name, acc.as_ref()) { println!("{k}={v}"); }
+                0
+            }
         }
         ["profile", "new", name, rest @ ..] => profile_set(name, rest, true),
         ["profile", "set", name, rest @ ..] => profile_set(name, rest, false),
@@ -164,7 +173,10 @@ fn help() {
                                           (pre-push откажет в чужой; пусто — без ограничений)
   nest profile set <имя> …                те же ключи — поменять (git профиля: GIT_CONFIG_GLOBAL у
                                           агентов nest, includeIf по папке проектов в ~/.gitconfig)
-  nest profile env <имя>                  окружение агентов профиля (PATH с ssh профиля, GIT_CONFIG_GLOBAL)
+  nest profile env <имя> [--account А]    окружение агентов профиля (PATH с ssh профиля, GIT_CONFIG_GLOBAL)
+  nest rules [--profile П]                правила агентов: общие (все профили) или профиля — в $EDITOR,
+                                          потом собрать в CLAUDE.md / AGENTS.md каждого аккаунта
+  nest rules show [--profile П]           что получат агенты профиля;  nest rules sync — только собрать
   nest profile rm <имя>                   удалить пустой профиль (папки на диске остаются)
   (всё это и в экране nest: u — профили)
   nest account add <имя> [--agent codex] [--profile П]   папка аккаунта + хуки, затем вход
@@ -423,6 +435,12 @@ fn setup(remove: bool) -> i32 {
 /// Хуки (и строку статуса Claude) одного аккаунта. У стандартных (~/.claude, ~/.codex) команда
 /// прежняя, без --account — уже подключённые хуки остаются как были.
 fn setup_account(acc: &profile::Account, remove: bool) -> i32 {
+    // правила (общие + профиля) — блоком в CLAUDE.md / AGENTS.md аккаунта; --remove убирает блок
+    match rules::sync(acc, remove) {
+        Ok(true) => println!("правила: {}", rules::target(acc).display()),
+        Ok(false) => {}
+        Err(e) => eprintln!("nest: {e}"),
+    }
     // общая история профиля (у стандартных аккаунтов ничего не делает)
     if !remove {
         match profile::share_history(acc) {

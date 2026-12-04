@@ -508,6 +508,7 @@ impl Account {
 pub fn env(profile: &str, account: Option<&Account>) -> Vec<(String, String)> {
     let mut out = vec![("NEST_PROFILE".to_string(), profile.to_string())];
     if let Some(a) = account {
+        let _ = crate::rules::sync(a, false); // правила поправили руками — агент получит свежие
         out.extend(a.env());
         out.push(("NEST_ACCOUNT".into(), a.name.clone()));
     }
