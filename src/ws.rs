@@ -190,6 +190,7 @@ pub fn sleep(name: &str) {
     tmux::kill(name);
     crate::state::forget_ws(name);
     if live { crate::watch::report(name, "усыплён (nest wake — поднять)"); }
+    crate::gc::spawn(name); // worktree отработал и ветка влита — убрать
 }
 
 /// Удалить из списка совсем. Папка и worktree на диске остаются; агенты бота — тоже.

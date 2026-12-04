@@ -208,3 +208,18 @@ mod tests {
         assert_eq!(hp("ft-staging:x/y.git").as_deref(), Some("ft-staging x/y"));
     }
 }
+
+/// Слитый MR/PR ветки (для nest gc): (номер, sha последнего коммита MR). None — нет, нет glab/gh или входа.
+pub fn merged_mr(w: &Ws, branch: &str) -> Option<(String, String)> {
+    let (host, path) = host_path(&origin(w))?;
+    let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    if host == "github.com" {
+        let list = cmd(w, &["gh", "pr", "list", "--head", branch, "--state", "merged", "--limit", "1", "--json", "number,headRefOid"])?;
+        let p = list.as_array()?.first()?;
+        return Some((format!("#{}", p.get("number")?.as_u64()?), s(p, "headRefOid")));
+    }
+    let ep = format!("projects/{}/merge_requests?source_branch={}&state=merged&per_page=1", enc(&path).replace('/', "%2F"), enc(branch));
+    let list = cmd(w, &["glab", "api", "--hostname", &host, &ep])?;
+    let m = list.as_array()?.first()?;
+    Some((format!("!{}", m.get("iid")?.as_u64()?), s(m, "sha")))
+}

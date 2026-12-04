@@ -140,6 +140,8 @@ pub fn run(kind_arg: &str, account: &str) {
             if let Some(ws) = &old.ws { crate::watch::report(ws, "закрылся"); }
         }
         state::remove(&session);
+        // пространство с worktree, ветка влита — убрать (gc сам проверит, что агент правда закрыт, а не /clear)
+        if let Some(ws) = &env_ws { crate::gc::spawn(ws); }
         bar_refresh();
         return;
     }

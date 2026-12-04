@@ -1168,6 +1168,7 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
                 if !r.account.is_empty() { meta.push(format!("{} / {}", r.profile, r.account)); }
                 if !r.dir.is_empty() { meta.push(r.dir.replace(&home, "~")); }
                 if let Some(br) = crate::gitinfo::branch(&r.dir) { meta.push(format!("⎇ {br}")); }
+                if let Some(m) = crate::gc::mark(&r.name) { meta.push(format!("worktree: {m}")); }
                 for t in style::wrap(&meta.join(" · "), tw) { body.push((pad(t, muted), Some(i))); }
             }
         } else if g <= 1 || r.note.is_some() {
@@ -1240,6 +1241,9 @@ fn draw_detail(f: &mut Frame, app: &App, right: Rect) {
         }
         if let Some(br) = crate::gitinfo::branch(&r.dir) {
             lines.push(kv("ветка", vec![Span::styled(br, style::fg(c, "cyan"))]));
+        }
+        if let Some(m) = crate::gc::mark(&r.name) {
+            lines.push(kv("worktree", vec![Span::styled(m, style::fg(c, "green")), Span::styled("   ветка влита · nest gc", muted)]));
         }
         if !r.parent.is_empty() {
             lines.push(kv("бот", vec![Span::styled(r.parent.clone(), style::fg(c, "magenta"))]));

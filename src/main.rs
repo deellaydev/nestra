@@ -6,6 +6,7 @@
 //   nest setup [--remove]        — подключить/убрать хуки в settings.json каждого аккаунта
 //   nest hook                    — вызывается Claude Code (не вручную)
 //   nest profile … · nest account …  — профили и аккаунты (profile.rs)
+//   nest gc [--dry-run]          — убрать отработавшие worktree (gc.rs; ещё таймер и хук)
 //   nest docker [--profile П]    — Docker профилей: демон, контейнеры, память (docker.rs)
 //   nest board [имя]             — доски профиля: Excalidraw в окне Chrome (boards.rs)
 //   nest bar                     — строка для polybar
@@ -16,6 +17,7 @@ mod boards;
 mod bots;
 mod chain;
 mod docker;
+mod gc;
 mod inbox;
 mod limits;
 mod mcp;
@@ -70,6 +72,7 @@ fn main() {
         ["skills", rest @ ..] => skills::cli(rest),
         ["settings", rest @ ..] => settings::cli(rest),
         ["docker", rest @ ..] => docker::cli(rest),
+        ["gc", rest @ ..] => gc::cli(rest),
         ["board", rest @ ..] | ["boards", rest @ ..] => boards::cli(rest),
         ["plugins", rest @ ..] => skills::plugins_cli(rest),
         ["side", rest @ ..] => side::cli(rest),
@@ -188,6 +191,9 @@ fn help() {
   nest wake <имя>                   поднять спящее в фоне, не открывая окно
   nest sleep <имя>                  усыпить: агент закрыт, память свободна, разговор сохранён
   nest kill <имя>                   удалить из списка (папка и worktree остаются)
+  nest gc [--profile П] [--dry-run] [--only <имя>]
+                                    убрать отработавшие worktree: агент не занят, всё закоммичено и
+                                    отправлено, ветка влита (или её MR слит); остальное — «осталось: причина»
   nest ls                           список и статусы
   nest setup [--remove]             подключить/убрать хуки статуса (у каждого аккаунта Claude и Codex)
 
