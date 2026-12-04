@@ -65,6 +65,7 @@ fn main() {
         ["statusline"] => { limits::statusline(""); 0 }
         ["statusline", "--account", acc] => { limits::statusline(acc); 0 }
         ["profile", "list"] | ["profile", "ls"] | ["profiles"] => { profile_list(); 0 }
+        ["profile", "glab", name, rest @ ..] => profile_glab(name, rest),
         ["profile", "env", name, rest @ ..] => {
             // окружение, с которым nest запустит агента профиля (как при запуске: заодно соберёт правила
             // в папку аккаунта). Аккаунт — --account, иначе первый Claude-аккаунт профиля.
@@ -173,6 +174,8 @@ fn help() {
                                           (pre-push откажет в чужой; пусто — без ограничений)
   nest profile set <имя> …                те же ключи — поменять (git профиля: GIT_CONFIG_GLOBAL у
                                           агентов nest, includeIf по папке проектов в ~/.gitconfig)
+  nest profile glab <имя> [хост]          вход glab профиля (свой токен: GLAB_CONFIG_DIR у агентов профиля);
+                                          хост — по умолчанию из «пуш только в»
   nest profile env <имя> [--account А]    окружение агентов профиля (PATH с ssh профиля, GIT_CONFIG_GLOBAL)
   nest rules [--profile П]                правила агентов: общие (все профили) или профиля — в $EDITOR,
                                           потом собрать в CLAUDE.md / AGENTS.md каждого аккаунта
@@ -505,6 +508,29 @@ fn profile_list() {
         };
         println!("{:<12} {:<8} проекты {}  боты {}  {}\n             ssh: {}\n             аккаунты: {}", p.name, p.color, p.projects, p.bots, git, ssh,
                  if mine.is_empty() { "—".into() } else { mine.join(", ") });
+    }
+}
+
+/// nest profile glab <имя> [хост] — `glab auth login` в папке glab профиля (токен вводит владелец; nest
+/// его не видит). С окружением агента профиля: ssh и git профиля — для git-операций glab.
+fn profile_glab(name: &str, rest: &[&str]) -> i32 {
+    if name == profile::DEFAULT {
+        eprintln!("nest: у {} glab обычный (~/.config/glab-cli): glab auth login", profile::DEFAULT);
+        return 1;
+    }
+    if !profile::exists(name) { eprintln!("nest: нет профиля «{name}»"); return 1; }
+    let p = profile::get(name);
+    let Some(host) = rest.first().map(|h| h.to_string()).or_else(|| profile::glab_host(&p)) else {
+        eprintln!("nest: хост не знаю — nest profile glab {name} gitlab.example.com");
+        return 2;
+    };
+    let env = profile::env(name, None);
+    println!("вход glab профиля «{name}» на {host}: {}", util::expand(&profile::glab_dir(name).to_string_lossy()).display());
+    match std::process::Command::new("glab").args(["auth", "login", "--hostname", &host])
+        .envs(env.iter().map(|(k, v)| (k, v))).status() {
+        Ok(s) if s.success() => 0,
+        Ok(_) => 1,
+        Err(e) => { eprintln!("nest: glab: {e} (не установлен? он в packages.txt — sudo install.sh)"); 1 }
     }
 }
 

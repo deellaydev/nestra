@@ -3,6 +3,7 @@
 //   одновременно; в экране nest переключается только вид.
 //   ~/.local/share/nest/profiles/<имя>.json        {name, color, projects, bots, git_name, git_email, ssh_key, ssh_config}
 //   ~/.local/share/nest/profiles/<имя>/bin/        ssh, scp, sftp с -F <ssh_config> — впереди PATH агентов профиля
+//   ~/.local/share/nest/profiles/<имя>/glab/       GLAB_CONFIG_DIR агентов профиля (700; вход — владелец)
 //   ~/.local/share/nest/profiles/<имя>.git.conf    [user] и core.sshCommand профиля (для includeIf)
 //   ~/.local/share/nest/profiles/<имя>.gitconfig   GIT_CONFIG_GLOBAL агентов: общий ~/.gitconfig + .git.conf
 // АККАУНТ — отдельная папка конфигурации агента (логин, настройки, история, доверие папкам):
@@ -393,6 +394,44 @@ fn agent_path(p: &Profile) -> Option<String> {
     (path != cur).then_some(path)
 }
 
+// ---------- glab профиля ----------
+
+/// Папка конфигурации glab профиля (там его токен; сами не читаем). У deellay — обычная glab.
+pub fn glab_dir(name: &str) -> PathBuf {
+    profiles_dir().join(name).join("glab")
+}
+
+/// Создать папку glab профиля (700). У deellay ничего не создаёт.
+pub fn ensure_glab(name: &str) -> Result<PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let d = glab_dir(name);
+    fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+    fs::set_permissions(&d, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+    Ok(d)
+}
+
+/// GLAB_CONFIG_DIR агента: своя папка у профиля; у deellay — ничего, но если nest запущен из агента
+/// другого профиля (переменная унаследована) — обратно на обычную ~/.config/glab-cli.
+fn glab_env(p: &Profile) -> Option<String> {
+    if p.name != DEFAULT {
+        return ensure_glab(&p.name).ok().map(|d| d.to_string_lossy().into_owned());
+    }
+    let inherited = std::env::var("GLAB_CONFIG_DIR").ok()?;
+    std::path::Path::new(&inherited).starts_with(profiles_dir()).then(|| {
+        std::env::var("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|_| home().join(".config"))
+            .join("glab-cli").to_string_lossy().into_owned()
+    })
+}
+
+/// Хост GitLab профиля для входа glab: из первого шаблона «пуш только в» (gitlab.example.com:группа/* → хост).
+pub fn glab_host(p: &Profile) -> Option<String> {
+    let r = p.remotes.first()?;
+    let r = r.split("://").last().unwrap_or(r);
+    let r = r.rsplit('@').next().unwrap_or(r);
+    let host = r.split([':', '/']).next().unwrap_or("").to_string();
+    (!host.is_empty() && !host.contains('*')).then_some(host)
+}
+
 /// Список разрешённых репозиториев из строки: через запятую или пробел.
 pub fn parse_remotes(s: &str) -> Vec<String> {
     s.split([',', ' ', '\n']).map(str::trim).filter(|x| !x.is_empty()).map(str::to_string).collect()
@@ -521,6 +560,9 @@ pub fn env(profile: &str, account: Option<&Account>) -> Vec<(String, String)> {
     }
     if let Some(path) = agent_path(&p) {
         out.push(("PATH".into(), path));
+    }
+    if let Some(g) = glab_env(&p) {
+        out.push(("GLAB_CONFIG_DIR".into(), g));
     }
     out
 }
