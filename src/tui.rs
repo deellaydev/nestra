@@ -486,6 +486,13 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                 crate::atlas::open();
                 return true;
             }
+            KeyCode::Char('W') | KeyCode::Char('Ц') => {
+                // доски профиля (Excalidraw в окне Chrome): вид профиля, иначе профиль выбранной строки
+                let prof = app.view.clone().or_else(|| app.current().map(|r| r.profile.clone()))
+                    .unwrap_or_else(|| crate::profile::DEFAULT.into());
+                crate::boards::open_bg(&prof);
+                return true;
+            }
             KeyCode::Char('c') => {
                 let pick = app.current().filter(|r| r.note.is_none() && (r.session.is_some() || r.sleep.is_some()))
                     .map(|r| (r.name.clone(), r.profile.clone(), r.kind.clone(), r.account.clone()));
@@ -1522,7 +1529,7 @@ fn draw_pform(f: &mut Frame, app: &App, pf: &PForm, title: Style) {
 
 /// `?` — все клавиши экрана.
 fn draw_help(f: &mut Frame, app: &App, title: Style) {
-    const KEYS: [(&str, &str); 36] = [
+    const KEYS: &[(&str, &str)] = &[
         ("Enter", "открыть пространство в окне (спящее — поднять)"),
         ("↑↓ / j k", "выбор"),
         ("n", "новое пространство"),
@@ -1545,6 +1552,7 @@ fn draw_help(f: &mut Frame, app: &App, title: Style) {
         ("", "r правила профиля, g общие правила (всем агентам),"),
         ("", "m MCP профиля: аккаунты, боты, проекты (только имена)"),
         ("A", "nest atlas: карта настроек агентов на весь экран"),
+        ("W", "доски профиля (Excalidraw): нарисовать и → агенту"),
         ("?", "эта подсказка"),
         ("", ""),
         ("", "Окно бота: слева боты и агенты профиля, справа воркеры,"),

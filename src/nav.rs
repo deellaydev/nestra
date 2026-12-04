@@ -89,6 +89,10 @@ pub fn run(bot: &str) -> std::io::Result<()> {
                     KeyCode::Home | KeyCode::Char('g') => { app.sel = 0; None }
                     KeyCode::End | KeyCode::Char('G') => { app.sel = last; None }
                     KeyCode::Enter => Some(app.sel),
+                    KeyCode::Char('W') | KeyCode::Char('w') | KeyCode::Char('ц') | KeyCode::Char('Ц') => {
+                        crate::boards::open_bg(&app.data.profile); // доски профиля бота
+                        None
+                    }
                     KeyCode::Esc => { back(bot); None }
                     _ => None,
                 },
@@ -192,7 +196,7 @@ fn draw(f: &mut Frame, app: &mut App) {
         body.push((section(c, "агенты · 0", w), None));
         body.push((Line::styled(" нет пространств без бота", muted), None));
     }
-    let foot = vec![Line::styled(format!(" {}", clip("Enter/клик открыть · q убрать", w.saturating_sub(1))), muted)];
+    let foot = vec![Line::styled(format!(" {}", clip("Enter/клик открыть · w доски · q убрать", w.saturating_sub(1))), muted)];
     let body_h = (area.height as usize).saturating_sub(foot.len() + 1);
     let from = body.iter().position(|(_, i)| *i == Some(app.sel)).unwrap_or(0);
     let to = body.iter().rposition(|(_, i)| *i == Some(app.sel)).map(|x| x + 1).unwrap_or(0);
