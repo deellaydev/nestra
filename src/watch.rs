@@ -67,7 +67,8 @@ fn tell(bot: &str, line: &str) {
     }
 }
 
-fn keep(bot: &str, line: &str) {
+/// Отложить строку для пространства: агент получит её с UserPromptSubmit или flush.
+pub fn keep(bot: &str, line: &str) {
     let p = pending(bot);
     let _ = fs::create_dir_all(p.parent().unwrap());
     let mut t = fs::read_to_string(&p).unwrap_or_default();

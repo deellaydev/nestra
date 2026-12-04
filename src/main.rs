@@ -314,6 +314,16 @@ fn send(name: &str, text: &str) -> i32 {
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
     reg::asked(name);
+    if tmux::attached(name) {
+        // окно открыто — владелец может набирать текст, печать смешала бы его с нашим
+        let from = std::env::var("NEST_WS").ok().filter(|w| !w.is_empty() && w != name);
+        watch::keep(name, &match &from { Some(f) => format!("[nest] от {f}: {text}"), None => text.to_string() });
+        let title = match &from { Some(f) => format!("{name}: сообщение от {f}"), None => format!("{name}: сообщение") };
+        let note = "агент получит с твоим следующим сообщением";
+        util::fire("notify-send", &["-a", "nest", "-i", "utilities-terminal", "-u", "normal", &title, &format!("{text}\n{note}")]);
+        println!("{title} — {note}");
+        return 0;
+    }
     tmux::send(name, text);
     0
 }
