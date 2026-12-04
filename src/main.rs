@@ -14,6 +14,7 @@ mod inbox;
 mod limits;
 mod mcp;
 mod nav;
+mod gitinfo;
 mod history;
 mod hook;
 mod profile;

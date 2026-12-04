@@ -278,6 +278,9 @@ struct Item {
     ws: String,   // имя пространства — по нему открываем
     name: String, // что показываем: название (r) или имя
     st: Status,
+    rec: Ws,      // запись реестра — для запроса MR (папка, окружение профиля)
+    branch: Option<String>,
+    mr: Option<crate::gitinfo::Mr>,
 }
 
 struct Job {
@@ -303,10 +306,18 @@ fn load(bot: &str) -> Data {
     let Some(w) = reg::load(bot) else { return Data { missing: true, ..Default::default() } };
     let agents = state::all();
     let live: Vec<String> = tmux::sessions().into_iter().map(|s| s.name).collect();
-    let mut items: Vec<Item> = reg::all().into_iter().filter(|x| x.parent == bot).map(|x| Item {
-        name: if x.title.is_empty() { x.name.clone() } else { x.title.clone() },
-        st: status(&x, &agents, &live),
-        ws: x.name,
+    let mut items: Vec<Item> = reg::all().into_iter().filter(|x| x.parent == bot).map(|x| {
+        let branch = crate::gitinfo::branch(&x.dir);
+        // MR из кэша — только если он про ту же ветку
+        let mr = branch.as_ref().and_then(|b| crate::gitinfo::cached(&x.name).filter(|c| &c.1 == b)).and_then(|c| c.2);
+        Item {
+            name: if x.title.is_empty() { x.name.clone() } else { x.title.clone() },
+            st: status(&x, &agents, &live),
+            ws: x.name.clone(),
+            rec: x,
+            branch,
+            mr,
+        }
     }).collect();
     items.sort_by(|a, b| a.st.rank.cmp(&b.st.rank).then(a.name.cmp(&b.name)));
     let inbox = crate::inbox::all();
@@ -330,7 +341,7 @@ fn load(bot: &str) -> Data {
 
 fn files_of(bot: &str) -> Vec<PathBuf> {
     let mut v = vec![crate::util::agents_dir(), crate::util::data_dir().join("workspaces"),
-                     crate::util::data_dir().join("inbox"),
+                     crate::util::data_dir().join("inbox"), crate::gitinfo::cache_dir(),
                      crate::util::state_dir().join("events"), crate::util::state_dir().join("limits")];
     if let Some(w) = reg::load(bot) {
         let d = Path::new(&w.dir);
@@ -451,6 +462,7 @@ fn start_job(bot: &str, n: u32) {
 }
 
 struct App {
+    busy: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>, // MR спрашиваются сейчас
     bot: String,
     data: Data,
     sel: usize,  // воркеры, потом джобы
@@ -473,7 +485,7 @@ impl App {
 }
 
 fn run(bot: &str) -> std::io::Result<()> {
-    let mut app = App { bot: bot.to_string(), data: load(bot), sel: 0, keep: 0, hits: vec![], next: HashMap::new(), c: Colors::load() };
+    let mut app = App { busy: Default::default(), bot: bot.to_string(), data: load(bot), sel: 0, keep: 0, hits: vec![], next: HashMap::new(), c: Colors::load() };
     let files = files_of(bot);
     let mut seen = stamp_of(&files);
     let mut loaded = Instant::now();
@@ -486,9 +498,10 @@ fn run(bot: &str) -> std::io::Result<()> {
         if let Err(e) = terminal.draw(|f| draw(f, &mut app)) {
             break Err(e);
         }
+        ask_mr(&app);
         if event::poll(Duration::from_secs(2))? {
             let last = app.total().saturating_sub(1);
-            // (пункт, действие): 'o' — открыть / показать ответ, 'r' — запустить джобу
+            // (пункт, действие): 'o' — открыть / показать ответ, 'r' — запустить джобу, 'm' — MR в браузере
             let act: Option<(usize, char)> = match event::read()? {
                 Event::Key(k) if k.kind == KeyEventKind::Press => match k.code {
                     KeyCode::Char('q') | KeyCode::Char('й') => {
@@ -502,6 +515,7 @@ fn run(bot: &str) -> std::io::Result<()> {
                     KeyCode::End | KeyCode::Char('G') => { app.sel = last; None }
                     KeyCode::Enter => Some((app.sel, 'o')),
                     KeyCode::Char('r') | KeyCode::Char('к') => Some((app.sel, 'r')),
+                    KeyCode::Char('o') | KeyCode::Char('щ') => Some((app.sel, 'm')),
                     KeyCode::Esc => { back(bot); None }
                     _ => None,
                 },
@@ -518,6 +532,10 @@ fn run(bot: &str) -> std::io::Result<()> {
                     match what {
                         'r' => start_job(bot, j.n),
                         _ => show_job(bot, j.n),
+                    }
+                } else if what == 'm' {
+                    if let Some(url) = app.data.items.get(i).and_then(|it| it.mr.as_ref()).map(|m| m.url.clone()).filter(|u| u.starts_with("https://")) {
+                        crate::util::fire("xdg-open", &[&url]);
                     }
                 } else if what == 'o' {
                     if let Some(it) = app.data.items.get(i) { crate::ws::open(&it.ws); }
@@ -542,6 +560,43 @@ fn run(bot: &str) -> std::io::Result<()> {
     let _ = execute!(std::io::stdout(), event::DisableMouseCapture);
     ratatui::restore();
     result
+}
+
+/// MR воркеров — фоном: у кого есть ветка и кэш устарел (MR_EVERY) или он про другую ветку, и кого не
+/// спрашивают уже сейчас. Панель есть только пока окно бота открыто — значит, и спрашиваем только тогда.
+fn ask_mr(app: &App) {
+    for it in &app.data.items {
+        let Some(b) = it.branch.clone() else { continue };
+        if !crate::gitinfo::stale(&it.ws, &b) { continue; }
+        let Ok(mut busy) = app.busy.lock() else { continue };
+        if !busy.insert(it.ws.clone()) { continue; }
+        let (w, set) = (it.rec.clone(), app.busy.clone());
+        std::thread::spawn(move || {
+            crate::gitinfo::fetch(&w, &b);
+            if let Ok(mut s) = set.lock() { s.remove(&w.name); }
+        });
+    }
+}
+
+/// MR коротко: «!123», «!123 черн.», «!123 слит», «!123 закр.» + пайплайн ✓ ✗ ◐ + одобрения «+2».
+fn mr_spans(m: &crate::gitinfo::Mr, app: &App, bg: Style) -> Vec<Span<'static>> {
+    let (word, c) = match m.state.as_str() {
+        "draft" => (" черн.", "muted"),
+        "merged" => (" слит", "magenta"),
+        "closed" => (" закр.", "muted"),
+        _ => ("", "accent"),
+    };
+    let mut v = vec![Span::styled(format!("{}{word}", m.num), bg.fg(app.col(c)))];
+    match m.pipe.as_str() {
+        "ok" => v.push(Span::styled(" ✓", bg.fg(app.col("green")))),
+        "fail" => v.push(Span::styled(" ✗", bg.fg(app.col("red")))),
+        "run" => v.push(Span::styled(" ◐", bg.fg(app.col("yellow")))),
+        _ => {}
+    }
+    if m.approvals > 0 {
+        v.push(Span::styled(format!(" +{}", m.approvals), bg.fg(app.col("green"))));
+    }
+    v
 }
 
 fn draw(f: &mut Frame, app: &mut App) {
@@ -582,7 +637,9 @@ fn draw(f: &mut Frame, app: &mut App) {
     }
     let mcp = if d.mcp.is_empty() { "нет".to_string() } else { d.mcp.join(", ") };
     foot.push(Line::from(vec![Span::styled(" MCP ", muted), Span::raw(clip(&mcp, w.saturating_sub(6)))]));
-    let hint = if app.job(app.sel).is_some() { "Enter ответ · r запустить · q убрать" } else { "Enter/клик открыть · q убрать" };
+    let has_mr = d.items.get(app.sel).map(|it| it.mr.is_some()).unwrap_or(false);
+    let hint = if app.job(app.sel).is_some() { "Enter ответ · r запустить · q убрать" }
+               else if has_mr { "Enter открыть · o MR · q убрать" } else { "Enter/клик открыть · q убрать" };
     foot.push(Line::styled(format!(" {}", clip(hint, w.saturating_sub(1))), muted));
 
     // список: (строка, пункт) — воркеры, потом джобы
@@ -613,8 +670,36 @@ fn draw(f: &mut Frame, app: &mut App) {
         ])
     };
     for (i, it) in d.items.iter().enumerate() {
+        // «▸◐ bp-529 работает 1м ⎇ nest/bp-529 !123 ✓»: имя не уже 8, остальное — ветке (обрезается с …)
+        let on = i == app.sel;
+        let bg = if on { Style::new().bg(app.col("surface")) } else { Style::new() };
+        let c = Style::new().fg(app.col(it.st.color));
         let tail = format!(" {} {}", it.st.label, age(it.st.since));
-        body.push((row(i == app.sel, it.st.icon, it.st.color, &it.name, tail, app), Some(i)));
+        let mr = it.mr.as_ref().map(|m| mr_spans(m, app, bg)).unwrap_or_default();
+        let mr_w: usize = mr.iter().map(|s| s.content.chars().count()).sum::<usize>() + if mr.is_empty() { 0 } else { 1 };
+        let tail_w = tail.chars().count();
+        let name_min = it.name.chars().count().min(8);
+        let room = w.saturating_sub(3 + name_min + tail_w + mr_w + 3);
+        let branch = it.branch.as_ref().filter(|_| room >= 4).map(|b| clip(b, room));
+        let br_w = branch.as_ref().map(|b| b.chars().count() + 3).unwrap_or(0);
+        let name = clip(&it.name, w.saturating_sub(3 + tail_w + br_w + mr_w).max(1));
+        let gap = w.saturating_sub(3 + name.chars().count() + tail_w + br_w + mr_w);
+        let mut l = vec![
+            Span::styled(if on { "▸" } else { " " }, bg.fg(app.col("accent"))),
+            Span::styled(format!("{} ", it.st.icon), bg.patch(c)),
+            Span::styled(name, bg.add_modifier(Modifier::BOLD)),
+            Span::styled(" ".repeat(gap), bg),
+            Span::styled(tail, bg.patch(c)),
+        ];
+        if let Some(b) = branch {
+            l.push(Span::styled(" ⎇ ", bg.fg(app.col("muted"))));
+            l.push(Span::styled(b, bg.fg(app.col("cyan"))));
+        }
+        if !mr.is_empty() {
+            l.push(Span::styled(" ", bg));
+            l.extend(mr);
+        }
+        body.push((Line::from(l), Some(i)));
         body.push((Line::styled(format!("   {}", clip(&it.st.line, w.saturating_sub(4))), muted), Some(i)));
     }
     body.push((Line::raw(""), None));
