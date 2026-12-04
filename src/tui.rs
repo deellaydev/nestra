@@ -1075,8 +1075,8 @@ fn draw_nav(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(l), inner);
 }
 
-/// Средний список: группы по статусу; карточка — имя и метка агента / время, ниже — что делает
-/// (muted, одна строка); у выбранного — всё целиком с переносом, профиль, папка, ветка.
+/// Средний список: группы по статусу; у каждого (и у выбранного) одна строка — значок, имя, агент,
+/// время; агенты бота — веткой под ним. Подробности — только в правой карточке.
 fn draw_list(f: &mut Frame, app: &App, area: Rect) {
     let c = &app.c;
     let muted = style::muted(c);
@@ -1099,7 +1099,6 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
         f.render_widget(Paragraph::new(l), inner);
         return;
     }
-    let home = crate::util::home().to_string_lossy().to_string();
     let mut body: Vec<(Line, Option<usize>)> = vec![(Line::raw(""), None)];
     let mut last_group = usize::MAX;
     for (i, r) in app.rows.iter().enumerate() {
@@ -1133,56 +1132,6 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
         ];
         let right = vec![kind_tag(app, r, bg), Span::styled(format!("{:>4} ", age(r.since)), bg.patch(muted))];
         body.push((style::spread(left, right, w, bg), Some(i)));
-        let indent = if under { "      " } else { "    " };
-        let (msg, task) = row_text(r);
-        // откуда: профиль (в виде «все», если их несколько) и бот-хозяин (если не под ним)
-        let mut whence: Vec<Span<'static>> = Vec::new();
-        if many && app.view.is_none() && r.note.is_none() && !under {
-            whence.push(Span::styled(format!("{}  ", r.profile), bg.fg(app.profile_color(&r.profile))));
-        }
-        if !r.parent.is_empty() && !under && r.note.is_none() {
-            whence.push(Span::styled(format!("⑂ {}  ", r.parent), bg.patch(style::fg(c, "magenta"))));
-        }
-        if r.kids[3] > 0 {
-            whence.push(Span::styled(format!("⑂{} ", r.kids[3]), bg.patch(muted)));
-            whence.extend(style::counts(c, &[(style::WAITING, r.kids[0]), (style::WORKING, r.kids[1]), (style::DONE, r.kids[2])])
-                .into_iter().map(|s| { let st = bg.patch(s.style); s.style(st) }));
-            whence.push(Span::styled("  ", bg));
-        }
-        if on {
-            let pad = |t: String, st: Style| style::spread(vec![style::bar(c, true), Span::styled(format!("{indent}{t}"), bg.patch(st))], vec![], w, bg);
-            let tw = w.saturating_sub(indent.len() + 2);
-            if !whence.is_empty() {
-                let mut l = vec![style::bar(c, true), Span::styled(indent.to_string(), bg)];
-                l.extend(whence);
-                body.push((style::spread(l, vec![], w, bg), Some(i)));
-            }
-            let mc = if r.note.is_some() { Style::new() } else if mk == style::WAITING { style::fg(c, "red") } else { Style::new() };
-            for t in style::wrap(&msg, tw) { body.push((pad(t, mc), Some(i))); }
-            if !task.is_empty() && task != msg {
-                let what = if r.note.is_some() { "по задаче: " } else { "задача: " };
-                for t in style::wrap(&format!("{what}{task}"), tw) { body.push((pad(t, muted), Some(i))); }
-            }
-            if r.note.is_none() {
-                let mut meta = Vec::new();
-                if !r.account.is_empty() { meta.push(format!("{} / {}", r.profile, r.account)); }
-                if !r.dir.is_empty() { meta.push(r.dir.replace(&home, "~")); }
-                if let Some(br) = crate::gitinfo::branch(&r.dir) { meta.push(format!("⎇ {br}")); }
-                for t in style::wrap(&meta.join(" · "), tw) { body.push((pad(t, muted), Some(i))); }
-            }
-        } else if g <= 1 || r.note.is_some() {
-            // срочное и работающее — второй строкой что делает; остальное — одной строкой
-            let text = if msg.is_empty() { task } else { msg };
-            let mut l = vec![Span::raw(" "), Span::raw(indent.to_string())];
-            l.extend(whence);
-            l.push(Span::styled(text.lines().find(|x| !x.trim().is_empty()).unwrap_or("").to_string(), muted));
-            body.push((style::spread(l, vec![], w.saturating_sub(1), Style::new()), Some(i)));
-        }
-        // воздух между карточками срочного и работающего; агенты бота — вплотную к нему
-        let next_under = r.note.is_none() && app.rows.get(i + 1).map(|x| x.depth > 0 && (x.parent == r.name || x.parent == r.parent)).unwrap_or(false);
-        if g <= 1 && !next_under && app.rows.get(i + 1).map(|x| x.group() == g).unwrap_or(false) {
-            body.push((Line::raw(""), None));
-        }
     }
     let h = inner.height as usize;
     let from = body.iter().position(|(_, x)| *x == Some(app.sel)).unwrap_or(0);

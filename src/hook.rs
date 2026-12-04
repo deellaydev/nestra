@@ -184,7 +184,10 @@ pub fn run(kind_arg: &str, account: &str) {
     match event.as_str() {
         "SessionStart" => state::touch(&mut a, St::Idle),
         "UserPromptSubmit" => {
-            a.task = clip(&s("prompt"), 300);
+            // служебные вставки Claude (фоновая задача закончилась и т.п.) — не сообщение владельца
+            if !is_service(&s("prompt")) {
+                a.task = clip(&s("prompt"), 300);
+            }
             a.msg.clear();
             state::touch(&mut a, St::Working);
         }
@@ -270,7 +273,7 @@ pub fn run(kind_arg: &str, account: &str) {
     }
     state::save(&a);
     if let Some(ws) = &a.ws {
-        let task = (event == "UserPromptSubmit").then_some(a.task.as_str());
+        let task = (event == "UserPromptSubmit" && !is_service(&s("prompt"))).then_some(a.task.as_str());
         reg::note(ws, &session, task, if claude { &transcript } else { "" });
         // единственный случай, когда хук пишет в stdout: строки от воркеров, накопленные, пока окно
         // бота было открыто, — вместе с этим сообщением владельца
@@ -321,4 +324,22 @@ fn describe(input: &Value) -> String {
 pub fn bar_refresh() {
     fire("polybar-msg", &["action", "#nest.hook.0"]);
     crate::util::i3_tick("nest");
+}
+
+/// Промпт — служебная вставка Claude Code, а не текст владельца.
+fn is_service(prompt: &str) -> bool {
+    const TAGS: [&str; 6] = ["task-notification", "system-reminder", "local-command-stdout",
+        "local-command-caveat", "command-name", "bash-stdout"];
+    prompt.trim_start().strip_prefix('<').is_some_and(|r| TAGS.iter().any(|t| r.starts_with(t)))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn service_prompts() {
+        assert!(super::is_service("<task-notification> <task-id>x</task-id>"));
+        assert!(super::is_service("  \n<system-reminder>…"));
+        assert!(!super::is_service("сделай <b>это</b>"));
+        assert!(!super::is_service("<div> в html поправь"));
+    }
 }
