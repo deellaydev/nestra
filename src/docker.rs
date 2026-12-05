@@ -10,6 +10,13 @@
 //     /etc/systemd/user/docker-.slice.d/delyos.conf (4G/5G), свой — поле профиля docker_mem →
 //     ~/.config/systemd/user/docker-<экз>.slice.d/nest-mem.conf.
 // Агентам профиля — DOCKER_HOST на сокет профиля и свой DOCKER_CONFIG (входы в реестры — у каждого свои).
+// Изолированный профиль ("isolated": true, есть пользователь ag-<профиль>; docs/agent-users.md, Docker) — Docker
+//   у агента: в его systemd --user (linger) обычный набор docker.socket → dockerd-proxy → docker.service, сокеты в
+//   /run/user/<uid агента> (700 — владельцу и другим агентам закрыты), данные /home/ag-<п>/.local/share/docker,
+//   daemon.json — ~/.config/docker агента (копия резерва подсетей ~/.config/docker-<п>/daemon.json владельца),
+//   slice — docker-<экз>.slice (drop-in docker.service.d/nest-slice.conf у агента). Всё, что nest делает с этим
+//   Docker (systemctl, API, docker CLI, файлы), — от имени агента (cmd → iso::command_of: sudo -n -u ag-<п>).
+//   Старые данные профиля у владельца (~/.local/share/docker-<п>) не переносятся и не удаляются (migrate_plan).
 // Состояние (nest docker, панель бота): спящий демон не будим — сначала `systemctl --user show` службы, и
 // только у работающей — API прямо на сокет dockerd (мимо прокси, как docker-idle: иначе проверка держала бы
 // прокси и простой не наступал). Память и CPU контейнеров — из их cgroup (docker-<id>.scope в slice профиля).
@@ -38,14 +45,48 @@ pub fn inst(p: &str) -> String {
     p.replace('-', "\\x2d")
 }
 
+/// Пользователь ag-<п>, если Docker профиля — у него (профиль изолирован и пользователь есть).
+fn agent(p: &str) -> Option<crate::iso::User> {
+    if !profile::isolated(p) { return None; }
+    crate::iso::user(&format!("ag-{p}"))
+}
+/// Обычный (не шаблонный) набор юнитов: основной профиль владельца и изолированный (у агента один профиль).
+fn plain(p: &str) -> bool {
+    p == DEFAULT || agent(p).is_some()
+}
+/// %t менеджера, где живёт Docker профиля.
+fn rt(p: &str) -> PathBuf {
+    agent(p).map(|u| PathBuf::from(format!("/run/user/{}", u.uid))).unwrap_or_else(runtime)
+}
+/// %h менеджера, где живёт Docker профиля.
+fn home_of(p: &str) -> PathBuf {
+    agent(p).map(|u| u.home).unwrap_or_else(home)
+}
+
+/// Команда prog для Docker профиля (DOCKER_HOST — его сокет): изолирован — от имени ag-<п> с его
+/// XDG_RUNTIME_DIR (его systemd --user; сокеты в /run/user/<uid> владельцу закрыты), иначе — от владельца.
+pub fn cmd(p: &str, prog: &str) -> Command {
+    let mut env = vec![("DOCKER_HOST".to_string(), format!("unix://{}", sock(p).display()))];
+    let mut c = if agent(p).is_some() {
+        env.push(("XDG_RUNTIME_DIR".into(), rt(p).to_string_lossy().into_owned()));
+        crate::iso::command_of(p, prog, &env)
+    } else {
+        let mut c = Command::new(prog);
+        c.envs(env);
+        c
+    };
+    c.env_remove("DOCKER_CONTEXT").stdin(std::process::Stdio::null());
+    c
+}
+
 pub fn service(p: &str) -> String {
-    if p == DEFAULT { "docker.service".into() } else { format!("docker@{}.service", inst(p)) }
+    if plain(p) { "docker.service".into() } else { format!("docker@{}.service", inst(p)) }
 }
 fn proxy(p: &str) -> String {
-    if p == DEFAULT { "dockerd-proxy.service".into() } else { format!("dockerd-proxy@{}.service", inst(p)) }
+    if plain(p) { "dockerd-proxy.service".into() } else { format!("dockerd-proxy@{}.service", inst(p)) }
 }
 pub fn socket_unit(p: &str) -> String {
-    if p == DEFAULT { "docker.socket".into() } else { format!("docker@{}.socket", inst(p)) }
+    if plain(p) { "docker.socket".into() } else { format!("docker@{}.socket", inst(p)) }
 }
 pub fn slice(p: &str) -> String {
     format!("docker-{}.slice", inst(p))
@@ -53,35 +94,45 @@ pub fn slice(p: &str) -> String {
 
 /// Сокет для docker CLI (DOCKER_HOST): слушает systemd, первое обращение будит демон.
 pub fn sock(p: &str) -> PathBuf {
-    runtime().join(if p == DEFAULT { "docker.sock".into() } else { format!("docker-{p}.sock") })
+    rt(p).join(if plain(p) { "docker.sock".into() } else { format!("docker-{p}.sock") })
 }
 /// Сокет самого dockerd — только для проверок работающего демона (не будит и не держит прокси).
 fn dockerd_sock(p: &str) -> PathBuf {
-    runtime().join(if p == DEFAULT { "dockerd.sock".into() } else { format!("dockerd-{p}.sock") })
+    rt(p).join(if plain(p) { "dockerd.sock".into() } else { format!("dockerd-{p}.sock") })
 }
 /// pid-файл dockerd: появляется при старте и уходит при остановке — по нему панель бота замечает смену.
 pub fn pidfile(p: &str) -> PathBuf {
-    runtime().join(if p == DEFAULT { "docker.pid".into() } else { format!("docker-{p}.pid") })
+    rt(p).join(if plain(p) { "docker.pid".into() } else { format!("docker-{p}.pid") })
 }
 // Пути — от $HOME, не от XDG_*: юниты берут %h/.local/share и %h/.config, а systemd --user читает
 // drop-in из ~/.config/systemd/user своего окружения, а не нашего.
 pub fn data_root(p: &str) -> PathBuf {
-    home().join(".local/share").join(if p == DEFAULT { "docker".into() } else { format!("docker-{p}") })
+    home_of(p).join(".local/share").join(if plain(p) { "docker".into() } else { format!("docker-{p}") })
 }
 fn config_home() -> PathBuf {
     home().join(".config")
 }
 pub fn daemon_json(p: &str) -> PathBuf {
-    config_home().join(if p == DEFAULT { "docker".into() } else { format!("docker-{p}") }).join("daemon.json")
+    home_of(p).join(".config").join(if plain(p) { "docker".into() } else { format!("docker-{p}") }).join("daemon.json")
+}
+/// Резерв подсетей профиля у владельца: у профилей владельца это и есть их daemon.json, у изолированного —
+/// образец для daemon.json агента (по этим файлам выбираются свободные подсети — без пересечений с агентами).
+fn reserve(p: &str) -> PathBuf {
+    config_home().join(format!("docker-{p}")).join("daemon.json")
 }
 /// DOCKER_CONFIG агентов профиля (config.json: входы в реестры, контексты) — рядом с glab профиля.
 fn client_dir(p: &str) -> PathBuf {
+    if let Some(u) = agent(p) { return u.home.join(".docker"); } // его дом: создаст сам docker при первом входе
     crate::util::data_dir().join("profiles").join(p).join("docker")
 }
 
 /// Окружение агента: DOCKER_HOST и DOCKER_CONFIG профиля. У deellay — ничего (контекст «rootless»), но если
 /// nest запущен из агента другого профиля (переменные унаследованы) — обратно на свои.
 pub fn env(p: &str) -> Vec<(String, String)> {
+    if agent(p).is_some() {
+        return vec![("DOCKER_HOST".into(), format!("unix://{}", sock(p).display())),
+                    ("DOCKER_CONFIG".into(), client_dir(p).to_string_lossy().into_owned())];
+    }
     if p != DEFAULT {
         let d = client_dir(p);
         if fs::create_dir_all(&d).is_ok() {
@@ -105,8 +156,15 @@ pub fn env(p: &str) -> Vec<(String, String)> {
 
 // ---------- включить / выключить демон профиля ----------
 
-fn systemctl(args: &[&str]) -> Result<String, String> {
-    let o = Command::new("systemctl").arg("--user").args(args).output().map_err(|e| format!("systemctl: {e}"))?;
+/// systemctl --user менеджера, где живёт Docker профиля p.
+fn systemctl(p: &str, args: &[&str]) -> Result<String, String> {
+    run_systemctl(cmd(p, "systemctl"), args)
+}
+fn owner_systemctl(args: &[&str]) -> Result<String, String> {
+    run_systemctl(Command::new("systemctl"), args)
+}
+fn run_systemctl(mut c: Command, args: &[&str]) -> Result<String, String> {
+    let o = c.arg("--user").args(args).output().map_err(|e| format!("systemctl: {e}"))?;
     if o.status.success() {
         Ok(String::from_utf8_lossy(&o.stdout).into_owned())
     } else {
@@ -123,8 +181,8 @@ fn installed() -> bool {
 /// первый, которого нет в daemon.json других профилей. У deellay — стандартные Docker (172.17…, 192.168…).
 /// Сеть у каждого демона и так своя (rootlesskit: свой netns), разные подсети — чтобы адреса не путались.
 fn ensure_daemon_json(p: &str) -> Result<Option<PathBuf>, String> {
-    let f = daemon_json(p);
-    if p == DEFAULT || f.exists() {
+    let f = reserve(p);
+    if f.exists() {
         return Ok(None);
     }
     let used: Vec<u32> = fs::read_dir(config_home()).into_iter().flatten().flatten()
@@ -141,7 +199,7 @@ fn ensure_daemon_json(p: &str) -> Result<Option<PathBuf>, String> {
 
 /// Лимит памяти профиля (поле docker_mem) → drop-in slice. Пусто — файла нет, действует общий (4G/5G).
 fn mem_dropin(p: &str) -> PathBuf {
-    config_home().join("systemd/user").join(format!("{}.d", slice(p))).join("nest-mem.conf")
+    home_of(p).join(".config/systemd/user").join(format!("{}.d", slice(p))).join("nest-mem.conf")
 }
 
 /// «6G», «1500M», «6g» → байты.
@@ -173,22 +231,36 @@ pub fn apply_mem(p: &str) -> Result<bool, String> {
                           [Slice]\nMemoryHigh={}M\nMemoryMax={}M\n", high >> 20, max >> 20))
         }
     };
-    let old = fs::read_to_string(&f).ok();
-    if old == want {
+    if !put(p, &f, want.as_deref(), false)? {
         return Ok(false);
     }
-    match &want {
-        Some(text) => {
-            fs::create_dir_all(f.parent().unwrap()).map_err(|e| e.to_string())?;
-            fs::write(&f, text).map_err(|e| format!("{}: {e}", f.display()))?;
-        }
-        None => {
-            let _ = fs::remove_file(&f);
-            let _ = fs::remove_dir(f.parent().unwrap());
-        }
-    }
-    let _ = systemctl(&["daemon-reload"]); // лимит работающего slice меняется сразу
+    let _ = systemctl(p, &["daemon-reload"]); // лимит работающего slice меняется сразу
     Ok(true)
+}
+
+/// Записать файл text (None — удалить, и папку, если опустела); only_new — только если файла нет.
+/// Ok(true) — файл поменялся. У изолированного профиля — от имени агента (его дом владельцу открыт не весь).
+fn put(p: &str, f: &Path, text: Option<&str>, only_new: bool) -> Result<bool, String> {
+    const SH: &str = r#"f=$1
+if [ "$2" = rm ]; then [ -e "$f" ] || exit 3; rm -f "$f" && { rmdir "${f%/*}" 2>/dev/null; exit 0; }; exit 1; fi
+t=$(cat; echo .); t=${t%.}
+if [ -e "$f" ]; then [ "$2" = new ] && exit 3; [ "$(cat "$f"; echo .)" = "$t." ] && exit 3; fi
+mkdir -p "${f%/*}" && printf %s "$t" > "$f""#;
+    let mode = match (text, only_new) { (None, _) => "rm", (Some(_), true) => "new", _ => "set" };
+    let mut ch = cmd(p, "sh").args(["-c", SH, "sh"]).arg(f).arg(mode)
+        .stdin(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().map_err(|e| format!("sh: {e}"))?;
+    let _ = ch.stdin.take().unwrap().write_all(text.unwrap_or("").as_bytes());
+    let o = ch.wait_with_output().map_err(|e| e.to_string())?;
+    match o.status.code() {
+        Some(0) => Ok(true),
+        Some(3) => Ok(false),
+        _ => Err(format!("{}: {}", f.display(), String::from_utf8_lossy(&o.stderr).trim())),
+    }
+}
+
+/// Slice изолированного профиля: docker.service называет его docker-deellay.slice — у агента по профилю.
+fn slice_dropin(p: &str) -> PathBuf {
+    home_of(p).join(".config/systemd/user/docker.service.d/nest-slice.conf")
 }
 
 /// Демон профиля: подсети, лимит, `enable --now` сокета (сам dockerd поднимется при первом обращении).
@@ -198,22 +270,48 @@ pub fn enable(p: &str) -> Result<Vec<String>, String> {
     if !installed() {
         return Ok(done);
     }
+    let ag = agent(p).map(|u| u.name);
+    if let Some(u) = &ag {
+        // подсети — резерв у владельца (так они не пересекаются ни с его профилями, ни с другими агентами)
+        let r = reserve(p);
+        ensure_daemon_json(p)?;
+        let text = fs::read_to_string(&r).map_err(|e| format!("{}: {e}", r.display()))?;
+        if put(p, &daemon_json(p), Some(&text), true)? {
+            done.push(format!("Docker «{p}» ({u}): подсети bridge — {}", daemon_json(p).display()));
+        }
+        let s = slice(p);
+        if put(p, &slice_dropin(p), Some(&format!("# nest: dockerd и контейнеры профиля «{p}» — в {s}\n\
+                                                    [Service]\nSlice={s}\nEnvironment=DOCKER_SLICE={s}\n")), false)? {
+            let _ = systemctl(p, &["daemon-reload"]);
+            done.push(format!("Docker «{p}» ({u}): slice {s}"));
+        }
+    }
     if apply_mem(p)? {
         done.push(format!("Docker «{p}»: лимит памяти {}", if mem_of(p).is_empty() { "по умолчанию".into() } else { mem_of(p) }));
     }
-    if p == DEFAULT {
+    if p == DEFAULT && ag.is_none() {
         return Ok(done); // docker.socket включает install.sh (--global)
     }
-    if let Some(f) = ensure_daemon_json(p)? {
-        done.push(format!("Docker «{p}»: подсети bridge — {}", crate::util::tilde(&f)));
+    if ag.is_none() {
+        if let Some(f) = ensure_daemon_json(p)? {
+            done.push(format!("Docker «{p}»: подсети bridge — {}", crate::util::tilde(&f)));
+        }
     }
     let unit = socket_unit(p);
-    let enabled = systemctl(&["is-enabled", &unit]).map(|s| s.trim() == "enabled").unwrap_or(false);
-    let active = systemctl(&["is-active", &unit]).map(|s| s.trim() == "active").unwrap_or(false);
+    let enabled = systemctl(p, &["is-enabled", &unit]).map(|s| s.trim() == "enabled").unwrap_or(false);
+    let active = systemctl(p, &["is-active", &unit]).map(|s| s.trim() == "active").unwrap_or(false);
     if !(enabled && active) {
-        systemctl(&["enable", "--now", &unit])
-            .map_err(|e| format!("Docker «{p}»: {e} (шаблоны docker@ ставит install.sh: sudo ./install.sh)"))?;
+        systemctl(p, &["enable", "--now", &unit])
+            .map_err(|e| format!("Docker «{p}»: {e} (юниты docker ставит install.sh: sudo ./install.sh)"))?;
         done.push(format!("Docker «{p}»: {unit} включён, DOCKER_HOST=unix://{}", sock(p).display()));
+    }
+    // профиль стал изолированным: его прежний демон у владельца больше не нужен — сокет выключаем,
+    // данные (~/.local/share/docker-<п>) остаются; работающий dockerd погасит docker-idle
+    let old = format!("docker@{}.socket", inst(p));
+    if ag.is_some() && p != DEFAULT && owner_systemctl(&["is-enabled", &old]).map(|s| s.trim() == "enabled").unwrap_or(false) {
+        let _ = owner_systemctl(&["disable", "--now", &old]);
+        done.push(format!("Docker «{p}»: прежний демон у владельца выключен ({old}); его данные остались — {}",
+                          crate::util::tilde(&home().join(format!(".local/share/docker-{p}")))));
     }
     Ok(done)
 }
@@ -223,9 +321,14 @@ pub fn disable(p: &str) -> String {
     if p == DEFAULT || !installed() {
         return String::new();
     }
+    if let Some(u) = agent(p) {
+        // docker.socket у агента включён глобально (install.sh) — только останавливаем демон
+        let _ = systemctl(p, &["stop", &proxy(p), &service(p)]);
+        return format!("Docker профиля у {} остановлен; данные остались: {}", u.name, data_root(p).display());
+    }
     let unit = socket_unit(p);
-    let _ = systemctl(&["disable", "--now", &unit]);
-    let _ = systemctl(&["stop", &proxy(p), &service(p)]);
+    let _ = systemctl(p, &["disable", "--now", &unit]);
+    let _ = systemctl(p, &["stop", &proxy(p), &service(p)]);
     let _ = fs::remove_file(mem_dropin(p));
     let _ = fs::remove_dir(mem_dropin(p).parent().unwrap());
     let data = data_root(p);
@@ -236,6 +339,26 @@ pub fn disable(p: &str) -> String {
     } else {
         format!("Docker профиля выключен ({unit})")
     }
+}
+
+/// Строки для `nest migrate --dry-run` (этап 3): данные Docker профиля не переносятся — rootless-данные
+/// (образы, тома) записаны с subuid владельца, у агента свой диапазон; у ag-<п> Docker с чистого листа.
+#[allow(dead_code)] // подключит nest migrate (этап 3)
+pub fn migrate_plan(p: &str) -> Vec<String> {
+    if !installed() { return vec![]; }
+    let old = home().join(".local/share").join(if p == DEFAULT { "docker".into() } else { format!("docker-{p}") });
+    let new = PathBuf::from(format!("/home/ag-{p}/.local/share/docker"));
+    let mut v = vec![format!("Docker: данные НЕ переносятся (rootless-данные завязаны на subuid владельца) — у ag-{p} \
+                              Docker с чистого листа: {} (образы и тома — заново: docker pull / compose up)", new.display())];
+    if old.exists() {
+        v.push(format!("Docker: старые данные остаются у владельца: {} — удалить потом самому: rootlesskit rm -rf {}",
+                       crate::util::tilde(&old), crate::util::tilde(&old)));
+    }
+    if p != DEFAULT {
+        v.push(format!("Docker: сокет владельца docker@{}.socket выключится (nest setup после переноса), агентам — \
+                        DOCKER_HOST=unix:///run/user/<uid ag-{p}>/docker.sock", inst(p)));
+    }
+    v
 }
 
 // ---------- состояние ----------
@@ -279,11 +402,12 @@ impl Daemon {
     }
 }
 
-/// `systemctl --user show` нескольких юнитов одним вызовом: Id → {свойство → значение}.
-fn show(units: &[String]) -> HashMap<String, HashMap<String, String>> {
+/// `systemctl --user show` нескольких юнитов одним вызовом (в менеджере, где живёт Docker профиля p):
+/// Id → {свойство → значение}.
+fn show(p: &str, units: &[String]) -> HashMap<String, HashMap<String, String>> {
     let mut args = vec!["show", "-p", "Id,LoadState,ActiveState,ControlGroup,MemoryCurrent,MemoryHigh,MemoryMax"];
     args.extend(units.iter().map(String::as_str));
-    let text = systemctl(&args).unwrap_or_default();
+    let text = systemctl(p, &args).unwrap_or_default();
     let mut out = HashMap::new();
     for block in text.split("\n\n") {
         let m: HashMap<String, String> = block.lines()
@@ -297,17 +421,31 @@ fn num(m: Option<&HashMap<String, String>>, k: &str) -> Option<u64> {
     m?.get(k)?.parse().ok().filter(|v| *v < u64::MAX / 2) // infinity / [not set] — нет
 }
 
-/// GET к API dockerd по unix-сокету (HTTP/1.0 — ответ без chunked, соединение закрывает сервер).
-fn api(sock: &Path, path: &str) -> Result<Value, String> {
-    let mut s = std::os::unix::net::UnixStream::connect(sock).map_err(|e| format!("{}: {e}", sock.display()))?;
-    let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
-    let _ = s.set_write_timeout(Some(Duration::from_secs(3)));
-    write!(s, "GET {path} HTTP/1.0\r\nHost: docker\r\n\r\n").map_err(|e| e.to_string())?;
-    let mut buf = Vec::new();
-    s.read_to_end(&mut buf).map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&buf);
-    let (head, body) = text.split_once("\r\n\r\n").ok_or("пустой ответ dockerd")?;
-    let code = head.split_whitespace().nth(1).unwrap_or("");
+/// GET к API dockerd профиля по unix-сокету (HTTP/1.0 — ответ без chunked, соединение закрывает сервер).
+/// Сокет агента владельцу закрыт — у изолированного профиля запрос делает curl от имени агента.
+fn api(p: &str, path: &str) -> Result<Value, String> {
+    let sock = dockerd_sock(p);
+    let (code, body) = if agent(p).is_some() {
+        let o = cmd(p, "curl").args(["-sS", "-m", "3", "-w", "\n%{http_code}", "--unix-socket"]).arg(&sock)
+            .arg(format!("http://docker{path}")).output().map_err(|e| format!("curl: {e}"))?;
+        if !o.status.success() {
+            return Err(format!("{}: {}", sock.display(), String::from_utf8_lossy(&o.stderr).trim()));
+        }
+        let t = String::from_utf8_lossy(&o.stdout).into_owned();
+        let (b, c) = t.rsplit_once('\n').unwrap_or(("", &t));
+        (c.to_string(), b.to_string())
+    } else {
+        let mut s = std::os::unix::net::UnixStream::connect(&sock).map_err(|e| format!("{}: {e}", sock.display()))?;
+        let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+        let _ = s.set_write_timeout(Some(Duration::from_secs(3)));
+        write!(s, "GET {path} HTTP/1.0\r\nHost: docker\r\n\r\n").map_err(|e| e.to_string())?;
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        let text = String::from_utf8_lossy(&buf);
+        let (head, body) = text.split_once("\r\n\r\n").ok_or("пустой ответ dockerd")?;
+        (head.split_whitespace().nth(1).unwrap_or("").to_string(), body.to_string())
+    };
+    let body = body.as_str();
     if code != "200" {
         return Err(format!("dockerd: {code} {}", body.trim()));
     }
@@ -370,18 +508,25 @@ fn cpu_usec(dir: &Path) -> u64 {
 /// по запросу на контейнер) и замером CPU (0.5 с между двумя чтениями cpu.stat).
 pub fn status(profiles: &[String], detail: bool) -> Vec<Daemon> {
     let have = installed();
-    let mut units = Vec::new();
-    for p in profiles {
-        units.extend([service(p), slice(p), socket_unit(p)]);
+    // systemctl show — одним вызовом на менеджер: владелец — все свои профили, изолированный — у своего агента
+    let units = |ps: &[&String]| ps.iter().flat_map(|p| [service(p), slice(p), socket_unit(p)]).collect::<Vec<_>>();
+    let mut info: HashMap<String, HashMap<String, HashMap<String, String>>> = HashMap::new(); // профиль → юниты
+    if have {
+        let (mine, theirs): (Vec<&String>, Vec<&String>) = profiles.iter().partition(|p| agent(p).is_none());
+        if let Some(first) = mine.first() {
+            let m = show(first, &units(&mine));
+            for p in &mine { info.insert(p.to_string(), m.clone()); }
+        }
+        for p in theirs { info.insert(p.clone(), show(p, &units(&[p]))); }
     }
-    let info = if have { show(&units) } else { HashMap::new() };
     let mut out: Vec<Daemon> = profiles.iter().map(|p| {
-        let (svc, sl) = (info.get(&service(p)), info.get(&slice(p)));
+        let m = info.get(p);
+        let (svc, sl) = (m.and_then(|m| m.get(&service(p))), m.and_then(|m| m.get(&slice(p))));
         let mut d = Daemon { profile: p.clone(), unit: service(p), ..Default::default() };
         d.state = if !have { "none".into() }
             else if svc.and_then(|m| m.get("LoadState")).map(|s| s == "not-found").unwrap_or(true) { "missing".into() }
             else { svc.and_then(|m| m.get("ActiveState")).cloned().unwrap_or_default() };
-        d.socket = info.get(&socket_unit(p)).and_then(|m| m.get("ActiveState")).map(|s| s == "active").unwrap_or(false);
+        d.socket = m.and_then(|m| m.get(&socket_unit(p))).and_then(|m| m.get("ActiveState")).map(|s| s == "active").unwrap_or(false);
         d.high = num(sl, "MemoryHigh").or_else(|| num(svc, "MemoryHigh"));
         d.max = num(sl, "MemoryMax").or_else(|| num(svc, "MemoryMax"));
         if !d.running() {
@@ -389,7 +534,7 @@ pub fn status(profiles: &[String], detail: bool) -> Vec<Daemon> {
         }
         let (slice_cg, svc_cg) = (sl.and_then(|m| m.get("ControlGroup")).map(String::as_str), svc.and_then(|m| m.get("ControlGroup")).map(String::as_str));
         let in_slice = matches!((slice_cg, svc_cg), (Some(s), Some(v)) if !s.is_empty() && v.starts_with(s));
-        match api(&dockerd_sock(p), "/containers/json?all=1") {
+        match api(p, "/containers/json?all=1") {
             Ok(Value::Array(list)) => {
                 for c in &list {
                     let id = c["Id"].as_str().unwrap_or("").to_string();
@@ -412,7 +557,7 @@ pub fn status(profiles: &[String], detail: bool) -> Vec<Daemon> {
                         k.cpu_usec = cpu_usec(&dir);
                     }
                     if detail {
-                        if let Ok(j) = api(&dockerd_sock(p), &format!("/containers/{id}/json")) {
+                        if let Ok(j) = api(p, &format!("/containers/{id}/json")) {
                             let st = &j["State"];
                             let t = if k.state == "running" || k.state == "restarting" { st["StartedAt"].as_str() } else { st["FinishedAt"].as_str() };
                             k.since = t.map(rfc3339).filter(|v| *v > 0).unwrap_or(k.since);
@@ -438,7 +583,7 @@ pub fn status(profiles: &[String], detail: bool) -> Vec<Daemon> {
         std::thread::sleep(Duration::from_millis(500));
         let dt = t0.elapsed().as_micros() as f64;
         for d in &mut out {
-            let info2 = show(&[slice(&d.profile), d.unit.clone()]);
+            let info2 = show(&d.profile, &[slice(&d.profile), d.unit.clone()]);
             let (sl, svc) = (info2.get(&slice(&d.profile)), info2.get(&d.unit));
             let (scg, vcg) = (sl.and_then(|m| m.get("ControlGroup")).cloned(), svc.and_then(|m| m.get("ControlGroup")).cloned());
             for c in d.containers.iter_mut().filter(|c| c.state == "running") {
@@ -548,6 +693,22 @@ mod tests {
         assert_eq!(parse_mem("1500m"), Some(1500 << 20));
         assert_eq!(parse_mem("100M"), None);
         assert_eq!(parse_mem("x"), None);
+    }
+
+    #[test]
+    fn put_file() {
+        // профиль владельца (не изолирован) — от него же; у агента та же команда идёт через sudo -u
+        let t = std::env::temp_dir().join(format!("docker-put-{}", std::process::id()));
+        let f = t.join("a/b.conf");
+        assert_eq!(put("deellay", &f, Some("x\n\n"), false), Ok(true));
+        assert_eq!(fs::read_to_string(&f).unwrap(), "x\n\n"); // хвостовые переводы строк целы
+        assert_eq!(put("deellay", &f, Some("x\n\n"), false), Ok(false));
+        assert_eq!(put("deellay", &f, Some("y"), true), Ok(false)); // only_new: есть — не трогаем
+        assert_eq!(put("deellay", &f, Some("y"), false), Ok(true));
+        assert_eq!(put("deellay", &f, None, false), Ok(true));
+        assert!(!t.join("a").exists()); // пустая папка ушла
+        assert_eq!(put("deellay", &f, None, false), Ok(false));
+        let _ = fs::remove_dir_all(&t);
     }
 
     #[test]

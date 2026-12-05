@@ -1049,16 +1049,15 @@ struct Dock {
     names: Arc<Mutex<Vec<String>>>,
 }
 
-/// Размер папки данных на диске. Часть файлов контейнеров принадлежит subuid (rootless) и не читается —
-/// тогда du выходит с ошибкой, а число — нижняя граница.
-fn du(dir: &Path) -> (u64, bool) {
-    if !dir.exists() { return (0, false); }
-    let o = Command::new("nice").args(["-n", "19", "du", "-s", "-B1", "--one-file-system"]).arg(dir)
-        .stdin(Stdio::null()).stderr(Stdio::null()).output();
+/// Размер папки данных Docker профиля на диске (у изолированного — от имени агента). Часть файлов контейнеров
+/// принадлежит subuid (rootless) и не читается — тогда du выходит с ошибкой, а число — нижняя граница.
+fn du(p: &str) -> (u64, bool) {
+    let o = docker::cmd(p, "nice").args(["-n", "19", "du", "-s", "-B1", "--one-file-system"]).arg(docker::data_root(p))
+        .stderr(Stdio::null()).output();
     match o {
         Ok(o) => {
             let b = String::from_utf8_lossy(&o.stdout).split_whitespace().next().and_then(|x| x.parse().ok()).unwrap_or(0);
-            (b, !o.status.success())
+            (b, b > 0 && !o.status.success()) // нет папки — 0
         }
         Err(_) => (0, true),
     }
@@ -1084,7 +1083,7 @@ fn start_dock(d: &Dock) {
             for p in names.lock().map(|v| v.clone()).unwrap_or_default() {
                 let old = live.lock().ok().and_then(|l| l.du.get(&p).map(|x| x.2)).unwrap_or(0);
                 if crate::util::now().saturating_sub(old) < 60 { continue; }
-                let (b, part) = du(&docker::data_root(&p));
+                let (b, part) = du(&p);
                 if let Ok(mut l) = live.lock() { l.du.insert(p, (b, part, crate::util::now())); }
             }
         }
@@ -1094,9 +1093,7 @@ fn start_dock(d: &Dock) {
 
 /// docker CLI на сокет профиля (через прокси — как обычный клиент: простой docker-idle считается верно).
 fn docker_cmd(p: &str) -> Command {
-    let mut c = Command::new("docker");
-    c.env("DOCKER_HOST", format!("unix://{}", docker::sock(p).display())).env_remove("DOCKER_CONTEXT").stdin(Stdio::null());
-    c
+    docker::cmd(p, "docker")
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1132,8 +1129,8 @@ fn dock_do(d: &Dock, c: Confirm) {
 
 /// Явно разбудить демон профиля (сокет — тоже, если выключен).
 fn dock_wake(d: &Dock, p: &str) -> String {
-    let r = Command::new("systemctl").args(["--user", "start", "--no-block"])
-        .args([docker::socket_unit(p), docker::service(p)]).stdin(Stdio::null()).output();
+    let r = docker::cmd(p, "systemctl").args(["--user", "start", "--no-block"])
+        .args([docker::socket_unit(p), docker::service(p)]).output();
     d.kick.store(true, Relaxed);
     match r {
         Ok(o) if o.status.success() => format!("бужу Docker {p}… (заснёт сам через ~10 мин без контейнеров)"),
@@ -1144,17 +1141,17 @@ fn dock_wake(d: &Dock, p: &str) -> String {
 
 extern "C" {
     fn signal(sig: i32, handler: usize) -> usize;
+    fn kill(pid: i32, sig: i32) -> i32;
 }
 
 /// Логи контейнера в less: последние 200 строк (конец), follow — следить (less +F; Ctrl+C — перестать,
 /// q — выйти). docker logs — в своей группе процессов (Ctrl+C в less его не трогает), nest на это время
 /// игнорирует SIGINT; после выхода из less docker гасим.
 fn show_logs(p: &str, id: &str, name: &str, follow: bool) -> String {
-    let mut dk = Command::new("sh");
+    let mut dk = docker::cmd(p, "sh");
     dk.args(["-c", "exec docker logs --tail 200 -t \"$@\" 2>&1", "sh"]);
     if follow { dk.arg("-f"); }
-    dk.arg(id).env("DOCKER_HOST", format!("unix://{}", docker::sock(p).display())).env_remove("DOCKER_CONTEXT")
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    dk.arg(id).stdout(Stdio::piped()).stderr(Stdio::null());
     use std::os::unix::process::CommandExt;
     dk.process_group(0);
     let mut child = match dk.spawn() { Ok(c) => c, Err(e) => return format!("docker logs: {e}") };
@@ -1165,7 +1162,8 @@ fn show_logs(p: &str, id: &str, name: &str, follow: bool) -> String {
     let old = unsafe { signal(2, 1) }; // SIGINT → SIG_IGN
     let r = Command::new("less").args(["-R", if follow { "+F" } else { "+G" }, &format!("-Ps{esc}")]).stdin(out).status();
     unsafe { signal(2, old); }
-    let _ = child.kill();
+    // SIGTERM группе: у изолированного профиля там sudo — он передаст его docker logs (SIGKILL передать не смог бы)
+    unsafe { kill(-(child.id() as i32), 15); }
     let _ = child.wait();
     match r { Ok(_) => String::new(), Err(e) => format!("less: {e}") }
 }
