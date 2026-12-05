@@ -1,7 +1,7 @@
 // nest sync — профиль между машинами через приватный git-репозиторий. Только по команде (решение владельца).
 // Клон — ~/.local/share/nest/sync/<профиль> (адрес — поле профиля sync_remote). Настоящие места не трогаем
 // git'ом: файлы копируются между ними и клоном (зеркало без .git).
-//   config/…   — ~/.config/nest: общие rules.md, skills/, plugins, mcp/, settings.json, actions, config
+//   config/…   — ~/.config/nest: общие rules.md, skills/, plugins, mcp/, settings.json, actions, config, hosts.json
 //                и файлы этого профиля (rules/<П>.md, skills-<П>/, plugins-<П>, mcp-<П>/, settings-<П>.json)
 //   bots/<бот>/ — папки ботов профиля (без .git и jobs/*.last); bots.json — имя → агент (реестр nest на новой машине)
 //   profile.json — цвет, git-имя/почта, remotes (без машинных путей: ключ ssh, ssh config — свои у машины)
@@ -86,7 +86,7 @@ fn count(p: &str, dir: &Path, range: &str, path: Option<&str>) -> usize {
 /// (путь в клоне, настоящее место) — файл или папка.
 fn roots(p: &str) -> Vec<(String, PathBuf)> {
     let c = crate::rules::conf_dir();
-    let mut v: Vec<(String, PathBuf)> = ["rules.md", "plugins", "settings.json", "actions", "config", "skills", "mcp"]
+    let mut v: Vec<(String, PathBuf)> = ["rules.md", "plugins", "settings.json", "actions", "config", "hosts.json", "skills", "mcp"]
         .iter().map(|f| (format!("config/{f}"), c.join(f))).collect();
     for f in [format!("rules/{p}.md"), format!("plugins-{p}"), format!("settings-{p}.json"), format!("skills-{p}"), format!("mcp-{p}")] {
         v.push((format!("config/{f}"), c.join(&f)));

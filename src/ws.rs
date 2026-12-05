@@ -221,17 +221,22 @@ pub fn open(name: &str) {
             return;
         }
     }
-    let crit = format!("[class=\"^nest-ws$\" title=\"^nest: {name}$\"] focus");
+    window(&format!("nest: {name}"), tmux::attach_argv(name));
+}
+
+/// Окно класса nest-ws с этим заголовком: есть — перейти к нему, нет — alacritty с argv.
+/// (И для агентов других машин: remote::open — argv там ssh.)
+pub fn window(title: &str, argv: Vec<String>) {
+    let crit = format!("[class=\"^nest-ws$\" title=\"^{title}$\"] focus");
     let focused = Command::new("i3-msg").arg("-q").arg(&crit)
         .stdout(Stdio::null()).stderr(Stdio::null()) // «No window matches» не сыпать в экран nest
         .status().map(|s| s.success()).unwrap_or(false);
     if focused {
         return;
     }
-    let title = format!("nest: {name}");
     let mut args: Vec<String> = vec!["-f".into(), "alacritty".into(), "--class".into(), "nest-ws".into(),
-        "--title".into(), title, "-e".into()];
-    args.extend(tmux::attach_argv(name));
+        "--title".into(), title.to_string(), "-e".into()];
+    args.extend(argv);
     // Своя группа процессов с первой же секунды. Экран nest закрывается сразу после Enter, его
     // терминал при этом шлёт SIGHUP своей группе — и успевал убить только что запущенный
     // `setsid`, пока тот не отцепился («Enter — и ничего»). Из своей группы сигнал не долетает.
