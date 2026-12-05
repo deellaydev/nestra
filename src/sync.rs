@@ -11,6 +11,11 @@
 // Поток `nest sync`: собрать → gitleaks по индексу → commit → fetch → merge → разложить пришедшее (только то,
 // что поменялось в merge) → проверка приватности + gitleaks по неотправленным → push.
 // Конфликт: локальная версия остаётся на месте, пришедшая — рядом «<файл>.conflict-<машина>», запись в «Нужно тебе».
+// Пришедшее ЗАПУСКАЕМОЕ (runnable: правила, хуки settings, MCP, плагины, скиллы, поручения, машины, профиль; у ботов —
+// всё, кроме памяти) молча не раскладываем: список и коротко diff, применяем после «да» в терминале. Без терминала
+// (кнопка дашборда) — только неисполняемое; запускаемое ждёт: метка <профиль>.confirm = коммит, до которого оно
+// разложено, статус «нужно подтверждение: nest sync». Пока ждёт, своё запускаемое отсюда не собираем (иначе
+// старая локальная версия ушла бы обратно поверх пришедшей).
 use crate::util::{data_dir, fire, now, state_dir, tilde};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
@@ -126,6 +131,76 @@ fn walk(base: &Path) -> BTreeSet<String> {
     out
 }
 
+/// Запускаемое (см. начало файла). Память ботов — MEMORY.md, memory/, journal/ — нет; остальное в папке бота —
+/// да: AGENTS.md/SOUL.md/CLAUDE.md — инструкции, .claude/ и .mcp.json — хуки, разрешения и MCP, jobs/ — таймеры,
+/// скрипты. profile.json — да: remotes решают, куда агентам можно пушить. config/config (sleep-after) — нет.
+fn runnable(path: &str) -> bool {
+    if let Some(rest) = path.strip_prefix("bots/") {
+        let sub = rest.split_once('/').map(|x| x.1).unwrap_or("");
+        return !(sub == "MEMORY.md" || sub.starts_with("memory/") || sub.starts_with("journal/"));
+    }
+    path == "profile.json" || (path.starts_with("config/") && path != "config/config")
+}
+
+fn confirm_file(p: &str) -> PathBuf {
+    state_dir().join("sync").join(format!("{p}.confirm"))
+}
+
+/// Запускаемое ждёт подтверждения: коммит клона, до которого оно разложено (None — не ждёт).
+fn pending(p: &str) -> Option<String> {
+    let s = fs::read_to_string(confirm_file(p)).ok()?.trim().to_string();
+    (s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())).then_some(s)
+}
+
+/// Пришедшее запускаемое old..new: строки «M\tпуть».
+fn runnable_changes(p: &str, dir: &Path, old: &str, new: &str) -> Vec<String> {
+    git(p, dir, &["diff", "--name-status", "--no-renames", old, new]).unwrap_or_default().lines()
+        .filter(|l| l.split_once('\t').is_some_and(|(_, f)| runnable(f) && !skip(f))).map(str::to_string).collect()
+}
+
+/// Сколько файлов ждут подтверждения (для статуса и дашборда).
+fn pending_count(p: &str, dir: &Path) -> usize {
+    pending(p).map(|b| runnable_changes(p, dir, &b, "HEAD").len()).unwrap_or(0)
+}
+
+/// Без управляющих символов: escape-последовательности в пришедших файлах не должны дойти до терминала.
+fn clean(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() && c != '\n' && c != '\t' { '?' } else { c }).collect()
+}
+
+/// Пришедшее old → new: неисполняемое — сразу; запускаемое (вместе с ждущим с прошлого раза) — показать и после
+/// «да» в терминале разложить, иначе оставить ждать. Итоги — в out/conflicts.
+fn take(p: &str, dir: &Path, old: Option<&str>, new: &str, out: &mut Vec<String>, conflicts: &mut Vec<String>) -> Result<(), String> {
+    let (done, c) = apply(p, dir, old, new, false)?;
+    out.extend(done.into_iter().map(|d| format!("оттуда: {d}")));
+    conflicts.extend(c);
+    let base = pending(p).unwrap_or_else(|| old.unwrap_or(EMPTY_TREE).to_string());
+    let list = runnable_changes(p, dir, &base, new);
+    if list.is_empty() { let _ = fs::remove_file(confirm_file(p)); return Ok(()); }
+    println!("пришло запускаемое (правила, хуки, MCP, плагины, скиллы, инструкции и джобы ботов) — {} файл.:", list.len());
+    for l in &list { println!("  {}", clean(l)); }
+    let files: Vec<&str> = list.iter().filter_map(|l| l.split_once('\t').map(|x| x.1)).collect();
+    let mut a = vec!["diff", "--no-ext-diff", "--no-textconv", "--stat=100", "-p", &base, new, "--"];
+    a.extend(&files);
+    let d = git(p, dir, &a).unwrap_or_default();
+    let lines: Vec<&str> = d.lines().collect();
+    for l in lines.iter().take(200) { println!("  {}", clean(l)); }
+    if lines.len() > 200 { println!("  … ещё {} строк: git -C {} diff {} {new}", lines.len() - 200, tilde(dir), &base[..12]); }
+    // метка — до раскладки: упадёт посередине — недоразложенное не потеряется, спросим снова
+    let _ = fs::create_dir_all(confirm_file(p).parent().unwrap());
+    fs::write(confirm_file(p), format!("{base}\n")).map_err(|e| e.to_string())?;
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() && crate::skills::confirm("применить запускаемое?", false) {
+        let (done, c) = apply(p, dir, Some(&base), new, true)?;
+        out.extend(done.into_iter().map(|d| format!("оттуда: {d}")));
+        conflicts.extend(c);
+        let _ = fs::remove_file(confirm_file(p));
+    } else {
+        out.push(format!("нужно подтверждение: nest sync в терминале — {} файл. запускаемого ждут", list.len()));
+    }
+    Ok(())
+}
+
 fn join(base: &Path, rel: &str) -> PathBuf {
     if rel.is_empty() { base.to_path_buf() } else { base.join(rel) }
 }
@@ -146,12 +221,14 @@ fn write(to: &Path, data: &[u8]) -> Result<(), String> {
 /// Настоящие места → клон. Возвращает изменения («+ путь», «~ путь», «- путь»); dry — только посчитать.
 fn collect(p: &str, dir: &Path, dry: bool) -> Result<Vec<String>, String> {
     let mut ch = vec![];
+    let hold = pending(p).is_some(); // запускаемое ждёт подтверждения — своё не собираем
     for (rel, real) in roots(p) {
         let base = dir.join(&rel);
         let (have, had) = (walk(&real), walk(&base));
         for f in &have {
             let (src, dst) = (join(&real, f), join(&base, f));
             let path = if f.is_empty() { rel.clone() } else { format!("{rel}/{f}") };
+            if hold && runnable(&path) { continue; }
             match fs::read(&dst) {
                 Ok(old) if fs::read(&src).map(|n| n == old).unwrap_or(true) => continue,
                 Ok(_) => ch.push(format!("~ {path}")),
@@ -160,11 +237,13 @@ fn collect(p: &str, dir: &Path, dry: bool) -> Result<Vec<String>, String> {
             if !dry { copy(&src, &dst)?; }
         }
         for f in had.difference(&have) {
+            if hold && runnable(&if f.is_empty() { rel.clone() } else { format!("{rel}/{f}") }) { continue; }
             ch.push(format!("- {}", if f.is_empty() { rel.clone() } else { format!("{rel}/{f}") }));
             if !dry { let _ = fs::remove_file(join(&base, f)); }
         }
     }
     for (name, v) in [("profile.json", profile_json(p)), ("bots.json", bots_json(p)), ("projects.json", projects_json(p, dir))] {
+        if hold && runnable(name) { continue; }
         let text = serde_json::to_string_pretty(&v).unwrap() + "\n";
         let path = dir.join(name);
         match fs::read_to_string(&path) {
@@ -226,7 +305,8 @@ fn strip_userinfo(url: &str) -> String {
 
 /// Что поменялось old → new в клоне — в настоящие места. Локальный файл, отличающийся и от старой, и от
 /// новой версии, не затираем молча: он уходит в «<файл>.conflict-<эта машина>». Возвращает (сделано, конфликты).
-fn apply(p: &str, dir: &Path, old: Option<&str>, new: &str) -> Result<(Vec<String>, Vec<String>), String> {
+/// run — только запускаемое (после подтверждения), иначе только неисполняемое.
+fn apply(p: &str, dir: &Path, old: Option<&str>, new: &str, run: bool) -> Result<(Vec<String>, Vec<String>), String> {
     let out = git_cmd(p, dir, false).args(["diff", "--name-status", "--no-renames", "-z", old.unwrap_or(EMPTY_TREE), new])
         .output().map_err(|e| e.to_string())?;
     let raw = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -235,7 +315,7 @@ fn apply(p: &str, dir: &Path, old: Option<&str>, new: &str) -> Result<(Vec<Strin
     let (mut done, mut conflicts, mut bots) = (vec![], vec![], BTreeSet::new());
     for pair in parts.chunks(2) {
         let [st, path] = pair else { continue };
-        if path.is_empty() { continue; }
+        if path.is_empty() || runnable(path) != run { continue; }
         match *path {
             "profile.json" => { if apply_profile(p, dir) { done.push("профиль".into()); } continue; }
             "bots.json" | "projects.json" => continue,
@@ -245,7 +325,8 @@ fn apply(p: &str, dir: &Path, old: Option<&str>, new: &str) -> Result<(Vec<Strin
         let sub = path[rel.len()..].trim_start_matches('/');
         if skip(sub) { continue; }
         let real = join(real, sub);
-        if rel == "bots" { if let Some(b) = sub.split('/').next() { bots.insert(b.to_string()); } }
+        // бот с другой машины (реестр, git, таймеры джобов) — только с подтверждённым запускаемым
+        if rel == "bots" && run { if let Some(b) = sub.split('/').next() { bots.insert(b.to_string()); } }
         let before = old.and_then(|o| show(p, dir, o, path));
         let cur = fs::read(&real).ok();
         if st.starts_with('D') {
@@ -471,17 +552,16 @@ pub fn sync(p: &str) -> Result<Vec<String>, String> {
     if has_rev(p, &dir, &up) {
         if !has_rev(p, &dir, "HEAD") {
             git(p, &dir, &["reset", "-q", "--hard", &up])?; // здесь ещё ничего не было
-            let (done, c) = apply(p, &dir, None, "HEAD")?;
-            out.extend(done.into_iter().map(|d| format!("оттуда: {d}")));
-            conflicts.extend(c);
+            take(p, &dir, None, "HEAD", &mut out, &mut conflicts)?;
         } else if count(p, &dir, &format!("HEAD..{up}"), None) > 0 {
             let old = git(p, &dir, &["rev-parse", "HEAD"])?.trim().to_string();
             let merged = merge(p, &dir, &up)?;
-            let (done, c) = apply(p, &dir, Some(&old), "HEAD")?;
-            out.extend(done.into_iter().map(|d| format!("оттуда: {d}")));
-            conflicts.extend(c);
+            take(p, &dir, Some(&old), "HEAD", &mut out, &mut conflicts)?;
             conflicts.extend(merged.iter().map(|m| format!("{m} (пришедшая версия — рядом, .conflict-*)")));
         }
+    }
+    if pending(p).is_some() && !out.iter().any(|l| l.starts_with("нужно подтверждение")) {
+        take(p, &dir, Some("HEAD"), "HEAD", &mut out, &mut conflicts)?; // ждёт с прошлого раза
     }
     // 3. отправить — только в приватный и без секретов
     let ahead = if has_rev(p, &dir, &up) { count(p, &dir, &format!("{up}..HEAD"), None) } else { count(p, &dir, "HEAD", None) };
@@ -500,6 +580,8 @@ pub fn sync(p: &str) -> Result<Vec<String>, String> {
         out.push(format!("КОНФЛИКТ — {text}"));
     }
     if out.is_empty() { out.push("всё совпадает".into()); }
+    // последней строкой (её показывает дашборд): что ждёт подтверждения
+    if let Some(i) = out.iter().position(|l| l.starts_with("нужно подтверждение")) { let l = out.remove(i); out.push(l); }
     crate::util::log("sync.log", &format!("{p}: {}", out.join("; ")));
     Ok(out)
 }
@@ -547,8 +629,11 @@ fn clone(p: &str, url: &str) -> Result<Vec<String>, String> {
             git(p, &dir, &["checkout", "-q", "-B", b.trim_start_matches("origin/"), b])?;
         }
     }
+    let mut held = None;
     if has_rev(p, &dir, "HEAD") {
-        let (done, conflicts) = apply(p, &dir, None, "HEAD")?;
+        let (mut done, mut conflicts) = (vec![], vec![]);
+        take(p, &dir, None, "HEAD", &mut done, &mut conflicts)?;
+        held = done.iter().position(|l| l.starts_with("нужно подтверждение")).map(|i| done.remove(i));
         out.push(format!("разложено: {}", done.len()));
         if !conflicts.is_empty() {
             let text = format!("здесь уже были другие версии — сохранены рядом:\n{}", conflicts.join("\n"));
@@ -570,10 +655,11 @@ fn clone(p: &str, url: &str) -> Result<Vec<String>, String> {
         out.push(format!("пользователь агентов ag-{p}: {}", crate::profile::agent_user_cmd(p)));
     }
     out.push("дальше: nest setup (хуки, скиллы, MCP), вход в аккаунты — nest account login <имя>; секреты MCP — nest mcp secret".into());
+    out.extend(held);
     Ok(out)
 }
 
-pub struct Status { pub local: usize, pub ahead: usize, pub behind: usize, pub last: u64, pub machine: String, pub fetched: Option<bool>, pub conflicts: Vec<String> }
+pub struct Status { pub local: usize, pub ahead: usize, pub behind: usize, pub last: u64, pub machine: String, pub fetched: Option<bool>, pub conflicts: Vec<String>, pub confirm: usize }
 
 /// Неразобранные конфликты места: «<файл>.conflict-<машина>» внутри папки или рядом с файлом (единичные места —
 /// rules.md, plugins… — лежат прямо в ~/.config/nest). Владелец удалил лишнюю копию — конфликта нет.
@@ -600,7 +686,7 @@ pub fn status(p: &str, fetch: bool) -> Option<Status> {
     let rev = if has_up { up.as_str() } else { "HEAD" };
     let machine = git(p, &dir, &["log", "-1", "--format=%an", rev]).map(|s| s.trim().to_string()).unwrap_or_default();
     let conflicts = roots(p).iter().flat_map(|(rel, real)| open_conflicts(rel, real)).collect();
-    Some(Status { local, ahead, behind, last, machine, fetched, conflicts })
+    Some(Status { local, ahead, behind, last, machine, fetched, conflicts, confirm: pending_count(p, &dir) })
 }
 
 /// Строка для экрана профилей (без сети): «не настроена» / «всё отправлено · 2ч назад» / «есть неотправленное».
@@ -609,6 +695,7 @@ pub fn summary(p: &str) -> String {
         None => "не настроена (nest sync setup <url>)".into(),
         Some(s) => {
             let mut parts = vec![];
+            if s.confirm > 0 { parts.push(format!("нужно подтверждение: nest sync ({} файл.)", s.confirm)); }
             if s.local + s.ahead > 0 { parts.push(format!("неотправлено: {} файл., {} комм.", s.local, s.ahead)); }
             if s.behind > 0 { parts.push(format!("на remote новее: {} комм.", s.behind)); }
             if parts.is_empty() { parts.push("всё отправлено".into()); }
@@ -706,8 +793,8 @@ pub fn cli(rest: &[&str]) -> i32 {
             let fetch = match s.fetched { Some(true) => "ok", Some(false) => "fail", None => "skip" };
             if short {
                 // conflict= — последним: путь может быть с пробелами (дашборд берёт его до конца строки)
-                println!("local={} ahead={} behind={} last={} machine={} fetch={fetch} conflicts={} conflict={}", s.local, s.ahead, s.behind, s.last,
-                    s.machine, s.conflicts.len(), s.conflicts.first().map(String::as_str).unwrap_or(""));
+                println!("local={} ahead={} behind={} last={} machine={} fetch={fetch} confirm={} conflicts={} conflict={}", s.local, s.ahead, s.behind, s.last,
+                    s.machine, s.confirm, s.conflicts.len(), s.conflicts.first().map(String::as_str).unwrap_or(""));
             } else {
                 println!("профиль {p} ↔ {}", remote_url(&p, &clone_dir(&p)));
                 println!("  изменено здесь (не собрано): {}", s.local);
@@ -715,6 +802,7 @@ pub fn cli(rest: &[&str]) -> i32 {
                 println!("  на remote новее:             {}{}", s.behind, if s.fetched == Some(false) { " (fetch не удался — данные старые)" } else { "" });
                 println!("  последняя синхронизация:     {}", if s.last > 0 { format!("{} назад", crate::util::age(s.last)) } else { "не было".into() });
                 println!("  последний коммит — машина:   {}", if s.machine.is_empty() { "—" } else { &s.machine });
+                if s.confirm > 0 { println!("  НУЖНО ПОДТВЕРЖДЕНИЕ: {} файл. запускаемого пришли и ждут — nest sync в терминале", s.confirm); }
                 for c in &s.conflicts { println!("  КОНФЛИКТ (рядом .conflict-*): {c}"); }
             }
             0
@@ -741,5 +829,14 @@ mod tests {
         assert_eq!(urlencode("deellaydev/nest-deellay"), "deellaydev%2Fnest-deellay");
         assert_eq!(strip_userinfo("https://u:tok@gitlab.com/a/b.git"), "https://gitlab.com/a/b.git");
         assert!(skip("DelyOS/memory/api-token.md") && skip("x/.git/config") && skip("x/jobs/1.last") && !skip("DelyOS/MEMORY.md"));
+        // запускаемое — ждёт подтверждения; память ботов и config/config — нет
+        for r in ["config/rules.md", "config/rules/deellay.md", "config/mcp/x.json", "config/mcp-deellay/x.json", "config/settings.json",
+                  "config/plugins", "config/skills/a/SKILL.md", "config/actions", "config/hosts.json", "profile.json",
+                  "bots/B/AGENTS.md", "bots/B/.claude/settings.json", "bots/B/.mcp.json", "bots/B/jobs/1.txt", "bots/B/run.sh"] {
+            assert!(runnable(r), "{r}");
+        }
+        for d in ["bots/B/MEMORY.md", "bots/B/memory/x.md", "bots/B/journal/2026-12-05.md", "config/config", "bots.json", "projects.json"] {
+            assert!(!runnable(d), "{d}");
+        }
     }
 }

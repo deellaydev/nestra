@@ -281,7 +281,10 @@ fn help() {
   nest skills update [имя] [--profile П]  свежий коммит: что изменилось + проверка, потом вопрос
   nest skills rm <имя> [--profile П]      убрать;  nest skills check <папка> — только проверка;  sync — ссылки
   nest plugins [add|rm <плагин@маркетплейс> [--source owner/repo] [--profile П] | sync]
-                                          плагины Claude для всех аккаунтов (claude plugin install в каждом)
+                                          плагины Claude для всех аккаунтов (claude plugin install в каждом);
+                                          каталог и плагин закреплены на коммите, автообновление выключено
+  nest plugins update <плагин@маркетплейс> [-y]  разница с закреплённым (коммиты, файлы, хуки и скрипты целиком),
+                                          после «да» — обновить и закрепить новое
   nest profile rm <имя>                   удалить пустой профиль (папки и данные Docker на диске остаются)
   (всё это и в экране nest: u — профили)
   nest account add <имя> [--agent codex] [--profile П] [--device]   папка аккаунта + хуки, затем вход

@@ -482,7 +482,7 @@ fn print_review(dir: &Path) {
     println!("  (строки с «!» — посмотри сами; SKILL.md — инструкции агенту, прочитай: {})", tilde(&dir.join("SKILL.md")));
 }
 
-fn confirm(q: &str, yes: bool) -> bool {
+pub(crate) fn confirm(q: &str, yes: bool) -> bool {
     if yes { return true; }
     if !std::io::stdin().is_terminal() {
         eprintln!("nest: нужно подтверждение — запусти в терминале или с -y (после проверки)");
@@ -718,8 +718,15 @@ fn show() {
 
 // ───────────────────────── плагины ─────────────────────────
 
+/// Строка списка: «плагин@маркетплейс [источник] [market=<sha каталога>] [pin=<sha плагина>]».
+/// market/pin — закреплённое (показанное владельцу и одобренное): каталог маркетплейса ставится с ref = market
+/// (Claude Code 2.1.324+ понимает sha), autoUpdate = false; pin — gitCommitSha плагина в installed_plugins.json.
 #[derive(Clone, PartialEq)]
-struct Plugin { id: String, source: String }
+struct Plugin { id: String, source: String, market: String, pin: String }
+
+fn is_sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
 
 fn plugins(profile: Option<&str>) -> Vec<Plugin> {
     fs::read_to_string(plugins_file(profile)).unwrap_or_default().lines()
@@ -727,7 +734,16 @@ fn plugins(profile: Option<&str>) -> Vec<Plugin> {
         .filter(|l| !l.is_empty())
         .map(|l| {
             let mut it = l.split_whitespace();
-            Plugin { id: it.next().unwrap_or("").into(), source: it.next().unwrap_or("").into() }
+            let mut p = Plugin { id: it.next().unwrap_or("").into(), source: String::new(), market: String::new(), pin: String::new() };
+            for t in it {
+                match t.split_once('=') {
+                    Some(("market", v)) if is_sha(v) => p.market = v.into(),
+                    Some(("pin", v)) if is_sha(v) => p.pin = v.into(),
+                    Some(_) => {}
+                    None => p.source = t.into(),
+                }
+            }
+            p
         })
         .filter(|p| p.id.contains('@'))
         .collect()
@@ -737,7 +753,14 @@ fn save_plugins(profile: Option<&str>, list: &[Plugin]) -> Result<(), String> {
     let f = plugins_file(profile);
     if let Some(d) = f.parent() { let _ = fs::create_dir_all(d); }
     let mut s = String::from("# плагины Claude для всех аккаунтов (nest plugins): «плагин@маркетплейс [источник маркетплейса]»\n");
-    for p in list { s.push_str(&format!("{} {}\n", p.id, p.source).replace(" \n", "\n")); }
+    for p in list {
+        let mut l = p.id.clone();
+        for (k, v) in [("", &p.source), ("market=", &p.market), ("pin=", &p.pin)] {
+            if !v.is_empty() { l.push_str(&format!(" {k}{v}")); }
+        }
+        s.push_str(&l);
+        s.push('\n');
+    }
     fs::write(&f, s).map_err(|e| format!("{}: {e}", f.display()))
 }
 
@@ -820,7 +843,102 @@ fn market_source(p: &Plugin) -> String {
     }
 }
 
-/// Поставить недостающие плагины аккаунту, убрать поставленные nest и больше не нужные.
+fn read_json(f: &Path) -> serde_json::Value {
+    crate::iso::read(f).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+/// gitCommitSha поставленного плагина (scope user) — что стоит на самом деле.
+fn installed_sha(acc: &Account, id: &str) -> String {
+    let v = read_json(&acc.config_dir().join("plugins/installed_plugins.json"));
+    v["plugins"][id].as_array().and_then(|a| a.iter().find(|e| e["scope"] == "user").or(a.first()))
+        .and_then(|e| e["gitCommitSha"].as_str()).unwrap_or("").to_string()
+}
+
+/// Маркетплейс у аккаунта (known_marketplaces.json): источник и папка каталога.
+fn known(acc: &Account, market: &str) -> Option<serde_json::Value> {
+    let v = read_json(&acc.config_dir().join("plugins/known_marketplaces.json"));
+    v.get(market).cloned()
+}
+
+/// Коммит каталога маркетплейса у аккаунта (его git-клон).
+fn market_head(acc: &Account, market: &str) -> String {
+    let Some(loc) = known(acc, market).and_then(|k| k["installLocation"].as_str().map(PathBuf::from)) else { return String::new() };
+    crate::iso::command(&loc, "git", &[]).arg("-C").arg(&loc).args(["-c", "core.hooksPath=/dev/null", "rev-parse", "HEAD"])
+        .stdin(Stdio::null()).output().ok().filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| is_sha(s)).unwrap_or_default()
+}
+
+/// Адрес git каталога: из строки списка / известный официальный / из known_marketplaces аккаунта.
+fn market_url(acc: Option<&Account>, p: &Plugin) -> Option<String> {
+    let src = market_source(p);
+    if !src.is_empty() { return normalize_url(&src).ok(); }
+    let k = known(acc?, p.id.rsplit_once('@')?.1)?;
+    match k["source"]["source"].as_str()? {
+        "github" => normalize_url(k["source"]["repo"].as_str()?).ok(),
+        "git" => k["source"]["url"].as_str().map(str::to_string),
+        _ => None,
+    }
+}
+
+/// Аргумент `claude plugin marketplace add`, закреплённый на коммите: owner/repo@sha (GitHub) или url#sha.
+fn pinned_arg(url: &str, sha: &str) -> String {
+    match url.strip_prefix("https://github.com/") {
+        Some(r) => format!("{}@{sha}", r.trim_end_matches(".git")),
+        None => format!("{url}#{sha}"),
+    }
+}
+
+/// autoUpdate = false у маркетплейса в settings.json аккаунта (у сторонних это и так умолчание Claude Code —
+/// пишем явно, чтобы смена умолчания или официальный каталог не обновляли плагины сами).
+fn auto_off(acc: &Account, market: &str) -> Option<String> {
+    let path = acc.config_dir().join("settings.json");
+    let mut v: serde_json::Value = serde_json::from_str(&crate::iso::read(&path).ok()?).ok()?;
+    let e = v.get_mut("extraKnownMarketplaces")?.get_mut(market)?.as_object_mut()?;
+    if e.get("autoUpdate") == Some(&serde_json::Value::Bool(false)) { return None; }
+    e.insert("autoUpdate".into(), serde_json::Value::Bool(false));
+    crate::iso::write(&path, serde_json::to_string_pretty(&v).ok()? + "\n").ok()?;
+    Some(format!("{}: автообновление маркетплейса {market} выключено", acc.name))
+}
+
+/// Каталог маркетплейса у аккаунта — на коммите sha (добавить или передобавить с ref = sha; плагины остаются).
+fn pin_market(acc: &Account, p: &Plugin, sha: &str) -> Result<(), String> {
+    let market = p.id.rsplit_once('@').map(|x| x.1).unwrap_or("");
+    // уже закреплён: ref в источнике = sha и клон на нём (просто «клон на sha» — не закреплён: refresh сдвинет)
+    if known(acc, market).is_some_and(|k| k["source"]["ref"] == sha) && market_head(acc, market) == sha { return Ok(()); }
+    let url = market_url(Some(acc), p).ok_or_else(|| format!("маркетплейс «{market}»: не git — закрепить нечем (nest plugins add {} --source owner/repo)", p.id))?;
+    // Claude Code сверяет `marketplace add` с записью extraKnownMarketplaces в settings.json и отказывает при
+    // расхождении — поэтому сначала запись (источник с ref = sha), потом add тем же источником.
+    let src = match url.strip_prefix("https://github.com/") {
+        Some(r) => serde_json::json!({ "source": "github", "repo": r.trim_end_matches(".git"), "ref": sha }),
+        None => serde_json::json!({ "source": "git", "url": url, "ref": sha }),
+    };
+    let path = acc.config_dir().join("settings.json");
+    let text = crate::iso::read(&path).unwrap_or_else(|_| "{}".into());
+    let mut v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{} не разобрать ({e}) — не трогаю", tilde(&path)))?;
+    let o = v.as_object_mut().ok_or_else(|| format!("{}: не объект — не трогаю", tilde(&path)))?;
+    let ekm = o.entry("extraKnownMarketplaces").or_insert_with(|| serde_json::json!({}));
+    let e = ekm.as_object_mut().ok_or("extraKnownMarketplaces — не объект")?.entry(market).or_insert_with(|| serde_json::json!({}));
+    let e = e.as_object_mut().ok_or("запись маркетплейса — не объект")?;
+    e.insert("source".into(), src);
+    e.insert("autoUpdate".into(), serde_json::Value::Bool(false));
+    crate::iso::write(&path, serde_json::to_string_pretty(&v).unwrap_or_default() + "\n").map_err(|e| format!("{}: {e}", tilde(&path)))?;
+    claude(acc, &["marketplace", "add", &pinned_arg(&url, sha)]).map(|_| ())
+}
+
+/// Записать закреплённое в строку списка (уровень профиля, иначе общий).
+fn set_pin(profile: &str, id: &str, market: &str, pin: &str) {
+    for lvl in [Some(profile), None] {
+        let mut list = plugins(lvl);
+        let Some(p) = list.iter_mut().find(|p| p.id == id) else { continue };
+        if p.market == market && p.pin == pin { return; }
+        (p.market, p.pin) = (market.into(), pin.into());
+        let _ = save_plugins(lvl, &list);
+        return;
+    }
+}
+
+/// Поставить недостающие плагины аккаунту, убрать поставленные nest и больше не нужные. Каталоги — на
+/// закреплённом коммите, без автообновления; незакреплённое (старые строки) закрепляется на том, что стоит.
 pub fn sync_plugins(acc: &Account, remove: bool) -> Vec<String> {
     let mut notes = vec![];
     if acc.agent != "claude" || !acc.config_dir().is_dir() { return notes; }
@@ -829,26 +947,51 @@ pub fn sync_plugins(acc: &Account, remove: bool) -> Vec<String> {
     if want.is_empty() && rec.is_empty() { return notes; }
     let have = installed(acc);
     for p in &want {
-        if have.contains(&p.id) {
-            continue; // уже стоит (наш или владельца; выключен — не трогаем)
-        }
         let market = p.id.rsplit_once('@').map(|x| x.1.to_string()).unwrap_or_default();
-        let known = json_keys(&acc.config_dir().join("plugins/known_marketplaces.json"), None);
-        if !known.contains(&market) {
-            let src = market_source(p);
-            if src.is_empty() {
-                notes.push(format!("{}: маркетплейс «{market}» не подключён и источник не задан (nest plugins add {} --source owner/repo)", acc.name, p.id));
-                continue;
+        if have.contains(&p.id) {
+            // уже стоит (наш или владельца; выключен — не трогаем). Не закреплён — закрепить то, что стоит.
+            let (sha, mh) = (installed_sha(acc, &p.id), market_head(acc, &market));
+            if p.pin.is_empty() && is_sha(&sha) && is_sha(&mh) {
+                match pin_market(acc, p, &mh) {
+                    Ok(()) => { set_pin(&acc.profile, &p.id, &mh, &sha); notes.push(format!("{}: {} закреплён на {}", acc.name, p.id, &sha[..12])); }
+                    Err(e) => notes.push(format!("{}: {}: закрепить каталог: {e}", acc.name, p.id)),
+                }
+            } else if !p.market.is_empty() {
+                if let Err(e) = pin_market(acc, p, &p.market) { notes.push(format!("{}: {}: закрепить каталог: {e}", acc.name, p.id)); }
             }
-            if let Err(e) = claude(acc, &["marketplace", "add", &src]) {
-                notes.push(format!("{}: маркетплейс {src}: {e}", acc.name));
-                continue;
+            if !p.pin.is_empty() && sha != p.pin {
+                notes.push(format!("внимание: {}: {} стоит {} — закреплён {} (обновили мимо nest?) — nest plugins update {}",
+                    acc.name, p.id, sha.get(..12).unwrap_or("?"), &p.pin[..12], p.id));
             }
+            notes.extend(auto_off(acc, &market));
+            continue;
         }
+        if known(acc, &market).is_none() && market_source(p).is_empty() {
+            notes.push(format!("{}: маркетплейс «{market}» не подключён и источник не задан (nest plugins add {} --source owner/repo)", acc.name, p.id));
+            continue;
+        }
+        // каталог: на закреплённом коммите; не закреплён — на том, что сейчас (add/known)
+        let r = if p.market.is_empty() {
+            if known(acc, &market).is_some() { Ok(()) } else { claude(acc, &["marketplace", "add", &market_source(p)]).map(|_| ()) }
+        } else { pin_market(acc, p, &p.market) };
+        if let Err(e) = r { notes.push(format!("{}: маркетплейс {market}: {e}", acc.name)); continue; }
         match claude(acc, &["install", &p.id, "--scope", "user"]) {
-            Ok(_) => { notes.push(format!("плагин {} → {}", p.id, acc.name)); rec.insert(p.id.clone()); }
+            Ok(_) => {
+                notes.push(format!("плагин {} → {}", p.id, acc.name));
+                rec.insert(p.id.clone());
+                let (sha, mh) = (installed_sha(acc, &p.id), market_head(acc, &market));
+                if p.market.is_empty() && is_sha(&mh) && pin_market(acc, p, &mh).is_ok() {
+                    set_pin(&acc.profile, &p.id, &mh, if p.pin.is_empty() { &sha } else { &p.pin });
+                }
+                if !p.pin.is_empty() && sha != p.pin {
+                    // каталог ссылается на ветку репозитория плагина, а не на коммит — Claude взял её свежий коммит
+                    notes.push(format!("внимание: {}: {} поставился {} — закреплён {} (каталог не задаёт коммит плагина) — nest plugins update {}",
+                        acc.name, p.id, sha.get(..12).unwrap_or("?"), &p.pin[..12], p.id));
+                }
+            }
             Err(e) => notes.push(format!("{}: {}: {e}", acc.name, p.id)),
         }
+        notes.extend(auto_off(acc, &market));
     }
     for id in rec.clone() {
         if want.iter().any(|p| p.id == id) { continue; }
@@ -860,6 +1003,172 @@ pub fn sync_plugins(acc: &Account, remove: bool) -> Vec<String> {
     }
     set_recorded(acc, &rec);
     notes
+}
+
+// ───────────── nest plugins update: показать разницу между закреплённым и свежим, обновить после «да» ─────────────
+
+/// Без управляющих символов (escape-последовательности терминала в чужих файлах и коммитах).
+fn clean(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() && c != '\n' && c != '\t' { '?' } else { c }).collect()
+}
+
+/// Копия репозитория для разницы: ~/.cache/nest/plugins-src/<адрес>, bare, без содержимого файлов
+/// (blob:none — git дотянет нужное при diff). Возвращает папку.
+fn mirror(url: &str) -> Result<PathBuf, String> {
+    let key: String = url.trim_end_matches(".git").chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' }).collect();
+    let dir = home().join(".cache/nest/plugins-src").join(key);
+    if dir.join("HEAD").is_file() {
+        git(Some(&dir), &["fetch", "-q", "--filter=blob:none", "origin", "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"])?;
+    } else {
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.parent().unwrap()).map_err(|e| e.to_string())?;
+        let d = dir.to_string_lossy().into_owned();
+        git(None, &["clone", "-q", "--bare", "--filter=blob:none", "--", url, d.as_str()])?;
+    }
+    Ok(dir)
+}
+
+/// Коммит есть в копии (нет — дотянуть по sha: GitHub/GitLab отдают достижимые коммиты).
+fn have_commit(dir: &Path, sha: &str) -> bool {
+    let has = || git(Some(dir), &["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_ok();
+    has() || (git(Some(dir), &["fetch", "-q", "--filter=blob:none", "origin", sha]).is_ok() && has())
+}
+
+/// ref (ветка/тег) или HEAD в копии → sha.
+fn resolve(dir: &Path, r: &str) -> Result<String, String> {
+    let r = if r.is_empty() { "HEAD".to_string() } else if is_sha(r) { return Ok(r.into()) } else { r.to_string() };
+    for cand in [r.clone(), format!("refs/heads/{r}"), format!("refs/tags/{r}")] {
+        if let Ok(x) = git(Some(dir), &["rev-parse", "--verify", "-q", &format!("{cand}^{{commit}}")]) { return Ok(x); }
+    }
+    Err(format!("в репозитории нет «{}»", clean(&r)))
+}
+
+/// Где код плагина по записи каталога: (адрес git, путь внутри, ref, sha). Относительный путь — тот же репозиторий.
+fn plugin_source(cat: &serde_json::Value, name: &str, market_url: &str) -> Result<(String, String, String, String), String> {
+    let e = cat["plugins"].as_array().and_then(|a| a.iter().find(|e| e["name"] == name))
+        .ok_or_else(|| format!("в каталоге нет плагина «{name}»"))?;
+    let s = |k: &str| e["source"][k].as_str().unwrap_or("").to_string();
+    match (&e["source"], e["source"]["source"].as_str()) {
+        (serde_json::Value::String(rel), _) => Ok((market_url.into(), rel.trim_start_matches("./").trim_end_matches('/').into(), String::new(), String::new())),
+        (_, Some("github")) => Ok((normalize_url(&s("repo"))?, String::new(), s("ref"), s("sha"))),
+        (_, Some("url")) => Ok((s("url"), String::new(), s("ref"), s("sha"))),
+        (_, Some("git-subdir")) => Ok((s("url"), s("path"), s("ref"), s("sha"))),
+        (_, k) => Err(format!("источник плагина «{}» — разницу показать не умею", clean(k.unwrap_or("?")))),
+    }
+}
+
+/// Файлы, которые исполняются или меняют поведение агента — их разницу показываем целиком.
+fn risky(f: &str) -> bool {
+    let n = f.rsplit('/').next().unwrap_or(f);
+    f.contains("hooks/") || f.contains("bin/") || f.contains("scripts/") || f.contains(".claude-plugin/")
+        || [".sh", ".bash", ".py", ".js", ".mjs", ".cjs", ".ts", ".rb", ".pl"].iter().any(|x| n.ends_with(x))
+        || ["hooks.json", ".mcp.json", "plugin.json", "settings.json", "package.json", "marketplace.json", "Makefile"].contains(&n)
+}
+
+/// Разница old..new (в пути path, если задан): коммиты, файлы (! — исполняемое), полный diff исполняемого.
+fn show_range(dir: &Path, old: &str, new: &str, path: &str) {
+    let mut sel = vec![];
+    if !path.is_empty() { sel.extend(["--", path]); }
+    let a = |base: &[&str]| -> Vec<String> { base.iter().map(|s| s.to_string()).chain(sel.iter().map(|s| s.to_string())).collect() };
+    let run = |args: Vec<String>| { let v: Vec<&str> = args.iter().map(String::as_str).collect(); git(Some(dir), &v).unwrap_or_else(|e| e) };
+    let range = format!("{old}..{new}");
+    let log = run(a(&["log", "--no-decorate", "--format=%h %ad %s", "--date=short", &range]));
+    let n = log.lines().count();
+    println!("  коммитов: {n}");
+    for l in log.lines().take(30) { println!("    {}", clean(l)); }
+    if n > 30 { println!("    … и ещё {}", n - 30); }
+    let names = run(a(&["diff", "--name-status", "--no-renames", old, new]));
+    let mut hot = vec![];
+    for l in names.lines() {
+        let f = l.split('\t').nth(1).unwrap_or("");
+        let r = risky(f);
+        if r { hot.push(f.to_string()); }
+        println!("  {} {}", if r { "!" } else { " " }, clean(l));
+    }
+    if hot.is_empty() { return; }
+    let mut args = vec!["diff".to_string(), "--no-ext-diff".into(), "--no-textconv".into(), old.into(), new.into(), "--".into()];
+    args.extend(hot);
+    let d = run(args);
+    let lines: Vec<&str> = d.lines().collect();
+    println!("  — разница исполняемого (хуки, скрипты, манифесты; «!» выше) —");
+    for l in lines.iter().take(400) { println!("  {}", clean(l)); }
+    if lines.len() > 400 { println!("  … ещё {} строк: git -C {} diff {old} {new}", lines.len() - 400, tilde(dir)); }
+}
+
+/// `nest plugins update <плагин@маркетплейс>`: свежий коммит каталога и плагина, разница с закреплённым,
+/// вопрос; да — каталог на новый коммит, плагин переставлен, закреплено новое.
+fn plugin_update(id: &str, prof: Option<&str>, yes: bool) -> Result<(), String> {
+    let lvl_of = |l: Option<&str>| plugins(l).into_iter().find(|p| p.id == id);
+    let (lvl, mut p) = match prof {
+        Some(x) => (Some(x.to_string()), lvl_of(Some(x)).ok_or_else(|| format!("{id} нет в списке профиля {x}"))?),
+        None => match lvl_of(None) {
+            Some(p) => (None, p),
+            None => profile::all().into_iter().find_map(|q| lvl_of(Some(&q.name)).map(|p| (Some(q.name), p)))
+                .ok_or_else(|| format!("{id} нет в списках (nest plugins add {id})"))?,
+        },
+    };
+    let (name, market) = id.split_once('@').ok_or("нужно плагин@маркетплейс")?;
+    let accs: Vec<Account> = profile::accounts().into_iter()
+        .filter(|a| a.agent == "claude" && a.config_dir().is_dir() && lvl.as_deref().is_none_or(|l| l == a.profile)).collect();
+    let first = accs.iter().find(|a| installed(a).contains(id));
+    let old_market = if p.market.is_empty() { first.map(|a| market_head(a, market)).unwrap_or_default() } else { p.market.clone() };
+    let old_pin = if p.pin.is_empty() { first.map(|a| installed_sha(a, id)).unwrap_or_default() } else { p.pin.clone() };
+    let murl = market_url(first.or(accs.first()), &p).ok_or_else(|| format!("маркетплейс «{market}»: адрес git неизвестен (nest plugins add {id} --source owner/repo)"))?;
+    println!("маркетплейс {market}: {murl}");
+    let mdir = mirror(&murl)?;
+    let new_market = resolve(&mdir, "")?;
+    let cat_at = |sha: &str| -> serde_json::Value {
+        git(Some(&mdir), &["show", &format!("{sha}:.claude-plugin/marketplace.json")]).ok()
+            .and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    };
+    let (purl, path, pref, psha) = plugin_source(&cat_at(&new_market), name, &murl)?;
+    let pdir = if purl == murl { mdir.clone() } else { println!("плагин {name}: {}", clean(&purl)); mirror(&purl)? };
+    let new_pin = if is_sha(&psha) { psha } else { resolve(&pdir, &pref)? };
+    if old_market == new_market && old_pin == new_pin {
+        println!("{id}: изменений нет (каталог {}, плагин {})", &new_market[..12], &new_pin[..12]);
+        if p.market != new_market || p.pin != new_pin { set_pin(lvl.as_deref().unwrap_or(""), id, &new_market, &new_pin); }
+        return Ok(());
+    }
+    if purl != murl && is_sha(&old_market) && old_market != new_market && have_commit(&mdir, &old_market) {
+        println!("\nкаталог {}..{} (откуда берётся плагин — смотри marketplace.json):", &old_market[..12], &new_market[..12]);
+        show_range(&mdir, &old_market, &new_market, ".claude-plugin/marketplace.json");
+    }
+    if is_sha(&old_pin) && have_commit(&pdir, &old_pin) {
+        println!("\nплагин {name}: {}..{}{}:", &old_pin[..12], &new_pin[..12], if path.is_empty() { String::new() } else { format!(" (папка {path})") });
+        show_range(&pdir, &old_pin, &new_pin, &path);
+    } else {
+        println!("\nплагин {name}: прежний коммит {} неизвестен или пропал с сервера — показать разницу не с чем; новый {}",
+            if old_pin.is_empty() { "—" } else { &old_pin[..old_pin.len().min(12)] }, &new_pin[..12]);
+    }
+    if !confirm(&format!("\nобновить {id} до {}?", &new_pin[..12]), yes) { return Err("не обновляю".into()); }
+    p.market = new_market.clone();
+    let mut ok = true;
+    for acc in &accs {
+        if !installed(acc).contains(id) { continue; }
+        if disabled(acc, id) { println!("{}: {id} выключен — не трогаю", acc.name); continue; }
+        let step = || -> Result<String, String> {
+            pin_market(acc, &p, &new_market)?;
+            if installed_sha(acc, id) != new_pin { let _ = claude(acc, &["update", id, "--scope", "user"]); }
+            // версия в plugin.json та же — update ничего не делает; переставить
+            if installed_sha(acc, id) != new_pin {
+                claude(acc, &["uninstall", id, "--scope", "user"])?;
+                claude(acc, &["install", id, "--scope", "user"])?;
+            }
+            Ok(installed_sha(acc, id))
+        };
+        match step() {
+            Ok(sha) if sha == new_pin => println!("{}: {id} → {}", acc.name, &new_pin[..12]),
+            Ok(sha) => { ok = false; eprintln!("внимание: {}: поставился {} вместо показанного {} (автор успел обновить?) — закреплено показанное, повтори nest plugins update {id}", acc.name, sha.get(..12).unwrap_or("?"), &new_pin[..12]); }
+            Err(e) => { ok = false; eprintln!("{}: {id}: {e}", acc.name); }
+        }
+        if let Some(n) = auto_off(acc, market) { println!("{n}"); }
+    }
+    // закрепляем показанное и одобренное (не то, что Claude успел взять сверх него)
+    let mut list = plugins(lvl.as_deref());
+    if let Some(q) = list.iter_mut().find(|q| q.id == id) { (q.market, q.pin) = (new_market, new_pin); }
+    save_plugins(lvl.as_deref(), &list)?;
+    if ok { Ok(()) } else { Err("не у всех аккаунтов вышло — см. выше".into()) }
 }
 
 fn plugins_sync_all() -> i32 {
@@ -878,10 +1187,12 @@ fn plugins_show() {
         for p in list {
             let mut st = vec![];
             for acc in profile::accounts().into_iter().filter(|a| a.agent == "claude" && (l.is_none() || Some(a.profile.as_str()) == l)) {
-                let mark = if !installed(&acc).contains(&p.id) { "✗" } else if disabled(&acc, &p.id) { "выкл" } else { "✓" };
+                let mark = if !installed(&acc).contains(&p.id) { "✗" } else if disabled(&acc, &p.id) { "выкл" }
+                    else if !p.pin.is_empty() && installed_sha(&acc, &p.id) != p.pin { "≠ закреплённому" } else { "✓" };
                 st.push(format!("{} {mark}", acc.name));
             }
-            println!("  {:<34} {}", p.id, st.join(" · "));
+            let pin = if p.pin.is_empty() { "не закреплён".to_string() } else { format!("@{}", &p.pin[..12]) };
+            println!("  {:<34} {pin:<14} {}", p.id, st.join(" · "));
         }
     }
 }
@@ -908,12 +1219,16 @@ pub fn plugins_cli(rest: &[&str]) -> i32 {
     match (cmd, a.pos.as_slice()) {
         ("list" | "ls", []) => { plugins_show(); 0 }
         ("sync", []) => plugins_sync_all(),
+        ("update", [id]) => match plugin_update(id, prof, a.yes) {
+            Ok(()) => 0,
+            Err(e) => { eprintln!("nest: plugins: {e}"); 1 }
+        },
         ("add", [id]) => {
             if !id.contains('@') { eprintln!("nest: нужно плагин@маркетплейс (например superpowers@claude-plugins-official)"); return 2; }
             let mut list = plugins(prof);
             if list.iter().any(|p| p.id == *id) { println!("{id} уже в списке ({})", level(prof)); }
             else {
-                list.push(Plugin { id: id.clone(), source: a.source.clone() });
+                list.push(Plugin { id: id.clone(), source: a.source.clone(), market: String::new(), pin: String::new() });
                 if let Err(e) = save_plugins(prof, &list) { eprintln!("nest: {e}"); return 1; }
                 println!("{id} — в списке ({}), ставлю в аккаунты…", level(prof));
             }
