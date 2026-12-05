@@ -148,6 +148,8 @@ fn main() {
         ["account", "add", name, rest @ ..] => account_add(name, rest),
         ["account", "login", name] => account_login(name, false),
         ["account", "login", name, "--device"] | ["account", "login", "--device", name] => account_login(name, true),
+        ["account", "token", name] => account_token(name, false),
+        ["account", "token", name, "--rm"] | ["account", "token", "--rm", name] => account_token(name, true),
         ["account", "use", ws_name, acc] => account_use(ws_name, acc, false),
         ["account", "use", ws_name, acc, "--with-workers"] | ["account", "use", "--with-workers", ws_name, acc] =>
             account_use(ws_name, acc, true),
@@ -291,6 +293,8 @@ fn help() {
   nest account login <имя> [--device]     войти заново (агент в папке аккаунта; Claude — /login;
                                           --device — Codex по коду на другом устройстве: codex login --device-auth)
   nest account list                       почта, тариф, вход (срок токена), лимиты 5ч/неделя
+  nest account token <имя> [--rm]         вход Claude на второй машине: токен `claude setup-token` (скрытый ввод)
+                                          → файл 600 в папке аккаунта, ccs/nest run отдают его claude
   nest account use <пространство> <аккаунт> [--with-workers]
                                           сменить аккаунт (тот же профиль и агент): агент
                                           засыпает и поднимается с тем же разговором;
@@ -848,6 +852,51 @@ fn account_list() {
         println!("    {}", i.login_text().0);
         println!("    лимиты: {}", i.limits_text().unwrap_or_else(|| "ещё не видел (появятся после первого ответа агента)".into()));
     }
+}
+
+/// nest account token <аккаунт> [--rm]: токен `claude setup-token` (вход на второй машине: /login на одной выбивает
+/// другую) — файлом 600 в папку аккаунта; claude-auth (ccs, nest run) отдаёт его claude как CLAUDE_CODE_OAUTH_TOKEN.
+/// Ввод — только с терминала, без эха; токен не печатается и никуда, кроме этого файла, не пишется.
+fn account_token(name: &str, rm: bool) -> i32 {
+    let Some(acc) = profile::account(name) else { eprintln!("nest: нет аккаунта «{name}»"); return 1; };
+    if acc.agent != "claude" { eprintln!("nest: «{name}» — не Claude: токен setup-token только у Claude-аккаунтов"); return 1; }
+    let f = acc.config_dir().join(accinfo::TOKEN_FILE);
+    let shown = f.to_string_lossy().replace(&home().to_string_lossy().to_string(), "~");
+    if rm {
+        return match iso::remove(&f) {
+            Ok(()) => { println!("токен аккаунта «{name}» удалён ({shown}); вход — снова по /login"); 0 }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => { println!("у «{name}» токена нет"); 0 }
+            Err(e) => { eprintln!("nest: {shown}: {e}"); 1 }
+        };
+    }
+    let t = match mcpsync::read_secret_tty(&format!("токен claude setup-token для «{name}» (ввод не виден): ")) {
+        Ok(t) => t,
+        Err(e) => { eprintln!("nest: {e}"); return 1; }
+    };
+    if let Err(e) = check_token(t.trim()) { eprintln!("nest: {e} — не записал"); return 1; }
+    // временный файл рядом (umask 077 — 600 с рождения), потом rename; в доме агента — от его имени
+    let script = "umask 077; t=\"$1.nest-tmp\"; rm -f -- \"$t\" && cat > \"$t\" && chmod 600 -- \"$t\" && exec mv -f -- \"$t\" \"$1\"";
+    match iso::sh(&f, script, &[&f], Some(format!("{}\n", t.trim()).as_bytes())) {
+        Ok(_) => { println!("токен записан: {shown} (600; значение не показываю). Новые запуски Claude этого аккаунта (ccs, nest run) войдут с ним; уже открытые — после перезапуска"); 0 }
+        Err(e) => { eprintln!("nest: {shown}: {e} (папки аккаунта нет? nest account add {name})"); 1 }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn token_format() {
+    assert!(check_token(&format!("sk-ant-oat01-{}", "a".repeat(90))).is_ok());
+    assert!(check_token("").is_err() && check_token("short").is_err() && check_token(&"a".repeat(5000)).is_err());
+    assert!(check_token(&format!("sk-ant {}", "a".repeat(30))).is_err() && check_token(&format!("sk\x1b{}", "a".repeat(30))).is_err());
+    assert!(check_token(&format!("ток{}", "a".repeat(30))).is_err());
+}
+
+/// Формат токена, без значения в ошибке: печатные ASCII без пробелов, разумная длина.
+fn check_token(t: &str) -> Result<(), String> {
+    if t.is_empty() { return Err("пусто".into()); }
+    if !(20..=4096).contains(&t.len()) { return Err(format!("длина {} — не похоже на токен (ждал 20…4096)", t.len())); }
+    if !t.bytes().all(|b| b.is_ascii_graphic()) { return Err("есть пробелы, управляющие или не-ASCII символы".into()); }
+    Ok(())
 }
 
 /// nest account add <имя> [--agent codex] [--profile П] [--device]: папка аккаунта, хуки и строка статуса в ней,

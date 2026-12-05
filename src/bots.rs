@@ -305,7 +305,7 @@ fn run_job(bot: &str, job: &str) -> Result<(&'static str, String), String> {
     let env = crate::profile::env(&w.profile_name(), acc.as_ref());
     // изолированный профиль — агент от имени ag-<профиль> (iso.rs)
     let out = match kind {
-        Kind::Claude => crate::iso::command_of(&w.profile_name(), "claude", &env).args(["-p", &prompt, "--output-format", "text"])
+        Kind::Claude => crate::iso::command_of(&w.profile_name(), "claude-auth", &env).args(["claude", "-p", &prompt, "--output-format", "text"])
             .current_dir(&w.dir).output(),
         // у `codex exec` нет --no-daemon (флаг только интерактивного codex; с ним exec не запускался),
         // и фоновый сервер exec не оставляет — проверено на 0.173

@@ -665,6 +665,12 @@ fn read_secret(prompt: &str) -> Result<String, String> {
     Ok(s.lines().next().unwrap_or("").to_string())
 }
 
+/// Только с терминала (токен входа): без терминала — отказ, из stdin не читаем.
+pub fn read_secret_tty(prompt: &str) -> Result<String, String> {
+    if !std::io::stdin().is_terminal() { return Err("нужен терминал: ввод скрытый, из stdin не читаю".into()); }
+    read_secret(prompt)
+}
+
 fn secret(key: &str, prof: &str, rm: bool) -> Result<(), String> {
     if !valid_var(key) { return Err(format!("имя секрета «{key}»: латиница, цифры, _")); }
     let dir = secrets_dir(prof);

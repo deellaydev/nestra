@@ -6,6 +6,8 @@
 //           subscriptionType}. Когда обновлялся — только время изменения файла (своего поля нет).
 //   Codex:  <папка>/auth.json → tokens.id_token (JWT: email, https://api.openai.com/auth.chatgpt_plan_type),
 //           tokens.access_token (JWT: exp), tokens.refresh_token?, last_refresh (RFC 3339).
+//   Токен setup-token (вход на второй машине): <папка Claude>/.nest-oauth-token — кладёт `nest account token`,
+//           читает claude-auth при запуске; здесь — только есть ли файл и когда записан (сам токен не читаем).
 use crate::profile::Account;
 use serde_json::Value;
 use std::fs;
@@ -20,6 +22,7 @@ pub struct Info {
     pub refresh_until: Option<u64>, // до когда действует refresh (Claude хранит это поле)
     pub refreshed: Option<u64>,   // когда вход обновлялся (Codex last_refresh)
     pub written: Option<u64>,     // когда файл входа последний раз записан (Claude — другого нет)
+    pub token: Option<u64>,       // есть токен setup-token (CLAUDE_CODE_OAUTH_TOKEN): когда записан файл (0 — неизвестно)
     pub limits: Vec<crate::limits::Seen>,
 }
 
@@ -88,6 +91,17 @@ pub fn rfc3339(s: &str) -> Option<u64> {
     u64::try_from(secs).ok()
 }
 
+/// Файл токена setup-token в папке аккаунта Claude (рядом с .credentials.json; имя с «token» — sync его не берёт).
+pub const TOKEN_FILE: &str = ".nest-oauth-token";
+
+/// Когда записан файл токена (только stat): в доме агента владельцу не войти в папку — stat от имени агента.
+fn token_time(p: &std::path::Path) -> Option<u64> {
+    if let Some(t) = mtime(p) { return Some(t); }
+    if !crate::iso::under_agent(p) { return None; }
+    let o = crate::iso::sh(p, "[ -f \"$1\" ] && exec stat -c %Y -- \"$1\"", &[p], None).ok()?;
+    Some(String::from_utf8_lossy(&o).trim().parse().unwrap_or(0))
+}
+
 pub fn get(acc: &Account) -> Info {
     let mut i = Info { limits: crate::limits::of(&acc.name), ..Default::default() };
     let dir = acc.config_dir();
@@ -127,8 +141,16 @@ pub fn get(acc: &Account) -> Info {
             i.refresh_until = o["refreshTokenExpiresAt"].as_u64().map(|ms| ms / 1000);
             if let Some(s) = o["subscriptionType"].as_str() { i.plan = Some(s.to_string()); }
         }
+        // токен setup-token важнее /login (приоритет CLAUDE_CODE_OAUTH_TOKEN выше): вход есть, что бы ни было в .credentials
+        i.token = token_time(&dir.join(TOKEN_FILE));
+        if i.token.is_some() { i.logged = true; }
     }
     i
+}
+
+/// Срок токен не сообщает — только «на год с <дата файла>».
+fn token_since(t: u64) -> String {
+    if t == 0 { " (на год с записи файла)".into() } else { format!(" · на год с {}", crate::util::stamp(t)) }
 }
 
 impl Info {
@@ -138,6 +160,7 @@ impl Info {
         if !self.logged {
             return ("вход не выполнен".into(), false);
         }
+        if let Some(t) = self.token { return (format!("вход: токен setup-token{}", token_since(t)), true); }
         let mut s = String::from("вход есть");
         let mut ok = true;
         match self.expires {
@@ -178,6 +201,7 @@ impl Info {
     pub fn login_short(&self) -> (String, &'static str) {
         use crate::util::{now, stamp};
         if !self.logged { return ("нет входа".into(), "none"); }
+        if self.token.is_some() { return ("вход · токен setup-token".into(), "ok"); }
         if self.refresh_until.map(|r| r <= now()).unwrap_or(false) { return ("вход истёк".into(), "warn"); }
         match self.expires {
             Some(e) if e > now() => (format!("вход · токен до {}", stamp(e)), "ok"),

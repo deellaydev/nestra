@@ -1131,7 +1131,7 @@ mod tests {
         assert_eq!(b64_encode(b"nest"), "bmVzdA==");
         for n in 0..10 { let d: Vec<u8> = (0..n).map(|i| (i * 37 + 200) as u8).collect(); assert_eq!(b64_decode(&b64_encode(&d)), d); }
         assert_eq!(strip_userinfo("https://u:tok@gitlab.com/a/b.git"), "https://gitlab.com/a/b.git");
-        assert!(skip("DelyOS/memory/api-token.md") && skip("x/.git/config") && skip("x/jobs/1.last") && !skip("DelyOS/MEMORY.md"));
+        assert!(skip(".nest-oauth-token") && skip("DelyOS/memory/api-token.md") && skip("x/.git/config") && skip("x/jobs/1.last") && !skip("DelyOS/MEMORY.md"));
         // запускаемое — ждёт подтверждения; память ботов и config/config — нет
         for r in ["config/rules.md", "config/rules/deellay.md", "config/mcp/x.json", "config/mcp-deellay/x.json", "config/settings.json",
                   "config/plugins", "config/skills/a/SKILL.md", "config/actions", "config/hosts.json", "profile.json",
