@@ -19,9 +19,18 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const MAX_REQ: u64 = 16 << 20;
-const MAX_CONN: usize = 32;
+/// Соединений на профиль (у каждого профиля свой пул — один профиль не занимает службу другим; аудит 2, С4).
+const MAX_CONN: usize = 16;
+/// Ответ: stdout и stderr команды — не больше этого каждый (больше — команда снята).
+const MAX_OUT: u64 = 4 << 20;
+/// Срок: запрос прочитать, команду выполнить (nest wait — его таймаут + запас), ответ записать.
+const READ_FOR: Duration = Duration::from_secs(30);
+const RUN_FOR: Duration = Duration::from_secs(180);
+const WRITE_FOR: Duration = Duration::from_secs(10);
 /// Переменные агента, которые клиент передаёт службе (остальные служба не берёт).
 const PASS_ENV: [&str; 5] = ["NEST_WS", "NEST_ACCOUNT", "NEST_PROFILE", "CLAUDE_CODE_SESSION_KIND", "CLAUDE_PROJECT_DIR"];
 /// Окно, экран или редактор — только у владельца.
@@ -567,10 +576,19 @@ fn parent_of(pid: u32) -> u32 {
 }
 
 fn reply(s: &mut UnixStream, code: i32, out: &str, err: &str) {
+    let _ = s.set_write_timeout(Some(WRITE_FOR)); // клиент не читает — поток не висит
     let _ = s.write_all(json!({"code": code, "out": out, "err": err}).to_string().as_bytes());
 }
 
-static BUSY: AtomicUsize = AtomicUsize::new(0);
+/// Клиент закрыл соединение (POLLHUP/POLLERR): запрос он уже дописал (shutdown на запись), значит ушёл совсем.
+fn gone(s: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    #[repr(C)]
+    struct PollFd { fd: i32, events: i16, revents: i16 }
+    extern "C" { fn poll(fds: *mut PollFd, n: u64, timeout: i32) -> i32; }
+    let mut p = PollFd { fd: s.as_raw_fd(), events: 0, revents: 0 };
+    unsafe { poll(&mut p, 1, 0) > 0 && p.revents & (0x8 | 0x10) != 0 } // POLLERR | POLLHUP
+}
 
 pub fn daemon() -> i32 {
     let profs: Vec<String> = crate::profile::all().into_iter().map(|p| p.name).filter(|p| crate::profile::isolated(p)).collect();
@@ -611,31 +629,55 @@ fn listen(p: &str) -> Result<(UnixListener, u32), String> {
 }
 
 fn serve(l: UnixListener, p: String, uid: u32, exe: PathBuf) {
+    let busy = Arc::new(AtomicUsize::new(0)); // пул этого профиля
     for mut s in l.incoming().flatten() {
-        if BUSY.load(Ordering::SeqCst) >= MAX_CONN {
+        if busy.load(Ordering::SeqCst) >= MAX_CONN {
             reply(&mut s, 1, "", "nest: служба nest занята — попробуй позже\n");
             continue;
         }
-        BUSY.fetch_add(1, Ordering::SeqCst);
-        let (p, exe) = (p.clone(), exe.clone());
-        std::thread::spawn(move || { handle(s, &p, uid, &exe); BUSY.fetch_sub(1, Ordering::SeqCst); });
+        busy.fetch_add(1, Ordering::SeqCst);
+        let (p, exe, busy) = (p.clone(), exe.clone(), busy.clone());
+        std::thread::spawn(move || { handle(s, &p, uid, &exe); busy.fetch_sub(1, Ordering::SeqCst); });
     }
+}
+
+/// Запрос до EOF: не больше MAX_REQ и не дольше READ_FOR целиком (а не на каждое чтение).
+fn read_req(mut s: &UnixStream) -> Option<Vec<u8>> {
+    let end = Instant::now() + READ_FOR;
+    let mut b = Vec::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let left = end.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())?;
+        s.set_read_timeout(Some(left)).ok()?;
+        match s.read(&mut buf) {
+            Ok(0) => return Some(b),
+            Ok(n) if (b.len() + n) as u64 <= MAX_REQ => b.extend_from_slice(&buf[..n]),
+            Ok(_) => return None,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Срок команды: nest wait — его таймаут (по умолчанию 3600) + запас, остальное — RUN_FOR.
+fn run_for(argv: &[String]) -> Duration {
+    if argv.first().map(String::as_str) != Some("wait") { return RUN_FOR; }
+    let t = argv.windows(2).find(|w| w[0] == "--timeout").and_then(|w| w[1].parse::<u64>().ok()).unwrap_or(3600);
+    Duration::from_secs(t.min(86400) + 30)
 }
 
 fn handle(mut s: UnixStream, p: &str, uid: u32, exe: &Path) {
     let Some((pid, puid)) = peer(&s) else { return };
-    // клиент, не закрывший запрос, не держит поток вечно (ответ ждёт сколько нужно — тайм-аут только на чтение)
-    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(30)));
     if puid != uid {
         reply(&mut s, 2, "", &format!("nest: сокет профиля «{p}» — только для ag-{p}\n"));
         return;
     }
-    let mut b = Vec::new();
-    if (&s).take(MAX_REQ).read_to_end(&mut b).is_err() { return; }
+    let Some(b) = read_req(&s) else { return };
     let (code, out, err) = match parse(&b).and_then(|r| { let x = verdict(p, &r)?; Ok((r, x)) }) {
         Err(e) => (2, String::new(), format!("nest: {e}\n")),
-        Ok((_, (argv, env, stdin))) => exec(exe, &argv, &env, &stdin, parent_of(pid)),
+        Ok((_, (argv, env, stdin))) => exec(exe, &argv, &env, &stdin, parent_of(pid), run_for(&argv), &|| gone(&s)),
     };
+    if gone(&s) { return; }
     reply(&mut s, code, &out, &err);
 }
 
@@ -650,18 +692,48 @@ fn verdict(p: &str, r: &Req) -> Result<Checked, String> {
 }
 
 /// nest владельца с проверенными argv и env. NEST_PEER_PPID — родитель клиента (hook ищет от него процесс агента).
-fn exec(exe: &Path, argv: &[String], env: &[(String, String)], stdin: &str, ppid: u32) -> (i32, String, String) {
+/// Команда — в своей группе процессов: срок вышел, клиент ушёл или вывод больше MAX_OUT — группа снимается (SIGKILL).
+fn exec(exe: &Path, argv: &[String], env: &[(String, String)], stdin: &str, ppid: u32, limit: Duration, left: &dyn Fn() -> bool) -> (i32, String, String) {
+    use std::os::unix::process::CommandExt;
+    extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
     let mut c = Command::new(exe);
-    c.args(argv).current_dir("/").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    c.args(argv).current_dir("/").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
     for k in PASS_ENV.iter().chain(&["NEST_FORCE_PROFILE", "NEST_PEER_PPID"]) { c.env_remove(k); }
     c.envs(env.iter().cloned()).env("NEST_PEER_PPID", ppid.to_string());
-    // shortcut: ответ — целиком после выхода команды; клиент ушёл раньше — команда (nest wait) всё равно
-    // доживает до своего таймаута. Потоковый вывод и отмена — если понадобятся.
     let mut ch = match c.spawn() { Ok(ch) => ch, Err(e) => return (1, String::new(), format!("nest: {e}\n")) };
-    if let Some(mut i) = ch.stdin.take() { let _ = i.write_all(stdin.as_bytes()); }
-    match ch.wait_with_output() {
-        Ok(o) => (o.status.code().unwrap_or(1), String::from_utf8_lossy(&o.stdout).into(), String::from_utf8_lossy(&o.stderr).into()),
-        Err(e) => (1, String::new(), format!("nest: {e}\n")),
+    let pg = ch.id() as i32;
+    let input = (ch.stdin.take(), stdin.as_bytes().to_vec());
+    std::thread::spawn(move || { if let (Some(mut i), d) = input { let _ = i.write_all(&d); } });
+    let big = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let grab = |r: Option<Box<dyn Read + Send>>| { let big = big.clone(); std::thread::spawn(move || {
+        let mut b = vec![];
+        if let Some(r) = r { let _ = r.take(MAX_OUT + 1).read_to_end(&mut b); }
+        if b.len() as u64 > MAX_OUT { big.store(true, Ordering::SeqCst); b.truncate(MAX_OUT as usize); }
+        b
+    }) };
+    let (o, e) = (grab(ch.stdout.take().map(|x| Box::new(x) as _)), grab(ch.stderr.take().map(|x| Box::new(x) as _)));
+    let end = Instant::now() + limit;
+    let why = loop {
+        match ch.try_wait() {
+            Ok(Some(_)) => break None,
+            Err(e) => break Some(format!("{e}")),
+            Ok(None) => {}
+        }
+        if Instant::now() >= end { break Some(format!("команда не уложилась в {} с — снята", limit.as_secs())); }
+        if big.load(Ordering::SeqCst) { break Some(format!("вывод больше {} МБ — команда снята", MAX_OUT >> 20)); }
+        if left() { break Some("клиент ушёл — команда снята".into()); }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    if why.is_some() { unsafe { kill(-pg, 9); } }
+    let st = ch.wait();
+    let (o, e) = (o.join().unwrap_or_default(), e.join().unwrap_or_default());
+    // читатель мог закрыть трубу раньше, чем цикл увидел флаг (команда умерла от SIGPIPE)
+    let why = why.or_else(|| big.load(Ordering::SeqCst).then(|| format!("вывод больше {} МБ — команда снята", MAX_OUT >> 20)));
+    let (o, e) = (String::from_utf8_lossy(&o).into_owned(), String::from_utf8_lossy(&e).into_owned());
+    match (why, st) {
+        (Some(w), _) => (1, o, format!("{e}nest: {w}\n")),
+        (None, Ok(s)) => (s.code().unwrap_or(1), o, e),
+        (None, Err(x)) => (1, o, format!("{e}nest: {x}\n")),
     }
 }
 
@@ -787,6 +859,49 @@ mod tests {
         assert!(parse(b"not json").is_err());
         assert!(parse(br#"{"argv":[1]}"#).is_err());
         assert!(parse(br#"{"cwd":"/"}"#).is_err());
+    }
+
+    #[test]
+    fn exec_limits() {
+        // срок, размер вывода, ушедший клиент — команда снимается вместе с группой процессов (аудит 2, С4)
+        let t = Instant::now();
+        let (c, _, e) = exec(Path::new("/bin/sh"), &v(&["-c", "sleep 30 & sleep 30"]), &[], "", 1, Duration::from_millis(300), &|| false);
+        assert!(c == 1 && e.contains("не уложилась") && t.elapsed() < Duration::from_secs(5), "{e}");
+        let (c, o, e) = exec(Path::new("/usr/bin/yes"), &[], &[], "", 1, Duration::from_secs(20), &|| false);
+        assert!(c == 1 && e.contains("вывод больше") && o.len() as u64 == MAX_OUT, "{e}");
+        let (c, _, e) = exec(Path::new("/bin/sleep"), &v(&["30"]), &[], "", 1, Duration::from_secs(20), &|| true);
+        assert!(c == 1 && e.contains("клиент ушёл"), "{e}");
+        let (c, o, _) = exec(Path::new("/bin/cat"), &[], &[], "привет", 1, Duration::from_secs(5), &|| false);
+        assert_eq!((c, o.as_str()), (0, "привет"));
+        assert_eq!(run_for(&v(&["wait", "x", "--timeout", "5"])), Duration::from_secs(35));
+        assert_eq!(run_for(&v(&["ls"])), RUN_FOR);
+    }
+
+    #[test]
+    fn quota_per_profile() {
+        // профиль A занял все свои слоты (соединения без конца запроса) — B обслуживается, A получает «занята»
+        let d = std::env::temp_dir().join(format!("iso-quota-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let uid = std::fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m)).unwrap();
+        for p in ["qa", "qb"] {
+            let l = UnixListener::bind(d.join(p)).unwrap();
+            std::thread::spawn(move || serve(l, p.into(), uid, PathBuf::from("/bin/false")));
+        }
+        let held: Vec<UnixStream> = (0..MAX_CONN).map(|_| UnixStream::connect(d.join("qa")).unwrap()).collect();
+        std::thread::sleep(Duration::from_millis(300));
+        let ask = |p: &str| {
+            let mut s = UnixStream::connect(d.join(p)).unwrap();
+            let _ = s.write_all(b"{}");
+            let _ = s.shutdown(std::net::Shutdown::Write);
+            let mut b = String::new();
+            let _ = s.read_to_string(&mut b);
+            b
+        };
+        assert!(ask("qa").contains("занята"));
+        let b = ask("qb");
+        assert!(!b.is_empty() && !b.contains("занята"), "{b}");
+        drop(held);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

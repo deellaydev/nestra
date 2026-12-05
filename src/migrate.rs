@@ -8,8 +8,9 @@
 //   На старом месте — ссылка (владелец открывает как раньше); кроме ~/.claude, ~/.claude.json, ~/.codex deellay:
 //   там у владельца — свои новые пустые (без входа), иначе он исполнял бы конфиг агента (хуки, MCP — аудит, В3).
 //   Перед переносом — проверка дома ag-<п> на закрепление (crontab, юниты, автозапуск, …): есть — отказ, пока
-//   владелец не разберётся (--i-checked). --undo — карантин: показать исполняемое в возвращаемом и спросить,
-//   записи cmd: — сбросить на claude, доверие папкам — снять (аудит, С2).
+//   владелец не разберётся (--i-checked). --undo — карантин (аудит 2, С1): содержимое агента на места владельца НЕ
+//   возвращается — всё из дома агента уезжает в ~/nest-quarantine/<п>-<время>/ (nest его нигде не использует), профиль,
+//   аккаунты и реестр — по манифесту, на старых местах — пустые папки проектов/ботов и чистые аккаунты (вход — заново).
 //   NEST_MIGRATE_NO_DOCKER=1 — не трогать Docker агента (проверки переноса deellay в песочнице). Содержимое не читаем: rename. Перед chown —
 //   правки путей от владельца: ссылки истории в папках аккаунтов, ssh config, ключи projects в .claude.json,
 //   имена папок истории Claude (-home-…), git worktree repair. Потом `sudo delyos-agent-user adopt` (один пароль),
@@ -481,7 +482,7 @@ fn migrate(p: &str, dry: bool, yes: bool, checked: bool) -> Result<(), String> {
     });
     if let Err(e) = r {
         eprintln!("nest: {e} — возвращаю всё назад");
-        let _ = revert(p, &man, false);
+        let _ = revert(p, &man);
         return Err(format!("перенос «{p}» не сделан"));
     }
     // 3. поля: профиль (пути, isolated, agent_dir), аккаунты (dir), реестр (dir)
@@ -570,12 +571,13 @@ fn undo_cli(p: &str, dry: bool, yes: bool) -> Result<(), String> {
     if let Some(a) = crate::state::all().into_iter().find(|a| a.alive() && accs.contains(&a.account_name())) {
         return Err(format!("работает агент аккаунта {} (pid {}) — закрой его", a.account_name(), a.pid));
     }
-    // карантин: всё это писали агенты, а после возврата оно исполнится от тебя
+    // всё это писали агенты: на твои места оно не вернётся, только в карантин (аудит 2, С1)
+    println!("  содержимое из дома агента — НЕ на старые места, а в карантин ~/nest-quarantine/{p}-<время>/ (тебе, без доверия:");
+    println!("  nest его не использует; нужные данные заберёшь сам — инструкция будет в README.txt там); на старых местах —");
+    println!("  пустые папки проектов и ботов, аккаунты профиля — чистые (вход — заново: nest account login <имя>)");
     let run = runnable(&moves);
-    if run.is_empty() {
-        println!("  · исполняемого (хуки, MCP, настройки Claude/Codex, git-хуки, задачи ботов) в возвращаемом не нашёл");
-    } else {
-        println!("  исполнится от тебя после возврата (это писали агенты — посмотри до «да»):");
+    if !run.is_empty() {
+        println!("  исполняемое, что агенты оставили (к себе это не переносить):");
         for r in &run { println!("    ! {r}"); }
     }
     let cmds: Vec<String> = crate::reg::all().into_iter()
@@ -584,32 +586,25 @@ fn undo_cli(p: &str, dry: bool, yes: bool) -> Result<(), String> {
     if !cmds.is_empty() { println!("  · пространства со своей командой — сброшу на claude: {}", cmds.join(", ")); }
     println!("  · доверие Claude папкам из возвращаемого — сниму (Claude спросит заново)");
     if dry { println!("(--dry-run: ничего не менял)"); return Ok(()); }
-    let q = if run.is_empty() { format!("Вернуть профиль «{p}» владельцу?") } else { format!("Вернуть профиль «{p}» владельцу вместе с этим ({} шт.)?", run.len()) };
-    if !yes && !confirm(&q) { return Err("отменено: ничего не возвращал (профиль остаётся у агента)".into()); }
+    if !yes && !confirm(&format!("Вернуть профиль «{p}» владельцу (содержимое агента — в карантин)?")) {
+        return Err("отменено: ничего не возвращал (профиль остаётся у агента)".into());
+    }
     if !no_docker() { let _ = crate::docker::disable(p); } // демон агента — остановить, пока профиль ещё изолирован (данные остаются у агента)
-    let r = revert(p, &man, true); // и после adopt, и после сбоя посередине: return своих файлов ничего не портит
+    let r = undo_quarantine(p, &man, &run); // и после adopt, и после сбоя посередине
     if !profile::isolated(p) { quarantine(p, &moves); } // профиль вернулся владельцу (хотя бы частично)
-    r?;
+    let q = r?;
     daemon();
     match if no_docker() { Ok(vec![]) } else { crate::docker::enable(p) } { // Docker профиля — снова у владельца (его прежние данные на месте)
         Ok(v) => for l in v { println!("{l}"); },
         Err(e) => eprintln!("внимание: {e} — потом: nest setup"),
     }
-    println!("готово: профиль «{p}» снова у владельца");
+    println!("готово: профиль «{p}» снова у владельца; то, что было у агента, — в {}", tilde(&q));
+    println!("  что там и как забрать данные — {}", tilde(&q.join("README.txt")));
     Ok(())
 }
 
-/// Назад по манифесту. returned — сначала помощник root отдаёт файлы владельцу (после adopt).
-fn revert(p: &str, man: &Value, give_back: bool) -> Result<(), String> {
-    let moves = moves_of(man);
-    let base = PathBuf::from(man["base"].as_str().unwrap_or(""));
-    let mkdirs = paths(man, "mkdirs");
-    if give_back {
-        let present: Vec<PathBuf> = tops(&base, &moves, &mkdirs).into_iter().filter(|t| fs::symlink_metadata(t).is_ok()).collect();
-        if !present.is_empty() { helper("return", p, &present)?; }
-    }
-    // профиль — как был (без isolated: дальше всё от владельца), аккаунты и реестр — тоже
-    let cur_projects = profile::get(p).projects;
+/// Профиль (без isolated: дальше всё от владельца), аккаунты и реестр — как были до переноса (это файлы nest владельца).
+fn restore_fields(p: &str, man: &Value) -> Result<(), String> {
     let prof_file = data_dir().join("profiles").join(format!("{p}.json"));
     match man["before"]["profile"].as_str() {
         Some(t) => fs::write(&prof_file, t).map_err(|e| e.to_string())?,
@@ -621,6 +616,94 @@ fn revert(p: &str, man: &Value, give_back: bool) -> Result<(), String> {
     for (n, d) in man["before"]["ws"].as_object().into_iter().flatten() {
         if let (Some(mut w), Some(d)) = (crate::reg::load(n), d.as_str()) { w.dir = d.into(); crate::reg::save(&w); }
     }
+    Ok(())
+}
+
+/// --undo (аудит 2, С1): помощник root отдаёт файлы владельцу, и верхние папки базы целиком уезжают в карантин
+/// ~/nest-quarantine/<п>-<время>/ (700; в доме владельца — агенту больше не достать). На места владельца из них
+/// ничего не возвращается, git и правки путей в карантине не делаются (git worktree repair исполнил бы конфиг агента).
+/// Старые места: наши ссылки убраны; папки проектов и ботов — пустые; папки аккаунтов (не стандартных) — пустые 700;
+/// свои ~/.claude, ~/.codex владельца (заведены при переносе) — остаются. Ok — папка карантина.
+fn undo_quarantine(p: &str, man: &Value, run: &[String]) -> Result<PathBuf, String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let moves = moves_of(man);
+    let base = PathBuf::from(man["base"].as_str().unwrap_or(""));
+    let present: Vec<PathBuf> = tops(&base, &moves, &paths(man, "mkdirs")).into_iter().filter(|t| fs::symlink_metadata(t).is_ok()).collect();
+    let qroot = home().join("nest-quarantine");
+    let q = qroot.join(format!("{p}-{}", crate::util::now()));
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(&qroot).map_err(|e| format!("{}: {e}", qroot.display()))?;
+    fs::DirBuilder::new().mode(0o700).create(&q).map_err(|e| format!("{}: {e}", q.display()))?;
+    if !present.is_empty() { helper("return", p, &present)?; }
+    let mut left = Vec::new();
+    for t in &present {
+        if let Err(e) = fs::rename(t, q.join(t.file_name().unwrap_or_default())) { left.push(format!("{} → карантин: {e}", t.display())); }
+    }
+    let cur_projects = profile::get(p).projects;
+    restore_fields(p, man)?;
+    for m in &moves {
+        if fs::read_link(&m.from).is_ok_and(|t| t == m.to) { let _ = fs::remove_file(&m.from); }
+        if std_acc(m) || fs::symlink_metadata(&m.from).is_ok() { continue; } // своё владельца — не трогаем
+        let r = match m.what.as_str() {
+            "проекты" | "боты" => fs::create_dir_all(&m.from),
+            w if w.starts_with("аккаунт") => fs::DirBuilder::new().recursive(true).mode(0o700).create(&m.from),
+            _ => Ok(()), // пространства, worktree, ssh и ключ, glab, история — только в карантине
+        };
+        if let Err(e) = r { left.push(format!("{}: {e}", m.from.display())); }
+    }
+    for a in profile::accounts().into_iter().filter(|a| a.profile == p) {
+        if let Err(e) = profile::share_history(&a) { left.push(e); } // чистая общая история профиля
+    }
+    if let Err(e) = profile::sync_git(p) { left.push(format!("git профиля: {e}")); }
+    if cur_projects != profile::get(p).projects { profile::unset_include(&cur_projects); }
+    let _ = fs::write(q.join("README.txt"), readme(p, &q, &moves, &base, run));
+    let _ = fs::rename(manifest(p), manifest(p).with_extension(format!("undone-{}.json", crate::util::now())));
+    let gone: Vec<String> = crate::reg::all().into_iter().filter(|w| w.profile_name() == p && !Path::new(&w.dir).exists()).map(|w| w.name).collect();
+    if !gone.is_empty() { println!("пространства без папки (их содержимое — в карантине): {} — убрать из списка: x → d в nest", gone.join(", ")); }
+    if !profile::get(p).ssh_key.is_empty() { println!("ключ ssh профиля был у агента — заведи новый (старый считай известным агенту; отзови его в GitLab)"); }
+    for l in &left { eprintln!("внимание: {l}"); }
+    if left.is_empty() { Ok(q) } else { Err(format!("вернул не всё ({} шт.) — см. выше; карантин: {}", left.len(), q.display())) }
+}
+
+/// README.txt карантина: что откуда и как забрать только данные.
+fn readme(p: &str, q: &Path, moves: &[Move], base: &Path, run: &[String]) -> String {
+    let mut t = format!("Карантин профиля «{p}» после nest migrate --undo ({}).\n\
+Это писали агенты ag-{p}. nest эту папку не использует (не реестр, не аккаунты, не доверие Claude). Ничего отсюда не\n\
+запускай и не открывай git'ом/Claude/Codex прямо здесь: настройки и хуки внутри исполнились бы от тебя.\n\n\
+Что откуда (имя здесь — было):\n", crate::util::stamp(crate::util::now()));
+    for m in moves {
+        let here = m.to.strip_prefix(base).map(|r| q.join(r)).unwrap_or_else(|_| m.to.clone());
+        t += &format!("  {} — было {} ({})\n", tilde(&here), tilde(&m.from), m.what);
+    }
+    if !run.is_empty() {
+        t += "\nИсполняемое, что оставили агенты (к себе не переносить):\n";
+        for r in run { t += &format!("  ! {r}\n"); }
+    }
+    let qd = tilde(q);
+    t += &format!("\nКак забрать данные (только данные — без .git/hooks, .git/config, .claude/, .codex/, .mcp.json, .nest/, settings*.json):\n\
+  • код: лучше всего заново с GitLab — git clone <url> ~/projects/<имя>;\n\
+  • неотправленные коммиты — объектами, без конфига репозитория карантина (так же делает delyos-install):\n\
+      env -i PATH=/usr/bin:/bin HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \\\n\
+        git --git-dir={qd}/<проект>/.git -c core.fsmonitor=false -c core.hooksPath=/dev/null bundle create /var/tmp/<проект>.bundle --all\n\
+      git clone /var/tmp/<проект>.bundle ~/projects/<проект>     # история без настроек и хуков агента\n\
+  • незакоммиченные файлы — копией без активного:\n\
+      rsync -a --exclude=.git --exclude=.claude --exclude=.codex --exclude=.mcp.json --exclude=.nest \\\n\
+        --exclude='settings*.json' --exclude=.envrc {qd}/<проект>/ ~/projects/<проект>/\n\
+  • память ботов — только MEMORY.md, memory/, journal/: cp -r {qd}/<боты>/<бот>/{{MEMORY.md,memory,journal}} …;\n\
+    инструкции (AGENTS.md, SOUL.md, jobs/) — прочитай глазами и перепиши сам;\n\
+  • аккаунты (.nest/accounts, .claude, .codex): вход — заново (nest account login <имя>); история разговоров\n\
+    (.jsonl) — это просто текст, читать можно, класть в свой аккаунт — не нужно;\n\
+  • ssh-ключ профиля был у агента — заведи новый, старый отзови.\n\
+Удалить карантин: rm -rf {qd} (файлы, которые писал агент, могут потребовать sudo).\n");
+    t
+}
+
+/// Откат неудачного переноса (до adopt — файлы ещё владельца, агент их не получал): всё на старые места.
+fn revert(p: &str, man: &Value) -> Result<(), String> {
+    let moves = moves_of(man);
+    let base = PathBuf::from(man["base"].as_str().unwrap_or(""));
+    let mkdirs = paths(man, "mkdirs");
+    let cur_projects = profile::get(p).projects;
+    restore_fields(p, man)?;
     // файлы — назад (ссылку на старом месте убираем, только если она наша)
     let mut left = Vec::new();
     for m in moves.iter().rev() {
