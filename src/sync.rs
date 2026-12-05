@@ -183,13 +183,15 @@ fn sig_key(p: &str, dir: &Path, sha: &str) -> Option<String> {
     Some(format!("{kt} {}", b64_encode(blob)))
 }
 
-/// Пришедшие коммиты (rev, без того, что уже в HEAD) — все подписаны доверенными ключами? Нет — Err с понятным
-/// текстом, ничего не применяется. tofu (первый clone в терминале): ключи с верной подписью, но не из доверенных,
-/// показать с отпечатками и после «да» добавить.
-fn check_signed(p: &str, dir: &Path, rev: &str, tofu: bool) -> Result<(), String> {
+/// Пришедшие коммиты подписаны доверенными ключами? Нет — Err с понятным текстом, ничего не применяется.
+/// pull (clone=false): каждый новый — rev без того, что уже в HEAD. clone: только верхний (tip) — его подпись через
+/// цепочку хешей подтверждает всю историю под ним (в т.ч. старые коммиты до подписи); в терминале ключи с верной
+/// подписью, но не из доверенных, — показать с отпечатками и после «да» добавить (TOFU).
+fn check_signed(p: &str, dir: &Path, rev: &str, clone: bool) -> Result<(), String> {
+    let tofu = clone;
     let list = |p: &str| -> Vec<(String, String, String, String)> {
         let mut a = vec!["log", "--format=%H%x09%G?%x09%GF%x09%an", rev];
-        if has_rev(p, dir, "HEAD") && rev != "HEAD" { a.extend(["--not", "HEAD"]); }
+        if clone { a.push("-n1"); } else if has_rev(p, dir, "HEAD") { a.extend(["--not", "HEAD"]); }
         git(p, dir, &a).unwrap_or_default().lines().filter_map(|l| {
             let f: Vec<&str> = l.splitn(4, '\t').collect();
             (f.len() == 4 && f[1] != "G").then(|| (f[0].to_string(), f[1].to_string(), f[2].to_string(), safe_name(f[3])))
@@ -695,7 +697,7 @@ pub fn sync(p: &str) -> Result<Vec<String>, String> {
     let up = format!("origin/{b}");
     let mut conflicts = vec![];
     if has_rev(p, &dir, &up) {
-        check_signed(p, &dir, &up, false)?;
+        check_signed(p, &dir, &up, !has_rev(p, &dir, "HEAD"))?; // здесь ещё пусто — как clone: по верхнему
         if !has_rev(p, &dir, "HEAD") {
             git(p, &dir, &["reset", "-q", "--hard", &up])?; // здесь ещё ничего не было
             take(p, &dir, None, "HEAD", &mut out, &mut conflicts)?;
@@ -779,6 +781,9 @@ fn clone(p: &str, url: &str) -> Result<Vec<String>, String> {
     crate::profile::set_field(p, "sync_remote", url)?;
     let _l = lock(p)?;
     let mut out = vec![];
+    // старые коммиты без подписи (до подписи sync) — приняты подписью верхнего; только сообщить числом
+    let unsigned = git(p, &dir, &["log", "--format=%G?", "HEAD"]).unwrap_or_default().lines().filter(|l| *l == "N").count();
+    if unsigned > 0 { out.push(format!("в истории коммитов без подписи: {unsigned} (старые, до подписи sync; их подтверждает подписанный верхний коммит)")); }
     let mut held = None;
     if has_rev(p, &dir, "HEAD") {
         let (mut done, mut conflicts) = (vec![], vec![]);
