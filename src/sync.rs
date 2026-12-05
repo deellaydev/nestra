@@ -567,7 +567,19 @@ fn clone(p: &str, url: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-pub struct Status { pub local: usize, pub ahead: usize, pub behind: usize, pub last: u64, pub machine: String, pub fetched: Option<bool> }
+pub struct Status { pub local: usize, pub ahead: usize, pub behind: usize, pub last: u64, pub machine: String, pub fetched: Option<bool>, pub conflicts: Vec<String> }
+
+/// Неразобранные конфликты места: «<файл>.conflict-<машина>» внутри папки или рядом с файлом (единичные места —
+/// rules.md, plugins… — лежат прямо в ~/.config/nest). Владелец удалил лишнюю копию — конфликта нет.
+fn open_conflicts(rel: &str, real: &Path) -> Vec<String> {
+    if real.is_dir() {
+        return walk(real).into_iter().filter_map(|f| f.rsplit_once(".conflict-").map(|(o, _)| format!("{rel}/{o}"))).collect();
+    }
+    let (Some(dir), Some(name)) = (real.parent(), real.file_name().and_then(|n| n.to_str())) else { return vec![] };
+    let pre = format!("{name}.conflict-");
+    fs::read_dir(dir).into_iter().flatten().flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(&pre))).map(|_| rel.to_string()).collect()
+}
 
 pub fn status(p: &str, fetch: bool) -> Option<Status> {
     let dir = clone_dir(p);
@@ -581,7 +593,8 @@ pub fn status(p: &str, fetch: bool) -> Option<Status> {
     let last = fs::read_to_string(stamp_file(p)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
     let rev = if has_up { up.as_str() } else { "HEAD" };
     let machine = git(p, &dir, &["log", "-1", "--format=%an", rev]).map(|s| s.trim().to_string()).unwrap_or_default();
-    Some(Status { local, ahead, behind, last, machine, fetched })
+    let conflicts = roots(p).iter().flat_map(|(rel, real)| open_conflicts(rel, real)).collect();
+    Some(Status { local, ahead, behind, last, machine, fetched, conflicts })
 }
 
 /// Строка для экрана профилей (без сети): «не настроена» / «всё отправлено · 2ч назад» / «есть неотправленное».
@@ -686,7 +699,9 @@ pub fn cli(rest: &[&str]) -> i32 {
             };
             let fetch = match s.fetched { Some(true) => "ok", Some(false) => "fail", None => "skip" };
             if short {
-                println!("local={} ahead={} behind={} last={} machine={} fetch={fetch}", s.local, s.ahead, s.behind, s.last, s.machine);
+                // conflict= — последним: путь может быть с пробелами (дашборд берёт его до конца строки)
+                println!("local={} ahead={} behind={} last={} machine={} fetch={fetch} conflicts={} conflict={}", s.local, s.ahead, s.behind, s.last,
+                    s.machine, s.conflicts.len(), s.conflicts.first().map(String::as_str).unwrap_or(""));
             } else {
                 println!("профиль {p} ↔ {}", remote_url(&p, &clone_dir(&p)));
                 println!("  изменено здесь (не собрано): {}", s.local);
@@ -694,6 +709,7 @@ pub fn cli(rest: &[&str]) -> i32 {
                 println!("  на remote новее:             {}{}", s.behind, if s.fetched == Some(false) { " (fetch не удался — данные старые)" } else { "" });
                 println!("  последняя синхронизация:     {}", if s.last > 0 { format!("{} назад", crate::util::age(s.last)) } else { "не было".into() });
                 println!("  последний коммит — машина:   {}", if s.machine.is_empty() { "—" } else { &s.machine });
+                for c in &s.conflicts { println!("  КОНФЛИКТ (рядом .conflict-*): {c}"); }
             }
             0
         }
