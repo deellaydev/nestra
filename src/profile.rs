@@ -98,6 +98,11 @@ pub fn set_field(name: &str, key: &str, val: &str) -> Result<(), String> {
     fs::write(&path, serde_json::to_string_pretty(&v).unwrap() + "\n").map_err(|e| e.to_string())
 }
 
+/// Агенты профиля — пользователем ag-<имя> (iso.rs): в файле профиля "isolated": true (ставит перенос, этап 3).
+pub fn isolated(name: &str) -> bool {
+    read_json(&profiles_dir().join(format!("{name}.json"))).and_then(|v| v.get("isolated")?.as_bool()).unwrap_or(false)
+}
+
 pub fn exists(name: &str) -> bool {
     name == DEFAULT || profiles_dir().join(format!("{name}.json")).is_file()
 }

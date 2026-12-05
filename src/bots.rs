@@ -69,7 +69,7 @@ fn settings() -> Value {
 }
 
 fn git(dir: &PathBuf, args: &[&str]) {
-    let _ = Command::new("git").arg("-C").arg(dir)
+    let _ = crate::iso::command(dir, "git", &[]).arg("-C").arg(dir)
         .args(["-c", "user.name=nest", "-c", "user.email=nest@localhost"]).args(args).output();
 }
 
@@ -88,18 +88,18 @@ pub fn create(name: &str, kind: &Kind, profile: &str, account: &str) -> Result<P
     }
     let dir = bots_dir(profile).join(name);
     for sub in ["memory", "journal", "jobs", ".claude"] {
-        fs::create_dir_all(dir.join(sub)).map_err(|e| e.to_string())?;
+        crate::iso::mkdir(&dir.join(sub)).map_err(|e| e.to_string())?;
     }
     let write_new = |f: &str, text: &str| {
         let p = dir.join(f);
-        if !p.exists() { let _ = fs::write(p, text); }
+        if !p.exists() { let _ = crate::iso::write(&p, text); }
     };
     write_new("SOUL.md", &format!("# {name}\n\n{STARTER_SOUL}\n"));
     write_new("MEMORY.md", "# Память\n\nОдна строка — один факт, новые сверху. Подробности — memory/<тема>.md.\n");
-    let _ = fs::write(dir.join("AGENTS.md"), rules(name));
-    let _ = fs::write(dir.join("CLAUDE.md"), "@AGENTS.md\n");
-    let _ = fs::write(dir.join(".claude/settings.json"), serde_json::to_string_pretty(&settings()).unwrap() + "\n");
-    let _ = fs::write(dir.join(".gitignore"), "jobs/*.last\n");
+    let _ = crate::iso::write(&dir.join("AGENTS.md"), rules(name));
+    let _ = crate::iso::write(&dir.join("CLAUDE.md"), "@AGENTS.md\n");
+    let _ = crate::iso::write(&dir.join(".claude/settings.json"), serde_json::to_string_pretty(&settings()).unwrap() + "\n");
+    let _ = crate::iso::write(&dir.join(".gitignore"), "jobs/*.last\n");
     if !dir.join(".git").exists() {
         git(&dir, &["init", "-q"]);
         git(&dir, &["add", "-A"]);
@@ -156,9 +156,9 @@ pub fn every(bot: &str, when: &str, task: &str) -> Result<String, String> {
     let w = reg::load(bot).filter(|w| w.bot).ok_or(format!("бота «{bot}» нет"))?;
     let spec = calendar(when)?;
     let jobs = PathBuf::from(&w.dir).join("jobs");
-    let _ = fs::create_dir_all(&jobs);
+    let _ = crate::iso::mkdir(&jobs);
     let n = (1..).find(|i| !jobs.join(format!("{i}.txt")).exists()).unwrap();
-    fs::write(jobs.join(format!("{n}.txt")), format!("{spec}\n{task}\n")).map_err(|e| e.to_string())?;
+    crate::iso::write(&jobs.join(format!("{n}.txt")), format!("{spec}\n{task}\n")).map_err(|e| e.to_string())?;
     install_timer(bot, n, &spec)?;
     Ok(format!("задача {n} бота «{bot}»: {spec} — {}", clip(task, 60)))
 }
@@ -280,7 +280,7 @@ pub fn last(bot: &str, n: u32) -> Option<(u64, String, String)> {
 fn set_last(bot: &str, n: u32, status: &str, answer: &str) {
     let Some(w) = reg::load(bot) else { return };
     let p = PathBuf::from(&w.dir).join("jobs").join(format!("{n}.last")); // в .gitignore бота
-    let _ = fs::write(p, json!({ "ts": now(), "status": status, "answer": answer }).to_string());
+    let _ = crate::iso::write(&p, json!({ "ts": now(), "status": status, "answer": answer }).to_string());
 }
 
 /// Сам запуск: Ok((quiet|answer|fail, ответ)).
@@ -299,13 +299,14 @@ fn run_job(bot: &str, job: &str) -> Result<(&'static str, String), String> {
     // аккаунт бота в реестре не меняется. С git профиля.
     let acc = run_account(&w, &kind);
     let env = crate::profile::env(&w.profile_name(), acc.as_ref());
+    // изолированный профиль — агент от имени ag-<профиль> (iso.rs)
     let out = match kind {
-        Kind::Claude => Command::new("claude").args(["-p", &prompt, "--output-format", "text"]).current_dir(&w.dir)
-            .envs(env.iter().map(|(k, v)| (k, v))).output(),
+        Kind::Claude => crate::iso::command_of(&w.profile_name(), "claude", &env).args(["-p", &prompt, "--output-format", "text"])
+            .current_dir(&w.dir).output(),
         // у `codex exec` нет --no-daemon (флаг только интерактивного codex; с ним exec не запускался),
         // и фоновый сервер exec не оставляет — проверено на 0.173
-        Kind::Codex => Command::new("codex").args(["exec", "--sandbox", "read-only", "--skip-git-repo-check", &prompt])
-            .current_dir(&w.dir).envs(env.iter().map(|(k, v)| (k, v))).output(),
+        Kind::Codex => crate::iso::command_of(&w.profile_name(), "codex", &env).args(["exec", "--sandbox", "read-only", "--skip-git-repo-check", &prompt])
+            .current_dir(&w.dir).output(),
         Kind::Cmd(_) => return Err("плановые запуски — только для Claude и Codex".into()),
     }.map_err(|e| e.to_string())?;
     let mut answer = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -321,7 +322,7 @@ fn run_job(bot: &str, job: &str) -> Result<(&'static str, String), String> {
     let jf = PathBuf::from(&w.dir).join("journal").join(format!("{day}.md"));
     let mut j = fs::read_to_string(&jf).unwrap_or_default();
     j.push_str(&format!("\n## {stamp} — {task}\n\n{answer}\n"));
-    let _ = fs::write(&jf, j);
+    let _ = crate::iso::write(&jf, j);
     git(&PathBuf::from(&w.dir), &["add", "-A"]);
     git(&PathBuf::from(&w.dir), &["commit", "-qm", &format!("плановый запуск: {}", clip(&task, 50))]);
     // «Нужно тебе» — только если есть что сказать

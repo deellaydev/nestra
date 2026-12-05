@@ -1,0 +1,526 @@
+// Изоляция агентов, этап 2 (docs/agent-users.md): агенты профиля с "isolated": true в его файле
+// (~/.local/share/nest/profiles/<профиль>.json) работают как пользователь Linux ag-<профиль>, а реестр,
+// tmux и TUI остаются у владельца. Пока флага нет ни у одного профиля, ничего отсюда не срабатывает:
+// служба выходит сразу, панели и git идут как раньше, пользователи ag-* nest не запускают.
+//   СЛУЖБА `nest daemon` (systemd --user владельца, nest-daemon.service): на каждый изолированный профиль —
+//     сокет $NEST_RUN|/run/nest/<профиль>.sock, группа ag-<профиль>, 0660. Собеседник — по SO_PEERCRED:
+//     uid должен быть uid ag-<профиль> этого сокета. Команду выполняет копия nest от владельца: профиль —
+//     профиль сокета (NEST_PROFILE/NEST_FORCE_PROFILE), только подкоманды белого списка (check) и только
+//     свои пространства, боты, аккаунты и папки (внутри дома ag-<профиль>).
+//   КЛИЕНТ: nest, запущенный пользователем ag-* из группы nest-agents, любую подкоманду пересылает в свой
+//     сокет: argv, cwd, NEST_* и пара переменных агента, stdin (только hook/statusline — их JSON).
+//   ЗАПУСК: панель tmux владельца = sudo -n -u ag-<п> -H env … sh -c 'umask 007; cd папка && команда' (wrap);
+//     git и файлы в доме агента (worktree, папка бота, журнал) — тоже от его имени (command, write, mkdir).
+// Протокол: запрос — один JSON {argv, cwd, env:{…}, stdin} до EOF; ответ — один JSON {code, out, err}.
+use crate::agents::sh_quote;
+use serde_json::{json, Map, Value};
+use std::io::{Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const MAX_REQ: u64 = 16 << 20;
+const MAX_CONN: usize = 32;
+/// Переменные агента, которые клиент передаёт службе (остальные служба не берёт).
+const PASS_ENV: [&str; 5] = ["NEST_WS", "NEST_ACCOUNT", "NEST_PROFILE", "CLAUDE_CODE_SESSION_KIND", "CLAUDE_PROJECT_DIR"];
+/// Окно, экран или редактор — только у владельца.
+const INTERACTIVE: [&str; 8] = ["open", "attach", "toggle", "atlas", "side", "board", "boards", "rules"];
+const ALLOWED: &str = "hook, statusline, ls, new, send, wait, last, kill, sleep, wake, gc, bot every|jobs|off|last|list";
+
+/// Папка сокетов службы: /run/nest (tmpfiles.d из install.sh), NEST_RUN — подмена для проверок.
+pub fn run_dir() -> PathBuf {
+    std::env::var_os("NEST_RUN").filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(|| "/run/nest".into())
+}
+
+pub struct User { pub name: String, pub uid: u32, pub gid: u32, pub home: PathBuf }
+
+fn users() -> Vec<User> {
+    std::fs::read_to_string("/etc/passwd").unwrap_or_default().lines().filter_map(|l| {
+        let f: Vec<&str> = l.split(':').collect();
+        (f.len() >= 7).then(|| Some(User { name: f[0].into(), uid: f[2].parse().ok()?, gid: f[3].parse().ok()?, home: f[5].into() }))?
+    }).collect()
+}
+
+pub fn user(name: &str) -> Option<User> {
+    users().into_iter().find(|u| u.name == name)
+}
+
+/// Члены группы (дополнительные — из /etc/group).
+fn members(group: &str) -> Vec<String> {
+    let pre = format!("{group}:");
+    std::fs::read_to_string("/etc/group").unwrap_or_default().lines().find(|l| l.starts_with(&pre))
+        .and_then(|l| l.rsplit(':').next()).map(|m| m.split(',').filter(|s| !s.is_empty()).map(String::from).collect())
+        .unwrap_or_default()
+}
+
+/// nest запущен пользователем ag-<профиль> из группы nest-agents → профиль (тогда nest — клиент службы).
+pub fn client_profile() -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = std::fs::metadata("/proc/self").ok()?.uid();
+    let name = users().into_iter().find(|u| u.uid == uid)?.name;
+    let p = name.strip_prefix("ag-")?.to_string();
+    members("nest-agents").contains(&name).then_some(p)
+}
+
+/// Профиль, чей изолированный агент владеет путём (путь в /home/ag-<профиль>, у профиля "isolated").
+pub fn owner_of(path: &Path) -> Option<String> {
+    let p = path.to_str()?.strip_prefix("/home/ag-")?.split('/').next()?;
+    crate::profile::isolated(p).then(|| p.to_string())
+}
+
+/// Команда prog для пути at: в доме изолированного агента — от его имени, umask 007 (env передаётся через
+/// env: sudo окружение сбрасывает); иначе — как обычно, от владельца.
+pub fn command(at: &Path, prog: &str, env: &[(String, String)]) -> Command {
+    as_agent(owner_of(at), prog, env)
+}
+
+/// То же по профилю: изолирован — от имени ag-<профиль>, где бы ни лежала папка (плановый запуск бота).
+pub fn command_of(profile: &str, prog: &str, env: &[(String, String)]) -> Command {
+    as_agent(crate::profile::isolated(profile).then(|| profile.to_string()), prog, env)
+}
+
+fn as_agent(p: Option<String>, prog: &str, env: &[(String, String)]) -> Command {
+    let Some(p) = p else {
+        let mut c = Command::new(prog);
+        c.envs(env.iter().cloned());
+        return c;
+    };
+    let mut c = Command::new("sudo");
+    c.args(["-n", "-u", &format!("ag-{p}"), "-H", "--", "env"]).args(env.iter().map(|(k, v)| format!("{k}={v}")))
+        .args(["sh", "-c", "umask 007; exec \"$@\"", "sh", prog]);
+    c
+}
+
+fn status(mut c: Command) -> std::io::Result<()> {
+    let o = c.stdin(Stdio::null()).output()?;
+    if o.status.success() { Ok(()) } else { Err(std::io::Error::other(String::from_utf8_lossy(&o.stderr).trim().to_string())) }
+}
+
+/// create_dir_all; в доме изолированного агента — от его имени.
+pub fn mkdir(d: &Path) -> std::io::Result<()> {
+    if owner_of(d).is_none() { return std::fs::create_dir_all(d); }
+    let mut c = command(d, "mkdir", &[]);
+    c.arg("-p").arg(d);
+    status(c)
+}
+
+/// fs::write; в доме изолированного агента — от его имени (файл его, группа ag-*, 660).
+pub fn write(f: &Path, data: impl AsRef<[u8]>) -> std::io::Result<()> {
+    if owner_of(f).is_none() { return std::fs::write(f, data); }
+    let mut c = command(f, "sh", &[]);
+    let mut ch = c.args(["-c", "cat > \"$1\"", "sh"]).arg(f).stdin(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    ch.stdin.take().unwrap().write_all(data.as_ref())?;
+    let o = ch.wait_with_output()?;
+    if o.status.success() { Ok(()) } else { Err(std::io::Error::other(String::from_utf8_lossy(&o.stderr).trim().to_string())) }
+}
+
+/// Команда панели tmux для агента изолированного профиля (NEST_PROFILE в env): от имени ag-<п>, umask 007,
+/// в папке dir, со своими XDG_RUNTIME_DIR и шиной (linger — свой systemd --user для scope ccs/cxs).
+/// Профиль не изолирован — None (команда как раньше).
+pub fn wrap(name: &str, dir: &str, cmd: &str, env: &[(String, String)]) -> Result<Option<String>, String> {
+    let Some(p) = env.iter().find(|(k, _)| k == "NEST_PROFILE").map(|(_, v)| v.as_str()) else { return Ok(None) };
+    if !crate::profile::isolated(p) { return Ok(None); }
+    let u = user(&format!("ag-{p}")).ok_or_else(|| format!("профиль «{p}» изолирован, а пользователя ag-{p} нет: {}", crate::profile::agent_user_cmd(p)))?;
+    let rt = format!("/run/user/{}", u.uid);
+    let mut vars = vec![format!("XDG_RUNTIME_DIR={rt}"), format!("DBUS_SESSION_BUS_ADDRESS=unix:path={rt}/bus"), format!("NEST_WS={name}")];
+    if !env.iter().any(|(k, _)| k == "PATH") { vars.push("PATH=/usr/local/bin:/usr/bin:/bin".into()); }
+    vars.extend(env.iter().map(|(k, v)| format!("{k}={v}")));
+    let vars: Vec<String> = vars.iter().map(|v| sh_quote(v)).collect();
+    let inner = format!("umask 007; cd {} || exit 1; {cmd}", sh_quote(dir));
+    // экран владельца агенту не нужен (DISPLAY/XAUTHORITY sudo-rs пропускает)
+    Ok(Some(format!("exec sudo -n -u ag-{p} -H -- env -u DISPLAY -u XAUTHORITY {} sh -c {}", vars.join(" "), sh_quote(&inner))))
+}
+
+/// Есть ли изолированные профили.
+pub fn any() -> bool {
+    crate::profile::all().iter().any(|p| crate::profile::isolated(&p.name))
+}
+
+/// Процессы пользователей ag-* под панелями (pane_pid) — до закрытия сессии tmux. sudo-rs (use_pty) на SIGHUP
+/// от закрытой панели шлёт его только своему потомку (sh), а дети sh (ccs → claude) остаются сиротами —
+/// их добивает hangup().
+pub fn agents_under(panes: &[u32]) -> Vec<(String, u32)> {
+    use std::os::unix::fs::MetadataExt;
+    if panes.is_empty() { return vec![]; }
+    let procs: Vec<(u32, u32, u32)> = std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| {
+        let pid: u32 = e.file_name().to_str()?.parse().ok()?;
+        Some((pid, parent_of(pid), e.metadata().ok()?.uid()))
+    }).collect();
+    let (mut tree, mut i) = (panes.to_vec(), 0);
+    while i < tree.len() {
+        let p = tree[i];
+        tree.extend(procs.iter().filter(|(_, pp, _)| *pp == p).map(|(c, _, _)| *c));
+        i += 1;
+    }
+    let us = users();
+    procs.iter().filter(|(pid, _, _)| tree.contains(pid))
+        .filter_map(|(pid, _, uid)| us.iter().find(|u| u.uid == *uid && u.name.starts_with("ag-")).map(|u| (u.name.clone(), *pid)))
+        .collect()
+}
+
+/// SIGHUP оставшимся (от имени их пользователя — права владельца на это нет).
+pub fn hangup(list: &[(String, u32)]) {
+    let mut users: Vec<&String> = list.iter().map(|(u, _)| u).collect();
+    users.dedup();
+    for u in users {
+        let pids: Vec<String> = list.iter().filter(|(x, p)| x == u && std::path::Path::new(&format!("/proc/{p}")).exists())
+            .map(|(_, p)| p.to_string()).collect();
+        if pids.is_empty() { continue; }
+        let _ = Command::new("sudo").args(["-n", "-u", u, "--", "kill", "-HUP"]).args(&pids)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+}
+
+/// Для списков (ls, bot list) в команде от службы: показывать только профиль сокета.
+pub fn shown(profile: &str) -> bool {
+    std::env::var("NEST_FORCE_PROFILE").map_or(true, |f| f == profile)
+}
+
+// ---------- клиент ----------
+
+pub fn client(p: &str, argv: &[String]) -> i32 {
+    let sock = run_dir().join(format!("{p}.sock"));
+    let mut stdin = String::new();
+    if matches!(argv.first().map(String::as_str), Some("hook" | "statusline")) {
+        let _ = std::io::stdin().read_to_string(&mut stdin);
+    }
+    let env: Map<String, Value> = PASS_ENV.iter().filter_map(|k| Some((k.to_string(), json!(std::env::var(k).ok()?)))).collect();
+    let cwd = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+    let req = json!({"argv": argv, "cwd": cwd, "env": env, "stdin": stdin}).to_string();
+    let r = (|| -> std::io::Result<Vec<u8>> {
+        let mut s = UnixStream::connect(&sock)?;
+        s.write_all(req.as_bytes())?;
+        s.shutdown(std::net::Shutdown::Write)?;
+        let mut b = Vec::new();
+        s.read_to_end(&mut b)?;
+        Ok(b)
+    })();
+    let v = match r {
+        Ok(b) => serde_json::from_slice::<Value>(&b).unwrap_or(Value::Null),
+        Err(e) => {
+            eprintln!("nest: нет связи со службой nest владельца ({}): {e} — агенты профиля «{p}» работают через неё \
+                       (у владельца: systemctl --user status nest-daemon)", sock.display());
+            return 1;
+        }
+    };
+    print!("{}", v["out"].as_str().unwrap_or(""));
+    eprint!("{}", v["err"].as_str().unwrap_or(if v.is_null() { "nest: служба nest ответила непонятно\n" } else { "" }));
+    let _ = std::io::stdout().flush();
+    v["code"].as_i64().unwrap_or(1) as i32
+}
+
+// ---------- проверка команды ----------
+
+pub struct Req { pub argv: Vec<String>, pub cwd: PathBuf, pub env: Vec<(String, String)>, pub stdin: String }
+
+pub fn parse(b: &[u8]) -> Result<Req, String> {
+    let v: Value = serde_json::from_slice(b).map_err(|_| "запрос службе nest не разобран".to_string())?;
+    let argv = v["argv"].as_array().ok_or("в запросе нет argv")?.iter().map(|x| x.as_str().map(String::from))
+        .collect::<Option<Vec<_>>>().ok_or("argv — только строки")?;
+    let env = v["env"].as_object().map(|m| m.iter().filter_map(|(k, x)| Some((k.clone(), x.as_str()?.to_string()))).collect())
+        .unwrap_or_default();
+    let cwd = PathBuf::from(v["cwd"].as_str().unwrap_or("/"));
+    let cwd = if cwd.is_absolute() { cwd } else { "/".into() };
+    Ok(Req { argv, cwd, env, stdin: v["stdin"].as_str().unwrap_or("").into() })
+}
+
+/// Что служба знает о профиле сокета; ws/acc — профиль пространства/аккаунта по имени (None — нет такого).
+pub struct Ctx<'a> {
+    pub prof: &'a str,
+    pub home: PathBuf,     // дом ag-<профиль>: папки — только внутри
+    pub cwd: PathBuf,      // папка клиента (для относительных путей)
+    pub projects: PathBuf, // папка проектов профиля (nest new без папки)
+    pub ws: &'a dyn Fn(&str) -> Option<String>,
+    pub acc: &'a dyn Fn(&str) -> Option<String>,
+}
+
+impl Ctx<'_> {
+    fn own_ws(&self, n: &str) -> Result<(), String> {
+        if n.contains('@') { return Err("другие машины — только у владельца".into()); }
+        // существование чужого не выдаём: «нет» — и для чужого профиля
+        match crate::ws::valid_name(n).then(|| (self.ws)(n)).flatten() {
+            Some(p) if p == self.prof => Ok(()),
+            _ => Err(format!("нет пространства «{n}» в профиле «{}»", self.prof)),
+        }
+    }
+    fn own_acc(&self, a: &str) -> Result<(), String> {
+        if (self.acc)(a).as_deref() == Some(self.prof) { Ok(()) } else { Err(format!("аккаунт «{a}» — не профиля «{}»", self.prof)) }
+    }
+    /// Папка → абсолютный путь внутри дома агента («~» — дом агента).
+    fn inside(&self, d: &str) -> Result<String, String> {
+        let p = match d.strip_prefix('~') {
+            Some(r) if r.is_empty() || r.starts_with('/') => self.home.join(r.trim_start_matches('/')),
+            _ => self.cwd.join(d),
+        };
+        let p = std::fs::canonicalize(&p).unwrap_or_else(|_| p.components().collect()); // нет папки — хотя бы без «.»
+        if p.components().any(|c| c == Component::ParentDir) || !p.starts_with(&self.home) {
+            return Err(format!("папка {d} — вне {}", self.home.display()));
+        }
+        Ok(p.to_string_lossy().into_owned())
+    }
+}
+
+/// Разрешена ли команда агенту профиля c.prof. Ok — argv (папки — абсолютные, gc — с --profile) и
+/// окружение для nest владельца: проверенные переменные клиента + NEST_PROFILE/NEST_FORCE_PROFILE.
+pub fn check(c: &Ctx, argv: &[String], env: &[(String, String)]) -> Result<(Vec<String>, Vec<(String, String)>), String> {
+    let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let mut out = argv.to_vec();
+    match a.as_slice() {
+        [] => return Err("экран nest — только у владельца".into()),
+        [x, ..] if INTERACTIVE.contains(x) => return Err(format!("«nest {x}» — окно или экран, только у владельца")),
+        ["hook"] | ["statusline"] => c.own_acc("claude")?,
+        ["hook", k @ ("claude" | "codex")] => c.own_acc(k)?,
+        ["hook", "claude" | "codex", "--account", acc] | ["statusline", "--account", acc] => c.own_acc(acc)?,
+        ["ls"] | ["ls", "--json"] | ["bot", "list"] | ["bots"] => {}
+        ["send", n, _, ..] | ["wait", n] | ["wait", n, "--timeout", _] | ["last", n]
+        | ["kill" | "sleep" | "wake", n] => c.own_ws(n)?,
+        ["bot", "every", b, _, _, ..] | ["bot", "jobs", b] | ["bot", "off" | "last", b, _] => c.own_ws(b)?,
+        ["new", name, rest @ ..] => {
+            if (c.ws)(name).is_some() { return Err(format!("имя «{name}» занято")); }
+            out = vec!["new".into(), name.to_string()];
+            let (mut i, mut dir) = (0, false);
+            while i < rest.len() {
+                let val = || rest.get(i + 1).copied().ok_or_else(|| format!("{} — без значения", rest[i]));
+                match rest[i] {
+                    "--wt" | "--worktree" => out.push(rest[i].into()),
+                    "--on" => return Err("другие машины — только у владельца".into()),
+                    "--profile" if val()? != c.prof => return Err(format!("профиль — только «{}»", c.prof)),
+                    "--account" => c.own_acc(val()?)?,
+                    "--agent" | "--profile" => {}
+                    "--" => { out.extend(rest[i..].iter().map(|s| s.to_string())); break; }
+                    d => { out.push(c.inside(d)?); dir = true; i += 1; continue; }
+                }
+                if matches!(rest[i], "--agent" | "--profile" | "--account") {
+                    out.extend([rest[i].to_string(), val()?.to_string()]);
+                    i += 1;
+                }
+                i += 1;
+            }
+            if !dir { c.inside(&c.projects.to_string_lossy())?; }
+        }
+        ["gc", rest @ ..] => {
+            let mut it = rest.iter();
+            let mut prof = false;
+            while let Some(x) = it.next() {
+                match *x {
+                    "--dry-run" | "-n" => {}
+                    "--only" => c.own_ws(it.next().ok_or("--only без имени")?)?,
+                    "--profile" if it.next() == Some(&c.prof) => prof = true,
+                    _ => return Err(format!("nest gc [--dry-run] [--only <имя>] (профиль — только «{}»)", c.prof)),
+                }
+            }
+            if !prof { out.extend(["--profile".into(), c.prof.to_string()]); }
+        }
+        [x, ..] => return Err(format!("«nest {x}» агенту изолированного профиля недоступна (можно: {ALLOWED})")),
+    }
+    let mut e = Vec::new();
+    for (k, v) in env {
+        let owner = match k.as_str() {
+            "NEST_WS" => crate::ws::valid_name(v).then(|| (c.ws)(v)).flatten(),
+            "NEST_ACCOUNT" => (c.acc)(v),
+            "CLAUDE_CODE_SESSION_KIND" | "CLAUDE_PROJECT_DIR" => { e.push((k.clone(), v.clone())); continue; }
+            _ => continue, // NEST_PROFILE и прочее — не берём: профиль = профиль сокета
+        };
+        match owner {
+            Some(p) if p == c.prof => e.push((k.clone(), v.clone())),
+            Some(_) => return Err(format!("{k}={v} — не профиля «{}»", c.prof)),
+            None => {} // нет такого — не передаём
+        }
+    }
+    e.push(("NEST_PROFILE".into(), c.prof.into()));
+    e.push(("NEST_FORCE_PROFILE".into(), c.prof.into()));
+    Ok((out, e))
+}
+
+// ---------- служба ----------
+
+/// uid и pid собеседника (SO_PEERCRED).
+fn peer(s: &UnixStream) -> Option<(u32, u32)> {
+    use std::os::fd::AsRawFd;
+    #[repr(C)]
+    struct Ucred { pid: i32, uid: u32, gid: u32 }
+    extern "C" { fn getsockopt(fd: i32, level: i32, name: i32, val: *mut std::ffi::c_void, len: *mut u32) -> i32; }
+    let mut c = Ucred { pid: 0, uid: u32::MAX, gid: u32::MAX };
+    let mut len = std::mem::size_of::<Ucred>() as u32;
+    // SOL_SOCKET = 1, SO_PEERCRED = 17 (Linux)
+    let r = unsafe { getsockopt(s.as_raw_fd(), 1, 17, &mut c as *mut Ucred as *mut std::ffi::c_void, &mut len) };
+    (r == 0 && c.pid > 0).then_some((c.pid as u32, c.uid))
+}
+
+fn parent_of(pid: u32) -> u32 {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()
+        .and_then(|s| s.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()).unwrap_or(0)
+}
+
+fn reply(s: &mut UnixStream, code: i32, out: &str, err: &str) {
+    let _ = s.write_all(json!({"code": code, "out": out, "err": err}).to_string().as_bytes());
+}
+
+static BUSY: AtomicUsize = AtomicUsize::new(0);
+
+pub fn daemon() -> i32 {
+    let profs: Vec<String> = crate::profile::all().into_iter().map(|p| p.name).filter(|p| crate::profile::isolated(p)).collect();
+    if profs.is_empty() {
+        println!("nest daemon: изолированных профилей нет — служба не нужна");
+        return 0;
+    }
+    // путь из argv: после обновления nest (install.sh) команды выполнит уже новый бинарник
+    let exe = std::env::args().next().map(PathBuf::from).filter(|p| p.is_absolute())
+        .or_else(|| std::env::current_exe().ok()).unwrap_or_else(|| "nest".into());
+    let mut threads = Vec::new();
+    for p in profs {
+        match listen(&p) {
+            Ok((l, uid)) => {
+                println!("nest daemon: профиль «{p}» — {}", run_dir().join(format!("{p}.sock")).display());
+                let exe = exe.clone();
+                threads.push(std::thread::spawn(move || serve(l, p, uid, exe)));
+            }
+            Err(e) => eprintln!("nest daemon: «{p}»: {e}"),
+        }
+    }
+    if threads.is_empty() { return 1; }
+    for t in threads { let _ = t.join(); }
+    0
+}
+
+fn listen(p: &str) -> Result<(UnixListener, u32), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let u = user(&format!("ag-{p}")).ok_or_else(|| format!("нет пользователя ag-{p} ({})", crate::profile::agent_user_cmd(p)))?;
+    let path = run_dir().join(format!("{p}.sock"));
+    let _ = std::fs::remove_file(&path);
+    let l = UnixListener::bind(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let r = std::os::unix::fs::chown(&path, None, Some(u.gid))
+        .map_err(|e| format!("группа ag-{p} для {}: {e} — владелец в группе ag-{p}? (перевойди в систему, \
+                              потом systemctl --user restart nest-daemon)", path.display()))
+        .and_then(|_| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660)).map_err(|e| e.to_string()));
+    if let Err(e) = r { let _ = std::fs::remove_file(&path); return Err(e); }
+    Ok((l, u.uid))
+}
+
+fn serve(l: UnixListener, p: String, uid: u32, exe: PathBuf) {
+    for mut s in l.incoming().flatten() {
+        if BUSY.load(Ordering::SeqCst) >= MAX_CONN {
+            reply(&mut s, 1, "", "nest: служба nest занята — попробуй позже\n");
+            continue;
+        }
+        BUSY.fetch_add(1, Ordering::SeqCst);
+        let (p, exe) = (p.clone(), exe.clone());
+        std::thread::spawn(move || { handle(s, &p, uid, &exe); BUSY.fetch_sub(1, Ordering::SeqCst); });
+    }
+}
+
+fn handle(mut s: UnixStream, p: &str, uid: u32, exe: &Path) {
+    let Some((pid, puid)) = peer(&s) else { return };
+    // клиент, не закрывший запрос, не держит поток вечно (ответ ждёт сколько нужно — тайм-аут только на чтение)
+    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+    if puid != uid {
+        reply(&mut s, 2, "", &format!("nest: сокет профиля «{p}» — только для ag-{p}\n"));
+        return;
+    }
+    let mut b = Vec::new();
+    if (&s).take(MAX_REQ).read_to_end(&mut b).is_err() { return; }
+    let (code, out, err) = match parse(&b).and_then(|r| { let x = verdict(p, &r)?; Ok((r, x)) }) {
+        Err(e) => (2, String::new(), format!("nest: {e}\n")),
+        Ok((r, (argv, env))) => exec(exe, &argv, &env, &r.stdin, parent_of(pid)),
+    };
+    reply(&mut s, code, &out, &err);
+}
+
+fn verdict(p: &str, r: &Req) -> Result<(Vec<String>, Vec<(String, String)>), String> {
+    let home = user(&format!("ag-{p}")).ok_or(format!("нет пользователя ag-{p}"))?.home;
+    let ws = |n: &str| crate::reg::load(n).map(|w| w.profile_name());
+    let acc = |n: &str| crate::profile::account(n).map(|a| a.profile);
+    let c = Ctx { prof: p, home: std::fs::canonicalize(&home).unwrap_or(home), cwd: r.cwd.clone(),
+                  projects: crate::util::expand(&crate::profile::get(p).projects), ws: &ws, acc: &acc };
+    check(&c, &r.argv, &r.env)
+}
+
+/// nest владельца с проверенными argv и env. NEST_PEER_PPID — родитель клиента (hook ищет от него процесс агента).
+fn exec(exe: &Path, argv: &[String], env: &[(String, String)], stdin: &str, ppid: u32) -> (i32, String, String) {
+    let mut c = Command::new(exe);
+    c.args(argv).current_dir("/").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    for k in PASS_ENV.iter().chain(&["NEST_FORCE_PROFILE", "NEST_PEER_PPID"]) { c.env_remove(k); }
+    c.envs(env.iter().cloned()).env("NEST_PEER_PPID", ppid.to_string());
+    // shortcut: ответ — целиком после выхода команды; клиент ушёл раньше — команда (nest wait) всё равно
+    // доживает до своего таймаута. Потоковый вывод и отмена — если понадобятся.
+    let mut ch = match c.spawn() { Ok(ch) => ch, Err(e) => return (1, String::new(), format!("nest: {e}\n")) };
+    if let Some(mut i) = ch.stdin.take() { let _ = i.write_all(stdin.as_bytes()); }
+    match ch.wait_with_output() {
+        Ok(o) => (o.status.code().unwrap_or(1), String::from_utf8_lossy(&o.stdout).into(), String::from_utf8_lossy(&o.stderr).into()),
+        Err(e) => (1, String::new(), format!("nest: {e}\n")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(s: &[&str]) -> Vec<String> { s.iter().map(|x| x.to_string()).collect() }
+
+    fn run(argv: &[&str], env: &[(&str, &str)]) -> Result<(Vec<String>, Vec<(String, String)>), String> {
+        let ws = |n: &str| match n { "mine" | "mybot" => Some("neorbia".into()), "his" | "hisbot" => Some("deellay".into()), _ => None };
+        let acc = |n: &str| match n { "n-claude" => Some("neorbia".into()), "claude" | "codex" => Some("deellay".into()), _ => None };
+        let c = Ctx { prof: "neorbia", home: "/home/ag-neorbia".into(), cwd: "/home/ag-neorbia/projects/x".into(),
+                      projects: "/home/ag-neorbia/projects".into(), ws: &ws, acc: &acc };
+        let env: Vec<(String, String)> = env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        check(&c, &v(argv), &env)
+    }
+
+    #[test]
+    fn whitelist() {
+        for ok in [&["ls"][..], &["ls", "--json"], &["send", "mine", "привет"], &["wait", "mine", "--timeout", "5"],
+                   &["last", "mine"], &["kill", "mine"], &["sleep", "mine"], &["wake", "mine"], &["bot", "jobs", "mybot"],
+                   &["bot", "every", "mybot", "будни 09:00", "сводка"], &["bot", "off", "mybot", "1"], &["bot", "list"],
+                   &["hook", "claude", "--account", "n-claude"], &["statusline", "--account", "n-claude"], &["new", "w"]] {
+            assert!(run(ok, &[]).is_ok(), "{ok:?}: {:?}", run(ok, &[]));
+        }
+        for bad in [&[][..], &["open", "mine"], &["attach", "mine"], &["atlas"], &["rules"], &["setup"], &["profile", "list"],
+                    &["mcp", "run", "x"], &["run", "mybot", "1"], &["account", "use", "mine", "x"], &["sync"], &["docker"]] {
+            assert!(run(bad, &[]).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn foreign() {
+        for bad in [&["send", "his", "x"][..], &["last", "his"], &["kill", "nope"], &["wait", "mine@pc"], &["bot", "jobs", "hisbot"],
+                    &["hook"], &["hook", "claude"], &["hook", "codex"], &["hook", "claude", "--account", "claude"],
+                    &["statusline"], &["new", "his"], &["new", "w", "--profile", "deellay"], &["new", "w", "--account", "claude"],
+                    &["new", "w", "/home/deellay/projects"], &["new", "w", "../../../deellay"], &["new", "w", "--on", "pc"],
+                    &["new", "w", "/home/ag-neorbia-x"], &["gc", "--profile", "deellay"], &["gc", "--only", "his"], &["last", "../x"]] {
+            let r = run(bad, &[]);
+            assert!(r.is_err(), "{bad:?}: {r:?}");
+        }
+        // одинаковый отказ для чужого и несуществующего
+        assert_eq!(run(&["last", "his"], &[]).unwrap_err(), run(&["last", "nope"], &[]).unwrap_err().replace("nope", "his"));
+        assert!(run(&["ls"], &[("NEST_WS", "his")]).is_err());
+        assert!(run(&["ls"], &[("NEST_ACCOUNT", "claude")]).is_err());
+    }
+
+    #[test]
+    fn rewrites() {
+        let (a, e) = run(&["new", "w", ".", "--wt", "--account", "n-claude", "--", "сделай", "--profile", "deellay"],
+                         &[("NEST_WS", "mybot"), ("NEST_PROFILE", "deellay"), ("NEST_ACCOUNT", "zzz"), ("HOME", "/root")]).unwrap();
+        assert_eq!(a, v(&["new", "w", "/home/ag-neorbia/projects/x", "--wt", "--account", "n-claude", "--", "сделай", "--profile", "deellay"]));
+        assert_eq!(e, vec![("NEST_WS".into(), "mybot".into()), ("NEST_PROFILE".into(), "neorbia".into()),
+                           ("NEST_FORCE_PROFILE".into(), "neorbia".into())]);
+        assert_eq!(run(&["new", "w", "~/p"], &[]).unwrap().0[2], "/home/ag-neorbia/p");
+        assert_eq!(run(&["gc"], &[]).unwrap().0, v(&["gc", "--profile", "neorbia"]));
+        assert_eq!(run(&["gc", "--profile", "neorbia", "-n"], &[]).unwrap().0, v(&["gc", "--profile", "neorbia", "-n"]));
+    }
+
+    #[test]
+    fn protocol() {
+        let r = parse(br#"{"argv":["hook","claude"],"cwd":"x","env":{"NEST_WS":"a","N":1},"stdin":"{}"}"#).unwrap();
+        assert_eq!((r.argv, r.cwd, r.env, r.stdin), (v(&["hook", "claude"]), PathBuf::from("/"), vec![("NEST_WS".into(), "a".into())], "{}".into()));
+        assert!(parse(b"not json").is_err());
+        assert!(parse(br#"{"argv":[1]}"#).is_err());
+        assert!(parse(br#"{"cwd":"/"}"#).is_err());
+    }
+
+    #[test]
+    fn wrapped_cmd_quotes() {
+        // без NEST_PROFILE (или профиль не изолирован) — команда как раньше
+        assert_eq!(wrap("w", "/x", "ccs", &[]).unwrap(), None);
+    }
+}

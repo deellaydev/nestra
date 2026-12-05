@@ -129,7 +129,9 @@ pub fn new_session(name: &str, dir: &str, cmd: &str, env: &[(String, String)]) -
         args.push("-e".into());
         args.push(format!("{k}={v}"));
     }
-    args.extend(["-x", "200", "-y", "50", cmd].map(String::from));
+    // изолированный профиль — агент от имени ag-<профиль> (iso.rs); иначе команда как есть
+    let cmd = crate::iso::wrap(name, dir, cmd, env)?.unwrap_or_else(|| cmd.to_string());
+    args.extend(["-x".into(), "200".into(), "-y".into(), "50".into(), cmd]);
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     let path = env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.as_str());
     let out = tmux_env(&a, path).ok_or("tmux не запускается")?;
@@ -142,7 +144,14 @@ pub fn new_session(name: &str, dir: &str, cmd: &str, env: &[(String, String)]) -
 }
 
 pub fn kill(name: &str) {
+    // агенты изолированного профиля (ag-*) сами не получат SIGHUP — см. iso::agents_under
+    let ag = if crate::iso::any() {
+        let panes: Vec<u32> = run(&["list-panes", "-s", "-t", &format!("={name}"), "-F", "#{pane_pid}"])
+            .map(|o| o.lines().filter_map(|l| l.trim().parse().ok()).collect()).unwrap_or_default();
+        crate::iso::agents_under(&panes)
+    } else { vec![] };
     let _ = tmux(&["kill-session", "-t", &format!("={name}")]);
+    crate::iso::hangup(&ag);
 }
 
 /// Панель сессии. side: "" — не боковая, "left" — навигация, "right" — панель бота

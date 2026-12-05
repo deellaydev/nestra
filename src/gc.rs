@@ -40,8 +40,9 @@ fn set_mark(ws: &str, m: Option<&str>) {
 }
 
 fn git(dir: &str, args: &[&str], env: &[(String, String)]) -> Result<String, String> {
-    let out = Command::new("git").arg("-C").arg(dir).args(args).envs(env.iter().cloned())
-        .env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
+    let mut env = env.to_vec();
+    env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
+    let out = crate::iso::command(std::path::Path::new(dir), "git", &env).arg("-C").arg(dir).args(args).stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
     if out.status.success() { Ok(String::from_utf8_lossy(&out.stdout).trim().to_string()) }
     else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
 }
@@ -85,8 +86,9 @@ fn fetch(root: &str, env: &[(String, String)]) {
     if fresh || git(root, &["remote", "get-url", "origin"], &[]).is_err() { return; }
     let _ = fs::create_dir_all(dir());
     let _ = fs::write(&stamp, "");
-    let _ = Command::new("timeout").args(["60", "git", "-C", root, "fetch", "--quiet", "--prune", "origin"])
-        .envs(env.iter().cloned()).env("GIT_TERMINAL_PROMPT", "0")
+    let mut env = env.to_vec();
+    env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
+    let _ = crate::iso::command(Path::new(root), "timeout", &env).args(["60", "git", "-C", root, "fetch", "--quiet", "--prune", "origin"])
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 

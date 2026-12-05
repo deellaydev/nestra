@@ -24,6 +24,7 @@ mod chain;
 mod docker;
 mod gc;
 mod inbox;
+mod iso;
 mod limits;
 mod mcp;
 mod mcpsync;
@@ -61,6 +62,10 @@ const HOOK_EVENTS: [&str; 8] =
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // пользователь агентов ag-<профиль>: всё — через службу nest владельца (iso.rs)
+    if let Some(p) = iso::client_profile() {
+        std::process::exit(iso::client(&p, &args));
+    }
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     let code = match a.as_slice() {
         [] => match tui::run() {
@@ -70,6 +75,7 @@ fn main() {
         ["hook"] => { hook::run("claude", ""); 0 }
         ["hook", kind] => { hook::run(kind, ""); 0 }
         ["hook", kind, "--account", acc] => { hook::run(kind, acc); 0 }
+        ["daemon"] => iso::daemon(),
         ["bar"] => { bar(); 0 }
         ["dash"] => { dash(); 0 }
         ["ls"] => { ls(); 0 }
@@ -189,7 +195,7 @@ fn main() {
             Err(e) => { eprintln!("nest: {e}"); 1 }
         },
         ["bot", "list"] | ["bots"] => {
-            for w in reg::all().into_iter().filter(|w| w.bot) {
+            for w in reg::all().into_iter().filter(|w| w.bot && iso::shown(&w.profile_name())) {
                 println!("{:<16} {:<10} {:<8} {:<12} задач: {}  {}", w.name, w.profile_name(), agents::Kind::parse(&w.agent).title(),
                          w.account_name(), bots::jobs(&w.name).len(), w.dir);
             }
@@ -231,6 +237,7 @@ fn help() {
                                     убрать отработавшие worktree: агент не занят, всё закоммичено и
                                     отправлено, ветка влита (или её MR слит); остальное — «осталось: причина»
   nest ls [--json]                  список и статусы (--json — для других машин)
+  nest daemon                       служба владельца для изолированных профилей (агенты — ag-<профиль>)
   nest setup [--remove]             подключить/убрать хуки статуса (у каждого аккаунта Claude и Codex)
 
 профили (свои боты, проекты, пространства и git; работают все сразу) и аккаунты (логин агента):
@@ -524,7 +531,7 @@ fn attach(name: &str) -> i32 {
 fn ls_json() {
     let agents = state::all();
     let live: Vec<String> = tmux::sessions().into_iter().map(|s| s.name).collect();
-    let v: Vec<Value> = reg::all().iter().map(|w| {
+    let v: Vec<Value> = reg::all().iter().filter(|w| iso::shown(&w.profile_name())).map(|w| {
         let st = side::status(w, &agents, &live);
         let a = agents.iter().find(|a| a.ws.as_deref() == Some(w.name.as_str()));
         let mark = style::Mark { icon: st.icon, label: st.label, color: st.color };
@@ -544,12 +551,13 @@ fn ls() {
         let st = a.map(|a| a.state.label()).unwrap_or("оболочка");
         let since = a.map(|a| a.since).unwrap_or(s.created);
         let prof = reg::load(&s.name).map(|w| w.profile_name()).unwrap_or_else(|| profile::DEFAULT.into());
+        if !iso::shown(&prof) { continue; }
         println!("{:<20} {:<10} {:<10} {:>4}  {}", s.name, clip(&prof, 10), st, age(since), clip(&s.path, 60));
     }
-    for w in reg::all().iter().filter(|w| !sessions.iter().any(|s| s.name == w.name)) {
+    for w in reg::all().iter().filter(|w| !sessions.iter().any(|s| s.name == w.name) && iso::shown(&w.profile_name())) {
         println!("{:<20} {:<10} {:<10} {:>4}  {}", w.name, clip(&w.profile_name(), 10), "спит", age(w.touched.max(w.created)), clip(&w.dir, 60));
     }
-    for a in agents.iter().filter(|a| a.ws.as_ref().map(|w| !sessions.iter().any(|s| &s.name == w)).unwrap_or(true)) {
+    for a in agents.iter().filter(|a| a.ws.as_ref().map(|w| !sessions.iter().any(|s| &s.name == w)).unwrap_or(true) && iso::shown(&a.profile())) {
         println!("{:<20} {:<10} {:<10} {:>4}  {} (обычный терминал)", clip(&a.name(), 20), clip(&a.profile(), 10), a.state.label(), age(a.since), clip(&a.cwd, 60));
     }
 }

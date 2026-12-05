@@ -20,7 +20,9 @@ use std::io::Read;
 
 /// Ближайший предок с именем процесса агента — по нему потом проверяем, жив ли агент.
 fn agent_pid(proc_name: &str) -> u32 {
-    let mut pid = std::os::unix::process::parent_id();
+    // через службу nest (изолированный агент, iso.rs) хук выполняет она — родитель клиента в NEST_PEER_PPID
+    let mut pid = std::env::var("NEST_PEER_PPID").ok().and_then(|p| p.parse().ok())
+        .unwrap_or_else(std::os::unix::process::parent_id);
     for _ in 0..6 {
         let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
         if comm.trim() == proc_name {

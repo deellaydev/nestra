@@ -12,7 +12,8 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 fn git(dir: &str, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git").arg("-C").arg(dir).args(args).output().map_err(|e| e.to_string())?;
+    // в доме изолированного агента — от его имени (worktree — его файлы)
+    let out = crate::iso::command(std::path::Path::new(dir), "git", &[]).arg("-C").arg(dir).args(args).output().map_err(|e| e.to_string())?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {
