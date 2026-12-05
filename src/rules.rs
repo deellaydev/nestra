@@ -50,7 +50,8 @@ const DRAFT_COMMON: &str = "\
   Не подключайся к сокетам других профилей (-H, --context, DOCKER_HOST=…docker-<другой>.sock, ~/.docker
   чужого профиля) и не меняй DOCKER_HOST сам.
 - Агентов (воркеров) запускай через `nest new …`: nest сам доверяет их папке и включает им auto mode
-  (Claude — `--permission-mode auto`, Codex — песочница workspace-write и одобрение по запросу). Это не
+  (Claude — `--permission-mode auto`, Codex — `--sandbox workspace-write --ask-for-approval on-request
+  -c approvals_reviewer=auto_review`: выход из песочницы одобряет проверяющий Codex, не человек). Это не
   пропуск разрешений: опасное auto mode всё равно остановит — тогда не разрешай сам, скажи владельцу.
 - Доски профиля — в папке boards (`nest board dir`): `<имя>.excalidraw` (JSON Excalidraw: elements —
   фигуры и текст, стрелки связаны через startBinding/endBinding) и `<имя>.png` рядом. Прислали доску —

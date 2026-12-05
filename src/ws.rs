@@ -78,7 +78,7 @@ pub fn create(name: &str, dir: &str, use_worktree: bool, prompt: &str, kind: &Ki
     };
     // папку (и новый worktree) Claude аккаунта должен знать как доверенную — иначе воркер стоит на вопросе
     if let Some(a) = &acc { trust(&dir, a); let _ = crate::profile::share_history(a); }
-    let cmd = format!("{setup}{}; exec bash", kind.start(prompt, !parent.is_empty()));
+    let cmd = format!("{setup}{}; exec bash", kind.start(prompt, !parent.is_empty(), &dir));
     tmux::new_session(name, &dir, &cmd, &crate::profile::env(profile, acc.as_ref()))?;
     let task = if matches!(kind, Kind::Cmd(_)) { String::new() } else { prompt.trim().to_string() };
     reg::save(&Ws { name: name.into(), dir: dir.clone(), created: now(), agent: kind.key(), session: String::new(),
@@ -135,12 +135,12 @@ pub fn wake(name: &str) -> Result<(), String> {
     if let Some(a) = &acc { trust(&w.dir, a); let _ = crate::profile::share_history(a); }
     // воркер бота (parent) — в auto mode и после пробуждения
     let auto = !w.parent.is_empty();
-    let cmd = match kind.resume(&w.session, auto) {
+    let cmd = match kind.resume(&w.session, auto, &w.dir) {
         // большая история грузится заметно долго — сразу сказать, что происходит
         Some(resume) => format!("printf '\\n  Поднимаю разговор «%s»… большая история загружается несколько секунд.\\n' {}; \
                  {resume}; exec bash", sh_quote(name)),
         // разговор неизвестен (агент так и не ответил) или своя команда — запустить заново
-        None => format!("{}; exec bash", kind.start("", auto)),
+        None => format!("{}; exec bash", kind.start("", auto, &w.dir)),
     };
     tmux::new_session(name, &w.dir, &cmd, &w.env())
 }
