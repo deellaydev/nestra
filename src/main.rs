@@ -12,6 +12,7 @@
 //   nest docker [--profile П]    — Docker профилей: демон, контейнеры, память (docker.rs)
 //   nest board [имя]             — доски профиля: Excalidraw в окне Chrome (boards.rs)
 //   nest sync [status|setup|clone] — профиль между машинами через приватный git (sync.rs)
+//   nest host add|rm|list        — другие машины (Tailscale): их агенты видны здесь как имя@машина (remote.rs)
 //   nest bar                     — строка для polybar
 mod accinfo;
 mod agents;
@@ -32,6 +33,7 @@ mod history;
 mod hook;
 mod profile;
 mod reg;
+mod remote;
 mod review;
 mod rules;
 mod settings;
@@ -71,6 +73,22 @@ fn main() {
         ["bar"] => { bar(); 0 }
         ["dash"] => { dash(); 0 }
         ["ls"] => { ls(); 0 }
+        ["ls", "--json"] => { ls_json(); 0 }
+        ["host", rest @ ..] | ["hosts", rest @ ..] => remote::host_cli(rest),
+        // окно агента (и с другой машины: ssh -t … nest attach <имя>): спящее — поднять, потом tmux attach
+        ["attach", name] => attach(name),
+        [cmd @ ("send" | "wait" | "last" | "open"), name, rest @ ..] if remote::split(name).is_some() => {
+            let (n, h) = remote::split(name).unwrap();
+            if *cmd == "open" {
+                match remote::open(h, n) { Ok(()) => 0, Err(e) => { eprintln!("nest: {e}"); 1 } }
+            } else {
+                let mut a = vec![*cmd, n];
+                a.extend_from_slice(rest);
+                // wait держит соединение, пока ждёт там
+                let secs = match rest { ["--timeout", t] => t.parse::<u64>().unwrap_or(3600), _ if *cmd == "wait" => 3600, _ => 0 } + 20;
+                remote::cli(h, &a, secs)
+            }
+        }
         ["rules", rest @ ..] => rules::cli(rest),
         ["mcp", rest @ ..] => mcp::cli(rest),
         ["atlas", rest @ ..] => atlas::cli(rest),
@@ -200,10 +218,11 @@ fn help() {
   nest toggle                       Win+O: показать экран / спрятать, если он уже в фокусе
   nest quick [--agent codex] [--profile П] [папка]
                                     Win+C: агент сразу пространством nest, имя по времени
-  nest new <имя> [папка] [--wt] [--agent claude|codex|«команда»] [--profile П] [--account А] [-- задача]
+  nest new <имя> [папка] [--wt] [--agent claude|codex|«команда»] [--profile П] [--account А] [--on машина] [-- задача]
                                     новое пространство: агент в tmux-сессии (по умолчанию Claude);
                                     --wt — в отдельном git worktree (ветка nest/<имя>);
-                                    папка по умолчанию — папка проектов профиля
+                                    папка по умолчанию — папка проектов профиля;
+                                    --on — запустить на другой машине (живёт и тратит ресурсы там)
   nest open <имя>                   окно пространства (спящее — поднять и продолжить разговор)
   nest wake <имя>                   поднять спящее в фоне, не открывая окно
   nest sleep <имя>                  усыпить: агент закрыт, память свободна, разговор сохранён
@@ -211,7 +230,7 @@ fn help() {
   nest gc [--profile П] [--dry-run] [--only <имя>]
                                     убрать отработавшие worktree: агент не занят, всё закоммичено и
                                     отправлено, ветка влита (или её MR слит); остальное — «осталось: причина»
-  nest ls                           список и статусы
+  nest ls [--json]                  список и статусы (--json — для других машин)
   nest setup [--remove]             подключить/убрать хуки статуса (у каждого аккаунта Claude и Codex)
 
 профили (свои боты, проекты, пространства и git; работают все сразу) и аккаунты (логин агента):
@@ -270,6 +289,13 @@ fn help() {
   nest wait <имя> [--timeout сек]   дождаться, пока он закончит ход, и вывести его ответ;
                                     код 0 — готово, 2 — ждёт разрешения/ответа, 1 — таймаут
   nest last <имя>                   последний ответ агента
+  (имя@машина — агент другой машины: send/wait/last/open идут туда через ssh)
+
+другие машины (Tailscale SSH: на той машине `sudo tailscale up --ssh`; openssh-server не нужен):
+  nest host add <имя> [<имя в tailnet или 100.x>]   машина в ~/.config/nest/hosts.json (переносит nest sync)
+  nest host rm <имя> · nest host list · nest host check <имя>
+                                    агенты машин видны в экране nest как имя@машина (Enter — окно там;
+                                    Ctrl+Enter или @ — выбрать, где запустить спящее или новое)
 
 боты (папка ~/bots/<имя>: роль SOUL.md, память MEMORY.md, журнал, расписание):
   nest bot new <имя> [--agent codex] [--profile П] [--account А]
@@ -432,12 +458,12 @@ pub fn toggle_window(class: &str, args: &[&str]) {
 
 /// Общие ключи команд: папка, --wt, --agent, --profile, --account, -- задача.
 /// Профиль по умолчанию — того агента, который вызвал nest (NEST_PROFILE), иначе deellay.
-struct Opts { dir: String, wt: bool, prompt: String, agent: String, profile: String, account: String }
+struct Opts { dir: String, wt: bool, prompt: String, agent: String, profile: String, account: String, on: String }
 
 impl Opts {
     fn parse(rest: &[&str]) -> Opts {
         let mut o = Opts { dir: String::new(), wt: false, prompt: String::new(), agent: "claude".into(),
-                           profile: profile::current(), account: String::new() };
+                           profile: profile::current(), account: String::new(), on: String::new() };
         let mut i = 0;
         while i < rest.len() {
             let next = rest.get(i + 1).map(|s| s.to_string());
@@ -446,6 +472,7 @@ impl Opts {
                 ("--agent", Some(v)) => { o.agent = v; i += 1; }
                 ("--profile", Some(v)) => { o.profile = v; i += 1; }
                 ("--account", Some(v)) => { o.account = v; i += 1; }
+                ("--on", Some(v)) => { o.on = v; i += 1; }
                 ("--", _) => { o.prompt = rest[i + 1..].join(" "); break; }
                 (d, _) => o.dir = d.to_string(),
             }
@@ -457,6 +484,9 @@ impl Opts {
 
 fn new(name: &str, rest: &[&str]) -> i32 {
     let o = Opts::parse(rest);
+    if !o.on.is_empty() {
+        return remote::cli(&o.on, &new_args(name, &o.dir, o.wt, &o.agent, &o.profile, &o.account, &o.prompt).iter().map(String::as_str).collect::<Vec<_>>(), 90);
+    }
     // из сессии бота (NEST_WS = бот) — это его агент: полноценное пространство, но в списке под ботом,
     // и бот узнаёт о смене его статуса (watch.rs)
     let parent = std::env::var("NEST_WS").ok().filter(|w| reg::load(w).map(|r| r.bot).unwrap_or(false)).unwrap_or_default();
@@ -464,6 +494,46 @@ fn new(name: &str, rest: &[&str]) -> i32 {
         Ok(path) => { println!("«{name}» создано: {path}\nоткрыть: nest open {name}"); 0 }
         Err(e) => { eprintln!("nest: {e}"); 1 }
     }
+}
+
+/// Аргументы `nest new` для другой машины (там свои папки: пустая — проекты профиля там).
+pub fn new_args(name: &str, dir: &str, wt: bool, agent: &str, profile: &str, account: &str, prompt: &str) -> Vec<String> {
+    let mut a: Vec<String> = vec!["new".into(), name.into()];
+    if !dir.is_empty() { a.push(dir.into()); }
+    if wt { a.push("--wt".into()); }
+    for (k, v) in [("--agent", agent), ("--profile", profile), ("--account", account)] {
+        if !v.is_empty() { a.push(k.into()); a.push(v.into()); }
+    }
+    if !prompt.trim().is_empty() { a.push("--".into()); a.push(prompt.into()); }
+    a
+}
+
+fn attach(name: &str) -> i32 {
+    use std::os::unix::process::CommandExt;
+    if !tmux::exists(name) {
+        if reg::load(name).is_none() { eprintln!("nest: нет пространства «{name}»"); return 1; }
+        if let Err(e) = ws::wake(name) { eprintln!("nest: {e}"); return 1; }
+    }
+    let argv = tmux::attach_argv(name);
+    let e = std::process::Command::new(&argv[0]).args(&argv[1..]).exec();
+    eprintln!("nest: {e}");
+    1
+}
+
+/// Для других машин (remote::poll): пространства nest этой машины — JSON-массивом. Статус — как в панелях.
+fn ls_json() {
+    let agents = state::all();
+    let live: Vec<String> = tmux::sessions().into_iter().map(|s| s.name).collect();
+    let v: Vec<Value> = reg::all().iter().map(|w| {
+        let st = side::status(w, &agents, &live);
+        let a = agents.iter().find(|a| a.ws.as_deref() == Some(w.name.as_str()));
+        let mark = style::Mark { icon: st.icon, label: st.label, color: st.color };
+        json!({"name": w.name, "title": w.title, "profile": w.profile_name(), "account": w.account_name(), "agent": w.agent,
+               "bot": side::is_bot(w), "parent": w.parent, "dir": w.dir, "st": remote::key_of(&mark), "since": st.since,
+               "task": a.map(|a| a.task.as_str()).filter(|t| !t.is_empty()).unwrap_or(&w.task),
+               "msg": a.map(|a| a.msg.as_str()).unwrap_or("")})
+    }).collect();
+    println!("{}", Value::Array(v));
 }
 
 fn ls() {

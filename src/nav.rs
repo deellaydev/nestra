@@ -22,6 +22,7 @@ struct Row {
     name: String,
     st: Status,
     bot: bool,
+    host: String, // другая машина (имя — «…@машина»); Enter — окно там
 }
 
 #[derive(Default)]
@@ -43,12 +44,20 @@ fn load(bot: &str) -> Data {
         name: if w.title.is_empty() { w.name.clone() } else { w.title.clone() },
         st: status(w, &agents, &live),
         bot: is_bot,
+        host: String::new(),
     };
     let mut bots: Vec<Row> = all.iter().filter(|w| side::is_bot(w)).map(|w| row(w, true)).collect();
     bots.sort_by(|a, b| a.name.cmp(&b.name));
     // агенты без бота: воркеры видны в правой панели своего бота, здесь не повторяем
     let mut free: Vec<Row> = all.iter().filter(|w| !side::is_bot(w) && w.parent.is_empty()).map(|w| row(w, false)).collect();
     free.sort_by(|a, b| a.st.rank.cmp(&b.st.rank).then(b.st.since.cmp(&a.st.since)));
+    // того же профиля на других машинах — с @машина, после своих
+    for x in crate::remote::items().into_iter().filter(|x| x.profile == profile && (x.bot || x.parent.is_empty())) {
+        let m = x.mark();
+        let r = Row { ws: x.name.clone(), name: format!("{}@{}", if x.title.is_empty() { &x.name } else { &x.title }, x.host),
+                      st: Status { rank: x.rank(), icon: m.icon, label: m.label, color: m.color, since: x.since }, bot: x.bot, host: x.host };
+        if r.bot { bots.push(r) } else { free.push(r) }
+    }
     let n = bots.len();
     bots.extend(free);
     Data { color: crate::profile::get(&profile).color, profile, rows: bots, bots: n }
@@ -67,7 +76,8 @@ pub fn run(bot: &str) -> std::io::Result<()> {
     let data = load(bot);
     let sel = data.rows.iter().position(|r| r.ws == bot).unwrap_or(0);
     let mut app = App { bot: bot.to_string(), data, sel, keep: 0, hits: vec![], c: Colors::load() };
-    let files = vec![crate::util::agents_dir(), crate::util::data_dir().join("workspaces"), crate::util::state_dir().join("events")];
+    let files = vec![crate::util::agents_dir(), crate::util::data_dir().join("workspaces"), crate::util::state_dir().join("events"),
+                     crate::remote::cache_dir()];
     let mut seen = stamp_of(&files);
     let mut loaded = Instant::now();
     let mut terminal = ratatui::init();
@@ -106,18 +116,20 @@ pub fn run(bot: &str) -> std::io::Result<()> {
             if let Some(i) = open {
                 app.sel = i;
                 if let Some(r) = app.data.rows.get(i) {
-                    if r.ws != bot { crate::ws::open(&r.ws); }
+                    if !r.host.is_empty() { let _ = crate::remote::open(&r.host, &r.ws); }
+                    else if r.ws != bot { crate::ws::open(&r.ws); }
                 }
                 back(bot);
             }
         }
+        crate::remote::poll();
         let now_files = stamp_of(&files);
         if now_files != seen || loaded.elapsed() >= Duration::from_secs(30) {
             seen = now_files;
-            let cur = app.data.rows.get(app.sel).map(|r| r.ws.clone());
+            let cur = app.data.rows.get(app.sel).map(|r| r.name.clone());
             app.data = load(bot);
             // выбор держится за тот же пункт, даже если порядок поменялся
-            app.sel = cur.and_then(|c| app.data.rows.iter().position(|r| r.ws == c))
+            app.sel = cur.and_then(|c| app.data.rows.iter().position(|r| r.name == c))
                 .unwrap_or(app.sel).min(app.data.rows.len().saturating_sub(1));
             loaded = Instant::now();
         }
@@ -156,7 +168,7 @@ fn draw(f: &mut Frame, app: &mut App) {
             body.push((Line::raw(""), None));
         }
         let on = i == app.sel;
-        let me = r.ws == app.bot;
+        let me = r.ws == app.bot && r.host.is_empty();
         let bg = style::sel(c, on);
         let sc = bg.fg(col(c, r.st.color));
         // текущий бот (это окно) — имя цветом accent

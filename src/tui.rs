@@ -7,7 +7,8 @@ use crate::tmux::{self, Session};
 use crate::style;
 use crate::util::{age, clip, Colors};
 use crate::ws;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -32,6 +33,7 @@ struct Row {
     depth: u8,                 // 1 — агент бота, рисуется под ботом с ├/└
     last: bool,                // последний агент бота (└)
     kids: [usize; 4],          // у бота: сколько его агентов ждут / работают / готовы / всего
+    remote: Option<crate::remote::Item>, // пространство другой машины: имя и бот-хозяин — «…@машина»
 }
 
 /// Группы среднего списка (и фильтр f): по ним же порядок — срочное сверху.
@@ -48,6 +50,7 @@ impl Row {
     }
     /// Значок, слово и цвет строки — из style (одни и те же во всех экранах nest).
     fn mark(&self) -> style::Mark {
+        if let Some(x) = &self.remote { return x.mark(); }
         if self.note.is_some() { return style::MESSAGE; }
         if self.asleep() { return style::SLEEP; }
         if self.busy() { return style::WORKING; }
@@ -56,6 +59,7 @@ impl Row {
     }
     /// 0 ждут тебя (и «Нужно тебе») · 1 работают · 2 готово · 3 свободны, спят, оболочка.
     fn group(&self) -> usize {
+        if let Some(x) = &self.remote { return x.rank().min(3) as usize; }
         if self.note.is_some() { return 0; }
         if self.busy() { return 1; }
         match self.agent.as_ref().map(|a| a.state) {
@@ -66,6 +70,7 @@ impl Row {
         }
     }
     fn rank(&self) -> u8 {
+        if let Some(x) = &self.remote { return x.rank() + 1; }
         if self.note.is_some() {
             return 0; // «Нужно тебе» — всегда сверху
         }
@@ -99,7 +104,7 @@ fn rows() -> Vec<Row> {
         let since = agent.as_ref().map(|a| a.since).unwrap_or(s.created);
         let parent = reg::load(&s.name).map(|w| w.parent).unwrap_or_default();
         out.push(Row { name: s.name.clone(), dir: s.path.clone(), session: Some(s), sleep: None, agent, since, kind, title, bot, note: None, profile, account,
-                       parent, depth: 0, last: false, kids: [0; 4] });
+                       parent, depth: 0, last: false, kids: [0; 4], remote: None });
     }
     for w in reg::all() {
         if !out.iter().any(|r| r.name == w.name) {
@@ -112,14 +117,21 @@ fn rows() -> Vec<Row> {
             let (profile, account) = (w.profile_name(), w.account_name());
             let parent = w.parent.clone();
             out.push(Row { name: w.name.clone(), dir: w.dir.clone(), session: None, since, agent, sleep: Some(w), kind, title, bot, note: None, profile, account,
-                           parent, depth: 0, last: false, kids: [0; 4] });
+                           parent, depth: 0, last: false, kids: [0; 4], remote: None });
         }
     }
     for a in agents {
         let kind = crate::agents::Kind::parse(&a.kind);
         let (profile, account) = (a.profile(), a.account_name());
         out.push(Row { name: a.name(), dir: a.cwd.clone(), session: None, sleep: None, since: a.since, agent: Some(a), kind, title: String::new(), bot: false, note: None, profile, account,
-                       parent: String::new(), depth: 0, last: false, kids: [0; 4] });
+                       parent: String::new(), depth: 0, last: false, kids: [0; 4], remote: None });
+    }
+    for x in crate::remote::items() {
+        let at = |n: &str| if n.is_empty() { String::new() } else { format!("{n}@{}", x.host) };
+        out.push(Row { name: at(&x.name), dir: x.dir.clone(), session: None, sleep: None, agent: None, since: x.since,
+                       kind: crate::agents::Kind::parse(&x.agent), title: at(&x.title), bot: x.bot, note: None,
+                       profile: x.profile.clone(), account: x.account.clone(), parent: at(&x.parent), depth: 0, last: false,
+                       kids: [0; 4], remote: Some(x) });
     }
     for n in crate::inbox::all() {
         let w = reg::load(&n.bot);
@@ -129,7 +141,7 @@ fn rows() -> Vec<Row> {
         let account = w.map(|w| w.account_name()).unwrap_or_default();
         out.push(Row { name: n.bot.clone(), dir: String::new(), session: None, sleep: None, agent: None, since: n.ts,
                        kind, title: String::new(), bot: w_bot, note: Some(n), profile, account,
-                       parent: String::new(), depth: 0, last: false, kids: [0; 4] });
+                       parent: String::new(), depth: 0, last: false, kids: [0; 4], remote: None });
     }
     out
 }
@@ -158,12 +170,8 @@ fn tree(mut rows: Vec<Row>) -> Vec<Row> {
             mine.iter().enumerate().filter(|(_, k)| k.parent == r.name).map(|(i, _)| i).collect()
         } else { vec![] };
         for &i in &own {
-            match mine[i].agent.as_ref().map(|a| a.state) {
-                Some(St::Waiting) => r.kids[0] += 1,
-                Some(St::Working) => r.kids[1] += 1,
-                Some(St::Done) => r.kids[2] += 1,
-                _ => {}
-            }
+            let g = mine[i].group();
+            if g < 3 { r.kids[g] += 1; }
         }
         r.kids[3] = own.len();
         out.push(r);
@@ -183,7 +191,7 @@ impl Row {
         Row { name: self.name.clone(), dir: self.dir.clone(), session: self.session.clone(), sleep: self.sleep.clone(),
               agent: self.agent.clone(), since: self.since, kind: self.kind.clone(), title: self.title.clone(), bot: self.bot,
               note: self.note.clone(), profile: self.profile.clone(), account: self.account.clone(), parent: self.parent.clone(),
-              depth: self.depth, last: self.last, kids: self.kids }
+              depth: self.depth, last: self.last, kids: self.kids, remote: self.remote.clone() }
     }
 }
 
@@ -211,6 +219,13 @@ enum Mode {
     Switch { ws: String, accs: Vec<String>, sel: usize, ask: Vec<String> },
     // `m` в профилях — MCP профиля (mcp::report): аккаунты, боты, проекты; back — профиль для возврата
     Mcp { lines: Vec<String>, top: usize, back: usize },
+    // Ctrl+Enter (или @) — где запустить: 0 — здесь, дальше машины remote::hosts; then — спящее или форма `n`
+    Host { sel: usize, then: Then },
+}
+
+enum Then {
+    Open(String),   // спящее пространство этой машины (там — то же имя из nest sync)
+    New(Box<Mode>), // форма `n` как была
 }
 
 /// Форма профиля (создать / поменять). Поля: 0 имя (только при создании) · 1 цвет · 2 проекты · 3 боты ·
@@ -354,6 +369,7 @@ impl App {
         // сообщение бота и сам бот — с одним именем: помним и то, сообщение ли это
         let keep = self.rows.get(self.sel).map(|r| (r.name.clone(), r.note.is_some()));
         self.profiles = crate::profile::all();
+        crate::remote::poll();
         self.rows = rows();
         let real = |r: &&Row| r.note.is_none();
         self.nav.all = self.rows.iter().filter(real).count();
@@ -417,6 +433,8 @@ pub fn run() -> std::io::Result<()> {
                         keep: std::cell::Cell::new(0) };
     app.refresh();
     let mut terminal = ratatui::init();
+    // без этого терминал шлёт Ctrl+Enter как Enter; не умеет — останется @
+    let _ = ratatui::crossterm::execute!(std::io::stdout(), PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES));
     let mut last = Instant::now();
     let result = loop {
         if let Err(e) = terminal.draw(|f| draw(f, &app)) {
@@ -431,6 +449,13 @@ pub fn run() -> std::io::Result<()> {
                 if ctrl && k.code == KeyCode::Char('c') {
                     break Ok(());
                 }
+                let at = k.code == KeyCode::Char('@') && matches!(app.mode, Mode::List);
+                if (ctrl && k.code == KeyCode::Enter && matches!(app.mode, Mode::List | Mode::New { .. })) || at {
+                    if where_to(&mut app) { break Ok(()); }
+                    app.refresh();
+                    last = Instant::now();
+                    continue;
+                }
                 if key(&mut app, k.code) {
                     break Ok(());
                 }
@@ -443,8 +468,68 @@ pub fn run() -> std::io::Result<()> {
             last = Instant::now();
         }
     };
+    let _ = ratatui::crossterm::execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
     ratatui::restore();
     result
+}
+
+/// Ctrl+Enter: на спящем — где поднять, в форме `n` — где создать (по умолчанию — здесь). true — выйти.
+fn where_to(app: &mut App) -> bool {
+    if crate::remote::hosts().is_empty() {
+        app.status = "других машин нет — nest host add <имя> <имя в tailnet>".into();
+        return false;
+    }
+    let then = match std::mem::replace(&mut app.mode, Mode::List) {
+        f @ Mode::New { .. } => Then::New(Box::new(f)),
+        _ => match app.current() {
+            Some(r) if r.remote.is_some() => return key(app, KeyCode::Enter), // уже там — просто окно
+            Some(r) if r.asleep() => Then::Open(r.name.clone()),
+            Some(r) if r.note.is_none() && (r.session.is_some() || r.sleep.is_some()) => {
+                app.status = format!("«{}» уже работает здесь — Ctrl+Enter: на спящем или в форме n", r.name);
+                return false;
+            }
+            _ => { app.status = "Ctrl+Enter — на спящем пространстве или в форме нового (n)".into(); return false; }
+        },
+    };
+    app.mode = Mode::Host { sel: 0, then };
+    false
+}
+
+/// Выбрана машина в окне Ctrl+Enter. true — выйти.
+fn host_go(app: &mut App, sel: usize, then: Then) -> bool {
+    let host = if sel == 0 { None } else { crate::remote::hosts().get(sel - 1).map(|h| h.0.clone()) };
+    match (then, host) {
+        (Then::Open(name), None) => { ws::open(&name); true }
+        (Then::New(form), None) => { app.mode = *form; key(app, KeyCode::Enter) }
+        (Then::Open(name), Some(h)) => {
+            // кэш свежий и там такого нет — не открываем окно с ошибкой
+            let known = crate::remote::all().into_iter().find(|(x, _)| x == &h).and_then(|(_, r)| r.ok());
+            if known.as_ref().is_some_and(|v| !v.iter().any(|x| x.name == name)) {
+                app.status = format!("на «{h}» нет «{name}» — его разговор живёт здесь (бот появится там после nest sync)");
+                return false;
+            }
+            match crate::remote::open(&h, &name) { Ok(()) => true, Err(e) => { app.status = e; false } }
+        }
+        (Then::New(form), Some(h)) => {
+            let Mode::New { name, profile, agent, account, dir, wt, prompt, .. } = *form else { return false };
+            let pname = app.profiles.get(profile).map(|p| p.name.clone()).unwrap_or_else(|| crate::profile::DEFAULT.into());
+            let kind = kind_at(agent, &prompt);
+            let acc = acc_names(&pname, &kind).get(account).cloned().unwrap_or_default();
+            // папка — этой машины; там своя: та же, если это папка проектов профиля, иначе как набрана
+            let d = if app.profiles.get(profile).is_some_and(|p| p.projects == dir) { String::new() } else { dir.clone() };
+            let first = if kind.has_hooks() { prompt.clone() } else { String::new() };
+            let args = crate::new_args(name.trim(), &d, wt, &kind.key(), &pname, &acc, &first);
+            let o = crate::remote::run(&h, &args.iter().map(String::as_str).collect::<Vec<_>>(), 90);
+            if o.code == 0 {
+                app.status = format!("«{}» создано на «{h}» — Enter на «{}@{h}», чтобы открыть", name.trim(), name.trim());
+                app.mode = Mode::List;
+            } else {
+                app.status = o.err.replace('\n', " · ");
+                app.mode = Mode::New { field: 0, name, profile, agent, account, dir, wt, prompt };
+            }
+            false
+        }
+    }
 }
 
 /// true — выйти из программы
@@ -456,7 +541,34 @@ fn key(app: &mut App, code: KeyCode) -> bool {
         (Mode::Review(r), KeyCode::Char(c)) if r.input.is_none() => KeyCode::Char(latin(c)),
         (_, c) => c,
     };
+    let remote_row = app.current().is_some_and(|r| r.remote.is_some());
     match &mut app.mode {
+        Mode::List if remote_row
+            && matches!(code, KeyCode::Enter | KeyCode::Char('i' | 'r' | 'h' | 'p' | 'd' | 'c' | 'a' | 'y' | 'x')) => {
+            // агент другой машины: окно (ssh туда) и сообщение; остальное — на той машине
+            let x = app.current().unwrap().remote.clone().unwrap();
+            match code {
+                KeyCode::Enter => match crate::remote::open(&x.host, &x.name) {
+                    Ok(()) => return true,
+                    Err(e) => app.status = e,
+                },
+                KeyCode::Char('i') => app.mode = Mode::Send(String::new()),
+                _ => app.status = format!("«{}» живёт на «{}»: Enter — окно там, i — написать; остальное — в nest той машины", x.name, x.host),
+            }
+        }
+        Mode::Host { sel, then } => match code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                app.mode = match std::mem::replace(then, Then::Open(String::new())) { Then::New(f) => *f, Then::Open(_) => Mode::List };
+            }
+            KeyCode::Down | KeyCode::Char('j') => *sel = (*sel + 1).min(crate::remote::hosts().len()),
+            KeyCode::Up | KeyCode::Char('k') => *sel = sel.saturating_sub(1),
+            KeyCode::Enter => {
+                let (s, t) = (*sel, std::mem::replace(then, Then::Open(String::new())));
+                app.mode = Mode::List;
+                return host_go(app, s, t);
+            }
+            _ => {}
+        },
         Mode::List => match code {
             KeyCode::Esc if !app.filter.is_empty() => { app.filter.clear(); app.status.clear(); }
             KeyCode::Esc if app.stat.is_some() => app.stat = None,
@@ -979,7 +1091,10 @@ fn key(app: &mut App, code: KeyCode) -> bool {
             KeyCode::Esc => app.mode = Mode::List,
             KeyCode::Enter => {
                 let t = text.clone();
-                if let Some(Row { session: Some(s), .. }) = app.current() {
+                if let Some(x) = app.current().and_then(|r| r.remote.clone()).filter(|_| !t.trim().is_empty()) {
+                    let o = crate::remote::run(&x.host, &["send", &x.name, &t], 15);
+                    app.status = if o.code == 0 { format!("отправлено в «{}@{}»", x.name, x.host) } else { o.err.replace('\n', " · ") };
+                } else if let Some(Row { session: Some(s), .. }) = app.current() {
                     if !t.trim().is_empty() {
                         tmux::send(&s.name.clone(), &t);
                         app.status = format!("отправлено в «{}»", s.name);
@@ -1049,6 +1164,10 @@ fn row_text(r: &Row) -> (String, String) {
     if let Some(n) = &r.note {
         return (n.text.trim().to_string(), n.task.trim().to_string());
     }
+    if let Some(x) = &r.remote {
+        let msg = if matches!(x.st.as_str(), "waiting" | "done") { x.msg.trim() } else { "" };
+        return (msg.to_string(), x.task.trim().to_string());
+    }
     let task = r.agent.as_ref().map(|a| a.task.as_str()).filter(|t| !t.is_empty())
         .or(r.sleep.as_ref().map(|w| w.task.as_str())).unwrap_or("").trim().to_string();
     let msg = r.agent.as_ref().filter(|a| matches!(a.state, St::Waiting | St::Done)).map(|a| a.msg.trim().to_string()).unwrap_or_default();
@@ -1101,6 +1220,16 @@ fn draw_nav(f: &mut Frame, app: &App, area: Rect) {
                        format!("{kid}{:>3}", age(*since))));
         }
     }
+    let hosts = crate::remote::all();
+    if !hosts.is_empty() {
+        l.push(Line::raw(""));
+        l.push(style::section(c, "машины", vec![], w));
+        l.push(Line::raw(""));
+        for (h, r) in hosts {
+            let (mk, n) = match r { Ok(v) => ("●", v.len().to_string()), Err(_) => ("○", "недоступна".into()) };
+            l.push(row(false, vec![Span::styled(format!("{mk} "), style::fg(c, if mk == "●" { "green" } else { "muted" })), Span::raw(h)], n));
+        }
+    }
     f.render_widget(Paragraph::new(l), inner);
 }
 
@@ -1147,7 +1276,7 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
             .take_while(|x| x.parent == r.parent || x.name == r.parent).any(|x| x.name == r.parent && x.note.is_none());
         let last = under && app.rows.get(i + 1).map(|x| x.group() != g || x.parent != r.parent).unwrap_or(true);
         let glyph = if under { if last { "└ " } else { "├ " } } else { "" };
-        let ext = if r.session.is_none() && (r.sleep.is_none() || r.agent.is_some()) && r.note.is_none() { " ↗" } else { "" };
+        let ext = if r.session.is_none() && (r.sleep.is_none() || r.agent.is_some()) && r.note.is_none() && r.remote.is_none() { " ↗" } else { "" };
         let shown = match &r.note {
             Some(_) => format!("{} · сообщение", r.name),
             None if r.title.is_empty() => r.name.clone(),
@@ -1216,7 +1345,9 @@ fn draw_detail(f: &mut Frame, app: &App, right: Rect) {
         if !r.dir.is_empty() {
             lines.push(kv("папка", vec![Span::raw(r.dir.replace(&crate::util::home().to_string_lossy().to_string(), "~"))]));
         }
-        if let Some(br) = crate::gitinfo::branch(&r.dir) {
+        if let Some(x) = &r.remote {
+            lines.push(kv("машина", vec![Span::styled(x.host.clone(), style::fg(c, "cyan")), Span::styled("   живёт и тратит ресурсы там", muted)]));
+        } else if let Some(br) = crate::gitinfo::branch(&r.dir) {
             lines.push(kv("ветка", vec![Span::styled(br, style::fg(c, "cyan"))]));
         }
         if let Some(m) = crate::gc::mark(&r.name) {
@@ -1234,10 +1365,13 @@ fn draw_detail(f: &mut Frame, app: &App, right: Rect) {
             wrapped(k, &msg, st, 8, &mut lines);
         }
         // что можно сделать прямо сейчас
-        let act = if let (Some(_), Some(_)) = (&r.sleep, &r.agent) {
+        let act = if let Some(x) = &r.remote {
+            Some((format!("Enter — окно (ssh {} → tmux там{}) · i — написать", x.host, if x.st == "sleep" { ", спящее поднимется" } else { "" }), style::fg(c, "accent")))
+        } else if let (Some(_), Some(_)) = (&r.sleep, &r.agent) {
             Some(("взят под nest; открыт в обычном терминале — после его закрытия Enter продолжит разговор здесь".to_string(), muted))
         } else if let Some(w) = &r.sleep {
-            Some((if w.session.is_empty() { "Enter — поднять (новый разговор)" } else { "Enter — поднять и продолжить тот же разговор" }.to_string(), style::fg(c, "accent")))
+            let there = if crate::remote::hosts().is_empty() { "" } else { " · Ctrl+Enter — где поднять" };
+            Some((format!("{}{there}", if w.session.is_empty() { "Enter — поднять (новый разговор)" } else { "Enter — поднять и продолжить тот же разговор" }), style::fg(c, "accent")))
         } else if r.session.is_none() {
             Some(("открыт в обычном терминале — здесь только статус · a — взять под nest".to_string(), muted))
         } else if r.agent.is_none() && r.kind.has_hooks() {
@@ -1313,6 +1447,7 @@ fn draw(f: &mut Frame, app: &App) {
             "Enter — открыть разговор с ботом · x — убрать сообщение · b новый бот · q спрятать",
         Mode::List => "Enter открыть · n новое · b бот · i написать · y разрешить · x усыпить · / поиск · Tab профиль · f статус · u профили · d ревью · h история · p поручения · r имя · c аккаунт · q спрятать · ? все клавиши",
         Mode::Help => "любая клавиша — назад",
+        Mode::Host { .. } => "↑↓ — машина · Enter — запустить там (живёт и тратит ресурсы там) · Esc — отмена",
         Mode::Mcp { .. } => "↑↓/Пробел — прокрутка · Esc — назад · подключают агенты: claude mcp add -s project (бот/проект) или -s user (профиль)",
         Mode::Switch { ref ask, .. } if !ask.is_empty() => "y — бот и воркеры · n / Enter — только бот · Esc — отмена",
         Mode::Switch { .. } => "↑↓ — аккаунт · Enter — перейти (агент поднимется с тем же разговором) · Esc — отмена",
@@ -1327,7 +1462,7 @@ fn draw(f: &mut Frame, app: &App) {
         Mode::Actions(_) => "↑↓ или цифра — выбрать · Enter — поручить агенту · Esc — отмена · свои: ~/.config/nest/actions",
         Mode::Review(ref rv) if rv.input.is_some() => "пиши замечание · Enter — сохранить · Esc — отмена",
         Mode::Review(_) => "↑↓ строка · Пробел/b страница · ]/[ файл · c замечание · x убрать · s отправить агенту · Esc закрыть",
-        Mode::New { .. } => "Tab — поле · Пробел/←→ — профиль, агент, аккаунт, worktree · Enter — создать · Esc — отмена",
+        Mode::New { .. } => "Tab — поле · Пробел/←→ — профиль, агент, аккаунт, worktree · Enter — создать · Ctrl+Enter — на другой машине · Esc — отмена",
         Mode::Send(_) => "Enter — отправить агенту · Esc — отмена",
         Mode::Kill if app.current().map(|r| r.sleep.is_some()).unwrap_or(false) =>
             "d — удалить из списка (папка останется) · другая — отмена",
@@ -1500,6 +1635,31 @@ fn draw(f: &mut Frame, app: &App) {
                 l.push(Line::styled(format!(" Переключить и его воркеров ({} шт.: {})? y/N", ask.len(), ask.join(", ")),
                     Style::new().fg(app.col("yellow")).add_modifier(Modifier::BOLD)));
                 l.push(Line::styled(" работающий — после своего хода, ждущий тебя — не трогаем", Style::new().fg(app.col("muted"))));
+            }
+            f.render_widget(Paragraph::new(l).block(b), area);
+        }
+        Mode::Host { sel, then } => {
+            let what = match then { Then::Open(n) => format!(" где поднять «{n}» "), Then::New(_) => " где создать ".to_string() };
+            let st = crate::remote::all();
+            let mut opts = vec![("здесь".to_string(), "эта машина".to_string(), true)];
+            for (h, a) in crate::remote::hosts() {
+                let note = match st.iter().find(|(x, _)| x == &h).map(|(_, r)| r) {
+                    Some(Ok(v)) => format!("{a} · пространств: {}", v.len()),
+                    Some(Err(e)) => e.clone(),
+                    None => a,
+                };
+                let ok = st.iter().any(|(x, r)| x == &h && r.is_ok());
+                opts.push((h, note, ok));
+            }
+            let area = centered(f.area(), 80, opts.len() as u16 + 4);
+            f.render_widget(Clear, area);
+            let b = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(app.col("accent"))).title(Span::styled(what, title));
+            let iw = area.width.saturating_sub(20) as usize;
+            let mut l = vec![Line::raw("")];
+            for (i, (h, note, ok)) in opts.into_iter().enumerate() {
+                let s = if i == *sel { Style::new().bg(app.col("surface")).add_modifier(Modifier::BOLD) } else { Style::new() };
+                l.push(Line::from(vec![Span::styled(format!(" {} {h:<12} ", if i == *sel { "▸" } else { " " }), s),
+                    Span::styled(clip(&note, iw), s.fg(app.col(if ok { "muted" } else { "yellow" })))]));
             }
             f.render_widget(Paragraph::new(l).block(b), area);
         }
@@ -1733,6 +1893,8 @@ fn draw_pform(f: &mut Frame, app: &App, pf: &PForm, title: Style) {
 fn draw_help(f: &mut Frame, app: &App, title: Style) {
     const KEYS: &[(&str, &str)] = &[
         ("Enter", "открыть пространство в окне (спящее — поднять)"),
+        ("Ctrl+Enter", "где запустить: здесь или другая машина (на спящем и в форме n; или @)"),
+        ("имя@машина", "агент другой машины: Enter — окно там (ssh), i — написать"),
         ("↑↓ / j k", "выбор"),
         ("n", "новое пространство"),
         ("b", "новый бот"),
@@ -1772,11 +1934,11 @@ fn draw_help(f: &mut Frame, app: &App, title: Style) {
         ("", "Win+O — показать / спрятать nest."),
         ("", "Все клавиши системы — Win+/."),
     ];
-    let area = centered(f.area(), 72, KEYS.len() as u16 + 4);
+    let area = centered(f.area(), 84, KEYS.len() as u16 + 4);
     f.render_widget(Clear, area);
     let b = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(app.col("accent"))).title(Span::styled(" клавиши nest ", title));
     let l: Vec<Line> = std::iter::once(Line::raw("")).chain(KEYS.iter().map(|(k, v)| Line::from(vec![
-        Span::styled(format!(" {:>9}  ", k), Style::new().fg(app.col("accent")).add_modifier(Modifier::BOLD)),
+        Span::styled(format!(" {:>10}  ", k), Style::new().fg(app.col("accent")).add_modifier(Modifier::BOLD)),
         Span::raw(*v),
     ]))).collect();
     f.render_widget(Paragraph::new(l).block(b), area);
