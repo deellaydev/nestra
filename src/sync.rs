@@ -48,6 +48,10 @@ fn git_cmd(p: &str, dir: &Path, net: bool) -> Command {
     let mut c = if net { let mut c = Command::new("timeout"); c.args(["90", "git"]); c } else { Command::new("git") };
     c.arg("-C").arg(dir)
         .args(["-c", &format!("user.name={}", machine()), "-c", "user.email=nest@localhost", "-c", "core.quotePath=false"])
+        // коммиты — с подписью ключа этой машины; проверка пришедших — по локальному списку доверенных (С3)
+        .args(["-c", "gpg.format=ssh", "-c", "commit.gpgsign=true", "-c", "tag.gpgsign=false"])
+        .arg("-c").arg(format!("user.signingkey={}", key_path().display()))
+        .arg("-c").arg(format!("gpg.ssh.allowedSignersFile={}", signers_file().display()))
         .env("GIT_TERMINAL_PROMPT", "0");
     if let Some(g) = crate::profile::gitconfig(p) { c.env("GIT_CONFIG_GLOBAL", g); }
     c
@@ -84,6 +88,134 @@ fn count(p: &str, dir: &Path, range: &str, path: Option<&str>) -> usize {
     let mut a = vec!["rev-list", "--count", range];
     if let Some(x) = path { a.extend(["--", x]); }
     git(p, dir, &a).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0)
+}
+
+// ---------- подпись коммитов: ключ машины, доверенные — только локально (аудит 5 декабря, С3) ----------
+// Кто может писать в репозиторий синхронизации (GitLab), тот не должен мочь подложить правила, память ботов и прочее:
+// каждый коммит nest sync подписан ключом машины (ssh, НЕ ключ GitLab), а пришедшие коммиты принимаются, только если
+// подписаны ключом из allowed_signers — файла этой машины вне репозитория синхронизации. Свой ключ — там сразу;
+// чужие — `nest sync trust <машина> <ключ>` (ключ печатает `nest sync key` на той машине) или «да» при первом clone.
+
+fn keys_dir() -> PathBuf { data_dir().join("sync").join("keys") }
+fn key_path() -> PathBuf { keys_dir().join("id_ed25519") }
+fn signers_file() -> PathBuf { keys_dir().join("allowed_signers") }
+
+/// Ключ подписи этой машины (нет — создать) и он сам в доверенных. Ok — открытый ключ «тип base64».
+fn own_key() -> Result<String, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let k = key_path();
+    fs::create_dir_all(keys_dir()).map_err(|e| e.to_string())?;
+    fs::set_permissions(keys_dir(), fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+    if !k.exists() {
+        let o = Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-C", &format!("nest-sync@{}", machine()), "-f"]).arg(&k)
+            .output().map_err(|_| "нет ssh-keygen (openssh-client) — без подписи sync не работает".to_string())?;
+        if !o.status.success() { return Err(format!("ssh-keygen: {}", String::from_utf8_lossy(&o.stderr).trim())); }
+    }
+    let line = fs::read_to_string(k.with_extension("pub")).map_err(|e| e.to_string())?;
+    let pk = line.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+    trust(&safe_name(&machine()), &pk)?;
+    Ok(pk)
+}
+
+fn safe_name(s: &str) -> String {
+    let n: String = s.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' }).take(64).collect();
+    if n.is_empty() { "machine".into() } else { n }
+}
+
+/// Отпечаток SHA256:… открытого ключа «тип base64» (ssh-keygen сам проверяет, что это ключ).
+fn fingerprint(pk: &str) -> Result<String, String> {
+    use std::io::Write;
+    let mut c = Command::new("ssh-keygen").args(["-l", "-E", "sha256", "-f", "-"])
+        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null())
+        .spawn().map_err(|e| e.to_string())?;
+    let _ = c.stdin.take().unwrap().write_all(format!("{pk}\n").as_bytes());
+    let o = c.wait_with_output().map_err(|e| e.to_string())?;
+    let out = String::from_utf8_lossy(&o.stdout);
+    out.split_whitespace().nth(1).filter(|f| o.status.success() && f.starts_with("SHA256:")).map(str::to_string)
+        .ok_or_else(|| "это не открытый ключ ssh (ждём: ssh-ed25519 AAAA…)".into())
+}
+
+/// Добавить ключ машины в доверенные (тот же ключ уже есть — ничего). Ok — отпечаток.
+fn trust(name: &str, pk: &str) -> Result<String, String> {
+    let f: Vec<&str> = pk.split_whitespace().collect();
+    let [kt, b64] = f[..] else { return Err("ключ — «тип base64», например: ssh-ed25519 AAAA…".into()) };
+    if !b64.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)) || !kt.bytes().all(|b| b.is_ascii_alphanumeric() || b"-@.".contains(&b)) {
+        return Err("это не открытый ключ ssh".into());
+    }
+    let fp = fingerprint(pk)?;
+    let file = signers_file();
+    let text = fs::read_to_string(&file).unwrap_or_default();
+    if text.lines().any(|l| l.split_whitespace().nth(3) == Some(b64)) { return Ok(fp); }
+    fs::write(&file, format!("{text}{} namespaces=\"git\" {kt} {b64}\n", safe_name(name))).map_err(|e| e.to_string())?;
+    Ok(fp)
+}
+
+fn b64_decode(s: &str) -> Vec<u8> {
+    let (mut out, mut acc, mut n) = (vec![], 0u32, 0);
+    for c in s.bytes() {
+        let v = match c { b'A'..=b'Z' => c - b'A', b'a'..=b'z' => c - b'a' + 26, b'0'..=b'9' => c - b'0' + 52, b'+' => 62, b'/' => 63, _ => continue };
+        acc = (acc << 6) | v as u32; n += 6;
+        if n >= 8 { n -= 8; out.push((acc >> n) as u8); acc &= (1 << n) - 1; }
+    }
+    out
+}
+
+fn b64_encode(d: &[u8]) -> String {
+    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::new();
+    for ch in d.chunks(3) {
+        let v = (ch[0] as u32) << 16 | (*ch.get(1).unwrap_or(&0) as u32) << 8 | *ch.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 { s.push(if i <= ch.len() { A[(v >> (18 - 6 * i) & 63) as usize] as char } else { '=' }); }
+    }
+    s
+}
+
+/// Открытый ключ из ssh-подписи коммита (формат SSHSIG: магия, версия, ключ): «тип base64».
+fn sig_key(p: &str, dir: &Path, sha: &str) -> Option<String> {
+    let raw = git(p, dir, &["cat-file", "commit", sha]).ok()?;
+    let body: String = raw.lines().skip_while(|l| !l.ends_with("BEGIN SSH SIGNATURE-----")).skip(1)
+        .take_while(|l| !l.contains("END SSH SIGNATURE")).map(str::trim).collect();
+    let d = b64_decode(&body);
+    let u32at = |i: usize| d.get(i..i + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    if d.get(..6)? != b"SSHSIG" { return None; }
+    let blob = d.get(14..14 + u32at(10)?)?;
+    let kt = std::str::from_utf8(blob.get(4..4 + u32at(14)?)?).ok()?;
+    Some(format!("{kt} {}", b64_encode(blob)))
+}
+
+/// Пришедшие коммиты (rev, без того, что уже в HEAD) — все подписаны доверенными ключами? Нет — Err с понятным
+/// текстом, ничего не применяется. tofu (первый clone в терминале): ключи с верной подписью, но не из доверенных,
+/// показать с отпечатками и после «да» добавить.
+fn check_signed(p: &str, dir: &Path, rev: &str, tofu: bool) -> Result<(), String> {
+    let list = |p: &str| -> Vec<(String, String, String, String)> {
+        let mut a = vec!["log", "--format=%H%x09%G?%x09%GF%x09%an", rev];
+        if has_rev(p, dir, "HEAD") && rev != "HEAD" { a.extend(["--not", "HEAD"]); }
+        git(p, dir, &a).unwrap_or_default().lines().filter_map(|l| {
+            let f: Vec<&str> = l.splitn(4, '\t').collect();
+            (f.len() == 4 && f[1] != "G").then(|| (f[0].to_string(), f[1].to_string(), f[2].to_string(), safe_name(f[3])))
+        }).collect()
+    };
+    let bad = list(p);
+    if bad.is_empty() { return Ok(()); }
+    let short = |v: &[&(String, String, String, String)]| v.iter().take(5).map(|(h, _, fp, m)| format!("  {} от «{m}»{}", &h[..12], if fp.is_empty() { String::new() } else { format!(" — ключ {fp}") })).collect::<Vec<_>>().join("\n");
+    let unsigned: Vec<_> = bad.iter().filter(|b| b.1 != "U" || b.2.is_empty()).collect();
+    if !unsigned.is_empty() {
+        return Err(format!("на remote коммиты без подписи или с неверной подписью ({}) — ничего не применяю; кто-то, кроме твоих машин, пишет в репозиторий синхронизации (или там старый nest без подписи):\n{}", unsigned.len(), short(&unsigned)));
+    }
+    let mut keys: Vec<(String, String, String)> = vec![]; // (отпечаток, машина, коммит)
+    for (h, _, fp, m) in &bad { if !keys.iter().any(|k| &k.0 == fp) { keys.push((fp.clone(), m.clone(), h.clone())); } }
+    use std::io::IsTerminal;
+    if tofu && std::io::stdin().is_terminal() {
+        println!("коммиты подписаны ключами, которых здесь ещё нет в доверенных:");
+        for (fp, m, _) in &keys { println!("  «{m}»: {fp}"); }
+        println!("сверь отпечаток: на той машине `nest sync key` печатает его");
+        if crate::skills::confirm("доверять этим ключам?", false) {
+            for (_, m, h) in &keys { trust(m, &sig_key(p, dir, h).ok_or("не разобрал ключ из подписи")?)?; }
+            if list(p).is_empty() { return Ok(()); }
+        }
+    }
+    let all: Vec<_> = bad.iter().collect();
+    Err(format!("на remote коммиты, подписанные ключами не из доверенных ({}) — ничего не применяю:\n{}\nЕсли это твоя машина: на ней `nest sync key`, здесь `nest sync trust <машина> <ключ>`.", bad.len(), short(&all)))
 }
 
 // ---------- что синхронизируем ----------
@@ -174,6 +306,19 @@ fn take(p: &str, dir: &Path, old: Option<&str>, new: &str, out: &mut Vec<String>
     let (done, c) = apply(p, dir, old, new, false)?;
     out.extend(done.into_iter().map(|d| format!("оттуда: {d}")));
     conflicts.extend(c);
+    use std::io::IsTerminal;
+    let tty = std::io::stdin().is_terminal();
+    if tty && old != Some(new) {
+        // память ботов — без вопроса (подпись коммитов проверена), но в терминале показать, что пришло
+        let d = git(p, dir, &["diff", "--no-ext-diff", "--no-textconv", "--stat=100", "-p", old.unwrap_or(EMPTY_TREE), new, "--",
+            ":(glob)bots/*/MEMORY.md", ":(glob)bots/*/memory/**", ":(glob)bots/*/journal/**"]).unwrap_or_default();
+        if !d.is_empty() {
+            println!("пришла память ботов:");
+            let lines: Vec<&str> = d.lines().collect();
+            for l in lines.iter().take(60) { println!("  {}", clean(l)); }
+            if lines.len() > 60 { println!("  … ещё {} строк", lines.len() - 60); }
+        }
+    }
     let base = pending(p).unwrap_or_else(|| old.unwrap_or(EMPTY_TREE).to_string());
     let list = runnable_changes(p, dir, &base, new);
     if list.is_empty() { let _ = fs::remove_file(confirm_file(p)); return Ok(()); }
@@ -189,8 +334,7 @@ fn take(p: &str, dir: &Path, old: Option<&str>, new: &str, out: &mut Vec<String>
     // метка — до раскладки: упадёт посередине — недоразложенное не потеряется, спросим снова
     let _ = fs::create_dir_all(confirm_file(p).parent().unwrap());
     fs::write(confirm_file(p), format!("{base}\n")).map_err(|e| e.to_string())?;
-    use std::io::IsTerminal;
-    if std::io::stdin().is_terminal() && crate::skills::confirm("применить запускаемое?", false) {
+    if tty && crate::skills::confirm("применить запускаемое?", false) {
         let (done, c) = apply(p, dir, Some(&base), new, true)?;
         out.extend(done.into_iter().map(|d| format!("оттуда: {d}")));
         conflicts.extend(c);
@@ -530,6 +674,7 @@ pub fn sync(p: &str) -> Result<Vec<String>, String> {
         return Err(format!("синхронизация профиля «{p}» не настроена: nest sync setup <url> (первая машина) или nest sync clone <url>"));
     }
     let _l = lock(p)?;
+    own_key()?;
     let mut out = vec![];
     if dir.join(".git/MERGE_HEAD").exists() { let _ = git(p, &dir, &["merge", "--abort"]); }
     // 1. своё — в клон и коммитом
@@ -550,6 +695,7 @@ pub fn sync(p: &str) -> Result<Vec<String>, String> {
     let up = format!("origin/{b}");
     let mut conflicts = vec![];
     if has_rev(p, &dir, &up) {
+        check_signed(p, &dir, &up, false)?;
         if !has_rev(p, &dir, "HEAD") {
             git(p, &dir, &["reset", "-q", "--hard", &up])?; // здесь ещё ничего не было
             take(p, &dir, None, "HEAD", &mut out, &mut conflicts)?;
@@ -616,11 +762,9 @@ fn clone(p: &str, url: &str) -> Result<Vec<String>, String> {
     if dir.exists() { let _ = fs::remove_dir(&dir); } // пустая — убрать; непустую git clone не тронет
     fs::create_dir_all(dir.parent().unwrap()).map_err(|e| e.to_string())?;
     check_private(url)?;
-    let o = git_cmd(p, dir.parent().unwrap(), true).args(["clone", "-q", url]).arg(&dir).output().map_err(|e| e.to_string())?;
+    own_key()?;
+    let o = git_cmd(p, dir.parent().unwrap(), true).args(["clone", "-q", "--no-checkout", url]).arg(&dir).output().map_err(|e| e.to_string())?;
     if !o.status.success() { return Err(format!("git clone: {}", String::from_utf8_lossy(&o.stderr).trim())); }
-    crate::profile::set_field(p, "sync_remote", url)?;
-    let _l = lock(p)?;
-    let mut out = vec![];
     if !has_rev(p, &dir, "HEAD") {
         // HEAD remote указывает на несуществующую ветку (голый репо с master, а пушили main) — взять main или первую
         let rb = git(p, &dir, &["branch", "-r", "--format=%(refname:short)"]).unwrap_or_default();
@@ -629,6 +773,12 @@ fn clone(p: &str, url: &str) -> Result<Vec<String>, String> {
             git(p, &dir, &["checkout", "-q", "-B", b.trim_start_matches("origin/"), b])?;
         }
     }
+    // первый раз: подписи пришедшего — только доверенные (в терминале — спросить про новые ключи); иначе клон убрать
+    let ok = if has_rev(p, &dir, "HEAD") { check_signed(p, &dir, "HEAD", true).and_then(|_| git(p, &dir, &["reset", "-q", "--hard", "HEAD"]).map(|_| ())) } else { Ok(()) };
+    if let Err(e) = ok { let _ = fs::remove_dir_all(&dir); return Err(e); }
+    crate::profile::set_field(p, "sync_remote", url)?;
+    let _l = lock(p)?;
+    let mut out = vec![];
     let mut held = None;
     if has_rev(p, &dir, "HEAD") {
         let (mut done, mut conflicts) = (vec![], vec![]);
@@ -807,10 +957,18 @@ pub fn cli(rest: &[&str]) -> i32 {
             }
             0
         }
+        ["key"] => match own_key().and_then(|k| fingerprint(&k).map(|f| (k, f))) {
+            Ok((k, f)) => { println!("{k}"); eprintln!("отпечаток {f} (машина {}); на другой машине: nest sync trust {} {k}", machine(), safe_name(&machine())); 0 }
+            Err(e) => { eprintln!("nest sync key: {e}"); 1 }
+        },
+        ["trust", name, key @ ..] if !key.is_empty() => match own_key().and_then(|_| trust(name, &key.join(" "))) {
+            Ok(f) => { println!("доверяю подписям «{}»: {f}", safe_name(name)); 0 }
+            Err(e) => { eprintln!("nest sync trust: {e}"); 1 }
+        },
         ["bot-check", bot] => { bot_check(bot); 0 }
         ["remind"] => { remind(); 0 }
         _ => {
-            eprintln!("nest sync [--profile П] · sync setup <url> · sync clone <url> · sync status [--short] [--no-fetch]");
+            eprintln!("nest sync [--profile П] · sync setup <url> · sync clone <url> · sync status [--short] [--no-fetch] · sync key · sync trust <машина> <ключ>");
             2
         }
     }
@@ -827,6 +985,8 @@ mod tests {
         assert_eq!(host_path("/var/tmp/x.git"), None);
         assert_eq!(host_path("file:///var/tmp/x.git"), None);
         assert_eq!(urlencode("deellaydev/nest-deellay"), "deellaydev%2Fnest-deellay");
+        assert_eq!(b64_encode(b"nest"), "bmVzdA==");
+        for n in 0..10 { let d: Vec<u8> = (0..n).map(|i| (i * 37 + 200) as u8).collect(); assert_eq!(b64_decode(&b64_encode(&d)), d); }
         assert_eq!(strip_userinfo("https://u:tok@gitlab.com/a/b.git"), "https://gitlab.com/a/b.git");
         assert!(skip("DelyOS/memory/api-token.md") && skip("x/.git/config") && skip("x/jobs/1.last") && !skip("DelyOS/MEMORY.md"));
         // запускаемое — ждёт подтверждения; память ботов и config/config — нет
