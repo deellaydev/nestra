@@ -91,7 +91,7 @@ fn blocked(w: &reg::Ws, agents: &[state::Agent], limit: u64, t: u64) -> Option<S
     None
 }
 
-/// nest autosleep [--now] [--dry-run]. --now — без порога простоя (game-mode on из extras/gaming):
+/// nest autosleep [--now] [--dry-run]. --now — без порога простоя (game-mode full, игровой набор):
 /// усыпить всех «готово»/«свободен» сразу; остальные проверки blocked() — те же.
 pub fn cli(args: &[&str]) -> i32 {
     let dry = args.iter().any(|a| matches!(*a, "--dry-run" | "-n"));
