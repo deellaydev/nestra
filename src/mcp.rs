@@ -35,7 +35,7 @@ impl Server {
 }
 
 fn read_json(p: &Path) -> Option<Value> {
-    serde_json::from_str(&fs::read_to_string(p).ok()?).ok()
+    serde_json::from_str(&crate::iso::read_text(p, 64 << 20)?).ok() // .claude.json аккаунта бывает большим
 }
 
 /// mcpServers Claude: {"имя": {"type"?, "command"?, "url"?, "env"?, "headers"?}}. Значения не трогаем.
@@ -146,7 +146,7 @@ fn toml_strs(v: &str) -> Vec<String> {
 /// [mcp_servers.<имя>] из config.toml Codex: command → stdio, url → http; env / http_headers /
 /// env_http_headers — только имена ключей; enabled = false — «выкл». Свой маленький разбор, без зависимостей.
 fn codex_servers(p: &Path) -> Vec<Server> {
-    fs::read_to_string(p).map(|t| codex_text(&t)).unwrap_or_default()
+    crate::iso::read_text(p, 4 << 20).map(|t| codex_text(&t)).unwrap_or_default()
 }
 
 pub fn codex_text(text: &str) -> Vec<Server> {

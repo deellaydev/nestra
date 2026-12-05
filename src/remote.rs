@@ -125,9 +125,10 @@ pub fn run(host: &str, args: &[&str], secs: u64) -> Out {
 /// CLI: выполнить там, вывод — сюда, код возврата — тот же.
 pub fn cli(host: &str, args: &[&str], secs: u64) -> i32 {
     let o = run(host, args, secs);
-    print!("{}", o.out);
+    // вывод той машины мог собрать текст агента — в терминал только очищенным (аудит 2, С3)
+    print!("{}", crate::util::safe_text(&o.out, true));
     if !o.err.is_empty() {
-        eprintln!("{}", o.err);
+        eprintln!("{}", crate::util::safe_text(&o.err, true));
         if o.err.contains("нет профиля") {
             eprintln!("  профиль там — nest sync clone <адрес репозитория> (или nest profile new) на «{host}»");
         }

@@ -41,7 +41,9 @@ pub fn has_pending(ws: &str) -> bool {
 pub fn report(ws: &str, what: &str) {
     if let Some(bot) = parent_of(ws) {
         event(ws, what);
-        tell(&bot, &format!("[nest] воркер {ws}: {}", clip(what, 160)));
+        // what — фраза nest; текст агента в ней — только через util::quote (describe)
+        let prof = reg::load(ws).map(|w| w.profile_name()).unwrap_or_default();
+        tell(&bot, &format!("[nest] воркер {ws} (профиль {prof}): {}", clip(what, 300)));
     }
 }
 
@@ -125,7 +127,7 @@ pub fn take(bot: &str) -> Option<String> {
 pub fn describe(ws: &str, st: St, msg: &str) -> Option<String> {
     match st {
         St::Done => Some(format!("готово — ответ: nest last {ws}")),
-        St::Waiting => Some(format!("ждёт тебя — {}", clip(msg, 100))),
+        St::Waiting => Some(format!("ждёт тебя — текст агента: {}", crate::util::quote(msg, 100))),
         _ => None,
     }
 }

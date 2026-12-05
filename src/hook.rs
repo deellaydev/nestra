@@ -66,15 +66,15 @@ fn nested(pid: u32) -> bool {
 /// critical в dunst сам не исчезает и висел бы, даже когда ответ уже дан.
 fn notify(a: &mut Agent, title: &str, body: &str, urgent: bool) {
     let tag = format!("string:x-dunst-stack-tag:nest-{}", a.session);
-    let t = format!("{}: {title}", a.name());
+    let t = format!("{} ({}): {title}", a.name(), a.profile());
+    // body — текст агента: цитатой и коротко (elicitation_dialog раньше уходил целиком)
+    let body = &format!("агент: {}", crate::util::quote(body, 300));
     if !urgent {
         fire("notify-send", &["-a", "nest", "-i", "utilities-terminal", "-u", "normal", "-h", &tag, &t, body]);
         return;
     }
-    let out = std::process::Command::new("notify-send")
-        .args(["-p", "-a", "nest", "-i", "utilities-terminal", "-u", "critical", "-h", &tag, &t, body])
-        .stderr(std::process::Stdio::null())
-        .output();
+    let Some(mut c) = crate::util::notify_cmd(&["-p", "-a", "nest", "-i", "utilities-terminal", "-u", "critical", "-h", &tag, &t, body]) else { return };
+    let out = c.stderr(std::process::Stdio::null()).output();
     if let Some(id) = out.ok().and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok()) {
         a.nid = id;
     }

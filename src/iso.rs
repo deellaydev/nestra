@@ -125,8 +125,9 @@ pub fn forced() -> Option<String> {
     std::env::var("NEST_FORCE_PROFILE").ok().filter(|p| !p.is_empty())
 }
 
-/// Можно ли nest владельца читать файл (транскрипт, задачу бота…): в команде от службы — только внутри дома
-/// ag-<профиль>; путь в доме какого-то агента — только если и по ссылкам он там же; прочее — как раньше.
+/// Путь в пределах дома агента (в команде от службы — дома ag-<профиль>; путь в доме какого-то агента — и по
+/// ссылкам там же). Только для решений по пути (stat, own_path): содержимое читать через read_untrusted —
+/// проверка и отдельное открытие от владельца разнесены во времени (аудит 2, С2).
 pub fn may_read(path: &Path) -> bool {
     let p = match forced() { Some(f) => Some(f), None => agent_of(path) };
     match p {
@@ -202,10 +203,67 @@ pub fn write(f: &Path, data: impl AsRef<[u8]>) -> std::io::Result<()> {
 }
 
 /// fs::read_to_string; в доме изолированного агента — от его имени: ссылкой на файл владельца агент не
-/// получит его текст обратно (nest дописал бы его в файл агента — правила, настройки).
+/// получит его текст обратно (nest дописал бы его в файл агента — правила, настройки). Там — только
+/// обычный файл (не ссылка, не FIFO), не больше READ_MAX (больше — ошибка, не обрезка: файл потом
+/// пишется обратно) и не дольше READ_SECS.
 pub fn read(f: &Path) -> std::io::Result<String> {
-    if owner_of(f).is_none() { return std::fs::read_to_string(f); }
-    String::from_utf8(sh(f, "exec cat -- \"$1\"", &[f], None)?).map_err(std::io::Error::other)
+    let Some(p) = owner_of(f) else { return std::fs::read_to_string(f) };
+    let b = read_as(&p, f, READ_MAX + 1, false)?;
+    if b.len() as u64 > READ_MAX { return Err(std::io::Error::other(format!("{}: больше {} МБ", f.display(), READ_MAX >> 20))); }
+    String::from_utf8(b).map_err(std::io::Error::other)
+}
+
+const READ_MAX: u64 = 64 << 20;
+const READ_SECS: &str = "10";
+
+/// От чьего имени читать путь, который мог подсунуть агент (аудит 2, С2): в команде от службы — всегда её
+/// профиль (путь дал агент); путь в доме какого-то ag-* (по написанию или по-настоящему) — этот агент.
+pub fn reader_of(path: &Path) -> Option<String> {
+    forced().or_else(|| agent_of(path))
+}
+
+/// Первые max байт файла, который мог подсунуть агент (транскрипт, задача бота, настройки проекта, файл
+/// входа аккаунта…): в его доме — от его UID (одна проверка и открытие в его процессе: ссылкой он покажет
+/// только то, что может прочесть сам), только обычный файл, с таймаутом; у владельца — как обычно.
+pub fn read_untrusted(f: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+    match reader_of(f) {
+        Some(p) => read_as(&p, f, max, false),
+        None => { let mut b = Vec::new(); std::fs::File::open(f)?.take(max).read_to_end(&mut b)?; Ok(b) }
+    }
+}
+
+/// То же, последние max байт (хвост транскрипта).
+pub fn read_tail(f: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Seek, SeekFrom};
+    match reader_of(f) {
+        Some(p) => read_as(&p, f, max, true),
+        None => {
+            let mut h = std::fs::File::open(f)?;
+            let len = h.metadata()?.len();
+            h.seek(SeekFrom::Start(len.saturating_sub(max)))?;
+            let mut b = Vec::new();
+            h.take(max).read_to_end(&mut b)?;
+            Ok(b)
+        }
+    }
+}
+
+/// Текст файла агента (read_untrusted), битый UTF-8 — заменой.
+pub fn read_text(f: &Path, max: u64) -> Option<String> {
+    read_untrusted(f, max).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+fn read_as(p: &str, f: &Path, max: u64, tail: bool) -> std::io::Result<Vec<u8>> {
+    if user(&format!("ag-{p}")).is_none() { return Err(std::io::ErrorKind::NotFound.into()); }
+    let script = "[ -f \"$1\" ] && [ ! -L \"$1\" ] || { echo \"$1: No such file\" >&2; exit 1; }; \
+                  if [ \"$3\" = tail ]; then exec timeout \"$4\" tail -c \"$2\" -- \"$1\"; fi; exec timeout \"$4\" head -c \"$2\" -- \"$1\"";
+    let mut c = as_agent(Some(p.to_string()), "sh", &[]);
+    c.args(["-c", script, "sh"]).arg(agent_path(f)).args([max.to_string().as_str(), if tail { "tail" } else { "head" }, READ_SECS]);
+    let o = c.stdin(Stdio::null()).stderr(Stdio::piped()).output()?;
+    if o.status.success() { return Ok(o.stdout); }
+    let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+    let kind = if err.contains("No such file") { std::io::ErrorKind::NotFound } else { std::io::ErrorKind::Other };
+    Err(std::io::Error::new(kind, err))
 }
 
 /// Удалить файл или ссылку; в доме изолированного агента — от его имени.

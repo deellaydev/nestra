@@ -68,8 +68,9 @@ pub fn from_claude_status(v: &Value, account: &str) {
 
 /// Codex: последние rate_limits из файла его разговора (читаем с конца — нужен самый свежий).
 pub fn from_codex_transcript(path: &str, account: &str) {
-    if !crate::iso::may_read(std::path::Path::new(path)) { return; } // путь дал агент — только в его доме
-    let Ok(text) = fs::read_to_string(path) else { return };
+    // путь дал агент — читает сам агент (iso::read_tail), хвоста хватает: rate_limits пишутся каждый ход
+    let Ok(b) = crate::iso::read_tail(std::path::Path::new(path), 4 << 20) else { return };
+    let text = String::from_utf8_lossy(&b);
     let Some(v) = text.lines().rev().filter(|l| l.contains("\"rate_limits\""))
         .find_map(|l| serde_json::from_str::<Value>(l).ok()) else { return };
     let rl = v.pointer("/payload/rate_limits").or_else(|| v.pointer("/payload/info/rate_limits")).unwrap_or(&Value::Null);
@@ -177,11 +178,11 @@ pub fn alert(account: &str, ws: Option<&str>, why: &str) {
     let task = "лимит";
     match next {
         Some(other) => {
-            let text = format!("лимит {account} исчерпан ({}; сброс ≈ {when}) — продолжить {ws} на {other}? y — да, x — нет", crate::util::clip(why, 120));
+            let text = format!("лимит {account} исчерпан (агент: {}; сброс ≈ {when}) — продолжить {ws} на {other}? y — да, x — нет", crate::util::quote(why, 120));
             crate::inbox::add_switch(ws, task, &text, &other);
         }
-        None => crate::inbox::append(ws, task, &format!("лимит {account} исчерпан ({}; сброс ≈ {when}); других аккаунтов {} с запасом у профиля нет",
-            crate::util::clip(why, 120), kind.title())),
+        None => crate::inbox::append(ws, task, &format!("лимит {account} исчерпан (агент: {}; сброс ≈ {when}); других аккаунтов {} с запасом у профиля нет",
+            crate::util::quote(why, 120), kind.title())),
     }
     crate::util::fire("notify-send", &["-a", "nest", "-i", "mail-unread", "-u", "normal", &format!("{ws}: лимит {account} исчерпан"), "nest → «Нужно тебе»"]);
     crate::hook::bar_refresh();

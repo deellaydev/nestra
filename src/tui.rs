@@ -437,7 +437,7 @@ pub fn run() -> std::io::Result<()> {
     let _ = ratatui::crossterm::execute!(std::io::stdout(), PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES));
     let mut last = Instant::now();
     let result = loop {
-        if let Err(e) = terminal.draw(|f| draw(f, &app)) {
+        if let Err(e) = terminal.draw(|f| { draw(f, &app); crate::util::scrub(f.buffer_mut()) }) {
             break Err(e);
         }
         if event::poll(Duration::from_millis(250))? {

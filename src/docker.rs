@@ -54,6 +54,10 @@ fn agent(p: &str) -> Option<crate::iso::User> {
 fn plain(p: &str) -> bool {
     p == DEFAULT || agent(p).is_some()
 }
+/// uid менеджера, где живёт Docker профиля (ветка cgroup user-<uid>.slice).
+fn uid_of(p: &str) -> u32 {
+    agent(p).map(|u| u.uid).unwrap_or_else(|| fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m)).unwrap_or(u32::MAX))
+}
 /// %t менеджера, где живёт Docker профиля.
 fn rt(p: &str) -> PathBuf {
     agent(p).map(|u| PathBuf::from(format!("/run/user/{}", u.uid))).unwrap_or_else(runtime)
@@ -422,17 +426,27 @@ fn num(m: Option<&HashMap<String, String>>, k: &str) -> Option<u64> {
     m?.get(k)?.parse().ok().filter(|v| *v < u64::MAX / 2) // infinity / [not set] — нет
 }
 
+const API_MAX: u64 = 8 << 20;
+const MAX_CONTAINERS: usize = 300;
+const POLL_SECS: u64 = 8;
+
 /// GET к API dockerd профиля по unix-сокету (HTTP/1.0 — ответ без chunked, соединение закрывает сервер).
 /// Сокет агента владельцу закрыт — у изолированного профиля запрос делает curl от имени агента.
 fn api(p: &str, path: &str) -> Result<Value, String> {
     let sock = dockerd_sock(p);
     let (code, body) = if agent(p).is_some() {
-        let o = cmd(p, "curl").args(["-sS", "-m", "3", "-w", "\n%{http_code}", "--unix-socket"]).arg(&sock)
-            .arg(format!("http://docker{path}")).output().map_err(|e| format!("curl: {e}"))?;
+        let mut ch = cmd(p, "curl").args(["-sS", "-m", "3", "-w", "\n%{http_code}", "--unix-socket"]).arg(&sock)
+            .arg(format!("http://docker{path}")).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
+            .spawn().map_err(|e| format!("curl: {e}"))?;
+        // ответ сервера агента — не больше API_MAX (аудит 2, С5): дальше не читаем, curl гасим
+        let mut buf = Vec::new();
+        let _ = ch.stdout.take().map(|o| o.take(API_MAX + 1).read_to_end(&mut buf));
+        if buf.len() as u64 > API_MAX { let _ = ch.kill(); let _ = ch.wait(); return Err("dockerd: слишком большой ответ".into()); }
+        let o = ch.wait_with_output().map_err(|e| format!("curl: {e}"))?;
         if !o.status.success() {
-            return Err(format!("{}: {}", sock.display(), String::from_utf8_lossy(&o.stderr).trim()));
+            return Err(format!("{}: {}", sock.display(), crate::util::clip(String::from_utf8_lossy(&o.stderr).trim(), 300)));
         }
-        let t = String::from_utf8_lossy(&o.stdout).into_owned();
+        let t = String::from_utf8_lossy(&buf).into_owned();
         let (b, c) = t.rsplit_once('\n').unwrap_or(("", &t));
         (c.to_string(), b.to_string())
     } else {
@@ -441,14 +455,15 @@ fn api(p: &str, path: &str) -> Result<Value, String> {
         let _ = s.set_write_timeout(Some(Duration::from_secs(3)));
         write!(s, "GET {path} HTTP/1.0\r\nHost: docker\r\n\r\n").map_err(|e| e.to_string())?;
         let mut buf = Vec::new();
-        s.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        (&mut s).take(API_MAX + 1).read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        if buf.len() as u64 > API_MAX { return Err("dockerd: слишком большой ответ".into()); }
         let text = String::from_utf8_lossy(&buf);
         let (head, body) = text.split_once("\r\n\r\n").ok_or("пустой ответ dockerd")?;
         (head.split_whitespace().nth(1).unwrap_or("").to_string(), body.to_string())
     };
     let body = body.as_str();
     if code != "200" {
-        return Err(format!("dockerd: {code} {}", body.trim()));
+        return Err(format!("dockerd: {} {}", crate::util::clip(&code, 8), crate::util::clip(body.trim(), 300)));
     }
     serde_json::from_str(body).map_err(|e| e.to_string())
 }
@@ -470,11 +485,11 @@ fn rfc3339(s: &str) -> u64 {
 
 fn ports(c: &Value) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for p in c["Ports"].as_array().into_iter().flatten() {
+    for p in c["Ports"].as_array().into_iter().flatten().take(32) {
         let Some(public) = p["PublicPort"].as_u64() else { continue }; // только опубликованные
         let ip = p["IP"].as_str().unwrap_or("");
         let host = if ip.is_empty() || ip == "0.0.0.0" || ip == "::" { String::new() } else { format!("{ip}:") };
-        let s = format!("{host}{public}→{}/{}", p["PrivatePort"].as_u64().unwrap_or(0), p["Type"].as_str().unwrap_or("tcp"));
+        let s = format!("{}{public}→{}/{}", crate::util::clip(&host, 48), p["PrivatePort"].as_u64().unwrap_or(0), crate::util::clip(p["Type"].as_str().unwrap_or("tcp"), 8));
         if !out.contains(&s) { out.push(s); } // 0.0.0.0 и :: — одна запись
     }
     out
@@ -482,7 +497,14 @@ fn ports(c: &Value) -> Vec<String> {
 
 /// cgroup контейнера: docker-<id>.scope в slice профиля, иначе — в user.slice менеджера (демон без
 /// --cgroup-parent: deellay до переустановки юнита).
-fn scope_dir(slice_cg: Option<&str>, svc_cg: Option<&str>, id: &str) -> Option<PathBuf> {
+/// Всё — только внутри ветки user-<uid>.slice того, чей это Docker (аудит 2, С5): ControlGroup и Id приходят
+/// от менеджера и API агента; «..», чужая ветка, ссылка вместо папки — нет.
+fn scope_dir(slice_cg: Option<&str>, svc_cg: Option<&str>, id: &str, uid: u32) -> Option<PathBuf> {
+    if !valid_id(id) { return None; }
+    let base = format!("/user.slice/user-{uid}.slice/");
+    let ok_cg = |c: &&str| c.starts_with(&base) && !c.split('/').any(|x| x == ".." || x == ".")
+        && c.chars().all(|ch| ch.is_ascii_alphanumeric() || "/-_.@\\".contains(ch));
+    let (slice_cg, svc_cg) = (slice_cg.filter(ok_cg), svc_cg.filter(ok_cg));
     let name = format!("docker-{id}.scope");
     let mut cands = Vec::new();
     if let Some(cg) = slice_cg.filter(|c| !c.is_empty()) {
@@ -496,11 +518,50 @@ fn scope_dir(slice_cg: Option<&str>, svc_cg: Option<&str>, id: &str) -> Option<P
             }
         }
     }
-    cands.into_iter().find(|p| p.is_dir())
+    cands.into_iter().find(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()))
+}
+
+/// Id контейнера: только 12–64 шестнадцатеричных строчных (иначе — не путь и не аргумент).
+pub fn valid_id(id: &str) -> bool {
+    (12..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Файл cgroup (memory.current, cpu.stat): обычный файл, не больше 4 КБ.
+fn cg_read(dir: &Path, f: &str) -> Option<String> {
+    let p = dir.join(f);
+    fs::symlink_metadata(&p).ok().filter(|m| m.is_file())?;
+    let mut s = String::new();
+    fs::File::open(p).ok()?.take(4096).read_to_string(&mut s).ok()?;
+    Some(s)
+}
+
+/// Запись /containers/json → контейнер; Id не того вида (подставной ответ) — None. Строки — очищены.
+fn entry(c: &Value) -> Option<Container> {
+    let id = c["Id"].as_str().filter(|i| valid_id(i))?.to_string();
+    let mut k = Container {
+        id,
+        name: txt(&c["Names"][0], 120).trim_start_matches('/').to_string(),
+        image: txt(&c["Image"], 200),
+        state: txt(&c["State"], 20),
+        ports: ports(c),
+        project: txt(&c["Labels"]["com.docker.compose.project"], 80),
+        since: c["Created"].as_u64().unwrap_or(0),
+        ..Default::default()
+    };
+    // «Exited (137) 2 hours ago» — код и без inspect
+    if let Some(code) = c["Status"].as_str().and_then(|s| s.strip_prefix("Exited (")).and_then(|s| s.split(')').next()) {
+        k.exit = code.parse().ok();
+    }
+    Some(k)
+}
+
+/// Строка из ответа агента — для экрана: очищена и не длиннее n.
+fn txt(v: &Value, n: usize) -> String {
+    crate::util::clip(v.as_str().unwrap_or(""), n)
 }
 
 fn cpu_usec(dir: &Path) -> u64 {
-    fs::read_to_string(dir.join("cpu.stat")).ok()
+    cg_read(dir, "cpu.stat")
         .and_then(|t| t.lines().find_map(|l| l.strip_prefix("usage_usec ")?.trim().parse().ok()))
         .unwrap_or(0)
 }
@@ -509,6 +570,7 @@ fn cpu_usec(dir: &Path) -> u64 {
 /// по запросу на контейнер) и замером CPU (0.5 с между двумя чтениями cpu.stat).
 pub fn status(profiles: &[String], detail: bool) -> Vec<Daemon> {
     let have = installed();
+    let t0 = std::time::Instant::now();
     // systemctl show — одним вызовом на менеджер: владелец — все свои профили, изолированный — у своего агента
     let units = |ps: &[&String]| ps.iter().flat_map(|p| [service(p), slice(p), socket_unit(p)]).collect::<Vec<_>>();
     let mut info: HashMap<String, HashMap<String, HashMap<String, String>>> = HashMap::new(); // профиль → юниты
@@ -535,35 +597,23 @@ pub fn status(profiles: &[String], detail: bool) -> Vec<Daemon> {
         }
         let (slice_cg, svc_cg) = (sl.and_then(|m| m.get("ControlGroup")).map(String::as_str), svc.and_then(|m| m.get("ControlGroup")).map(String::as_str));
         let in_slice = matches!((slice_cg, svc_cg), (Some(s), Some(v)) if !s.is_empty() && v.starts_with(s));
+        let uid = uid_of(p);
         match api(p, "/containers/json?all=1") {
             Ok(Value::Array(list)) => {
-                for c in &list {
-                    let id = c["Id"].as_str().unwrap_or("").to_string();
-                    let labels = &c["Labels"];
-                    let mut k = Container {
-                        name: c["Names"][0].as_str().unwrap_or("").trim_start_matches('/').to_string(),
-                        image: c["Image"].as_str().unwrap_or("").to_string(),
-                        state: c["State"].as_str().unwrap_or("").to_string(),
-                        ports: ports(c),
-                        project: labels["com.docker.compose.project"].as_str().unwrap_or("").to_string(),
-                        since: c["Created"].as_u64().unwrap_or(0),
-                        ..Default::default()
-                    };
-                    // «Exited (137) 2 hours ago» — код и без inspect
-                    if let Some(code) = c["Status"].as_str().and_then(|s| s.strip_prefix("Exited (")).and_then(|s| s.split(')').next()) {
-                        k.exit = code.parse().ok();
-                    }
-                    if let Some(dir) = scope_dir(slice_cg, svc_cg, &id) {
-                        k.mem = fs::read_to_string(dir.join("memory.current")).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0);
+                // не больше MAX_CONTAINERS и не дольше POLL_SECS на профиль: остальное — без inspect
+                for mut k in list.iter().take(MAX_CONTAINERS).filter_map(entry) {
+                    let id = std::mem::take(&mut k.id);
+                    if let Some(dir) = scope_dir(slice_cg, svc_cg, &id, uid) {
+                        k.mem = cg_read(&dir, "memory.current").and_then(|t| t.trim().parse().ok()).unwrap_or(0);
                         k.cpu_usec = cpu_usec(&dir);
                     }
-                    if detail {
+                    if detail && t0.elapsed() < Duration::from_secs(POLL_SECS) {
                         if let Ok(j) = api(p, &format!("/containers/{id}/json")) {
                             let st = &j["State"];
                             let t = if k.state == "running" || k.state == "restarting" { st["StartedAt"].as_str() } else { st["FinishedAt"].as_str() };
                             k.since = t.map(rfc3339).filter(|v| *v > 0).unwrap_or(k.since);
                             if k.state != "running" && k.state != "created" { k.exit = st["ExitCode"].as_i64(); }
-                            k.health = st["Health"]["Status"].as_str().unwrap_or("").to_string();
+                            k.health = txt(&st["Health"]["Status"], 20);
                             k.oom = st["OOMKilled"].as_bool().unwrap_or(false);
                         }
                     }
@@ -588,7 +638,7 @@ pub fn status(profiles: &[String], detail: bool) -> Vec<Daemon> {
             let (sl, svc) = (info2.get(&slice(&d.profile)), info2.get(&d.unit));
             let (scg, vcg) = (sl.and_then(|m| m.get("ControlGroup")).cloned(), svc.and_then(|m| m.get("ControlGroup")).cloned());
             for c in d.containers.iter_mut().filter(|c| c.state == "running") {
-                if let Some(dir) = scope_dir(scg.as_deref(), vcg.as_deref(), &c.id) {
+                if let Some(dir) = scope_dir(scg.as_deref(), vcg.as_deref(), &c.id, uid_of(&d.profile)) {
                     c.cpu = Some(cpu_usec(&dir).saturating_sub(c.cpu_usec) as f64 / dt * 100.0);
                 }
             }
@@ -679,6 +729,21 @@ pub fn cli(rest: &[&str]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn untrusted_api() {
+        let id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        for bad in ["../../../etc", "0123456789ab/../x", "ABCDEF012345", "0123456789a", ""] {
+            assert!(entry(&json!({"Id": bad, "Names": ["/x"]})).is_none(), "{bad}");
+            assert!(scope_dir(Some("/user.slice/user-1000.slice/docker-a.slice"), None, bad, 1000).is_none());
+        }
+        let k = entry(&json!({"Id": id, "Names": ["/a\u{1b}]52;c;eA==\u{7}b\u{202e}"], "Image": "\u{1b}[31mimg", "State": "running"})).unwrap();
+        assert_eq!((k.name.as_str(), k.image.as_str()), ("ab�", "img"));
+        // ControlGroup: чужая ветка, «..», абсолютный путь вне user-<uid>.slice — нет
+        for cg in ["/user.slice/user-1000.slice/../user-0.slice", "/system.slice", "/user.slice/user-1001.slice/x.slice", "/user.slice/user-1000.slice/a\nb"] {
+            assert!(scope_dir(Some(cg), Some(cg), id, 1000).is_none(), "{cg}");
+        }
+    }
 
     #[test]
     fn names() {

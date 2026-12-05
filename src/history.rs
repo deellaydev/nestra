@@ -21,6 +21,8 @@ pub struct Item {
 }
 
 const SCAN_LINES: usize = 400;
+/// Сколько читать с начала файла разговора (первый запрос и метаданные — в начале).
+const HEAD_MAX: u64 = 4 << 20;
 
 pub fn list(kind: &Kind, dir: &str, acc: Option<&Account>) -> Vec<Item> {
     let Some(acc) = acc else { return vec![] };
@@ -64,8 +66,8 @@ fn claude(dir: &str, conf: &Path) -> Vec<Item> {
         .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("jsonl"))
         .filter_map(|p| {
             let id = p.file_stem()?.to_str()?.to_string();
-            let f = fs::File::open(&p).ok()?;
-            let title = BufReader::new(f).lines().take(SCAN_LINES).map_while(Result::ok).find_map(|l| {
+            let f = crate::iso::read_untrusted(&p, HEAD_MAX).ok()?; // в доме агента — от его имени
+            let title = BufReader::new(&f[..]).lines().take(SCAN_LINES).map_while(Result::ok).find_map(|l| {
                 let v: Value = serde_json::from_str(&l).ok()?;
                 (v.get("type")?.as_str()? == "user").then_some(())?;
                 text_of(v.pointer("/message/content")?)
@@ -85,8 +87,8 @@ fn codex(dir: &str, conf: &Path) -> Vec<Item> {
     files.truncate(300);
     files.into_iter()
         .filter_map(|p| {
-            let f = fs::File::open(&p).ok()?;
-            let mut lines = BufReader::new(f).lines().map_while(Result::ok);
+            let f = crate::iso::read_untrusted(&p, HEAD_MAX).ok()?;
+            let mut lines = BufReader::new(&f[..]).lines().map_while(Result::ok);
             let meta: Value = serde_json::from_str(&lines.next()?).ok()?;
             let pl = meta.get("payload")?;
             (pl.get("cwd")?.as_str()? == dir).then_some(())?;
