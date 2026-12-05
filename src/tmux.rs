@@ -36,19 +36,35 @@ fn conf_path() -> PathBuf {
 /// Цвета темы в конфиг: неактивные панели чуть темнее и тише активной (фон — между bg темы и
 /// чёрным, текст по умолчанию — между fg и bg), рамка активной — accent. Свои цвета программ
 /// (Claude, Codex) не меняются: приглушается только «цвет по умолчанию».
+/// Активная панель — явным bg темы, не default: фон терминала окна nest перекрашен в DIM_BG (attach_bg).
 fn colorize(text: &str) -> String {
     let c = crate::util::Colors::load();
-    let mix = |a: (u8, u8, u8), b: (u8, u8, u8), t: f32| {
-        let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
-        format!("#{:02x}{:02x}{:02x}", m(a.0, b.0), m(a.1, b.1), m(a.2, b.2))
-    };
     let (bg, fg) = (c.rgb("bg"), c.rgb("fg"));
-    // светлая тема (таких пока нет): затемнять фон к чёрному нельзя — тёмный текст потеряется
-    let light = bg.0 as u32 + bg.1 as u32 + bg.2 as u32 > 3 * 160;
-    text.replace("@DIM_BG@", &mix(bg, (0, 0, 0), if light { DIM_BG / 4.0 } else { DIM_BG }))
+    text.replace("@DIM_BG@", &dim_bg(&c))
+        .replace("@ACTIVE_BG@", &c.hex("bg"))
         .replace("@DIM_FG@", &mix(fg, bg, DIM_FG))
         .replace("@BORDER@", &c.hex("surface"))
         .replace("@BORDER_ON@", &c.hex("accent"))
+}
+
+fn mix(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> String {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    format!("#{:02x}{:02x}{:02x}", m(a.0, b.0), m(a.1, b.1), m(a.2, b.2))
+}
+
+/// Фон неактивной панели: bg темы ближе к чёрному.
+fn dim_bg(c: &crate::util::Colors) -> String {
+    let bg = c.rgb("bg");
+    // светлая тема (таких пока нет): затемнять фон к чёрному нельзя — тёмный текст потеряется
+    let light = bg.0 as u32 + bg.1 as u32 + bg.2 as u32 > 3 * 160;
+    mix(bg, (0, 0, 0), if light { DIM_BG / 4.0 } else { DIM_BG })
+}
+
+/// OSC 11 — фон терминала (и отступ window.padding Alacritty) цвета неактивных панелей: окно nest
+/// выглядит цельным, а не «куском» внутри светлой рамки. OSC 111 — вернуть фон терминала.
+/// Шлётся терминалу до attach и после выхода из него (внутри tmux его съел бы tmux).
+pub fn osc_bg(on: bool) -> String {
+    if on { format!("\x1b]11;{}\x1b\\", dim_bg(&crate::util::Colors::load())) } else { "\x1b]111\x1b\\".into() }
 }
 
 /// Насколько темнее фон неактивной панели (доля к чёрному) и тише её текст (доля к фону).
@@ -71,7 +87,8 @@ fn tmux_env(args: &[&str], path: Option<&str>) -> Option<Output> {
     c.output().ok()
 }
 
-/// Аргументы для запуска клиента tmux в терминале (attach к сессии).
+/// Аргументы для запуска клиента tmux в терминале (attach к сессии). Фон терминала не трогает —
+/// это делают вызывающие (ws::open, nest attach) через osc_bg.
 pub fn attach_argv(name: &str) -> Vec<String> {
     let conf = conf_path();
     vec![
