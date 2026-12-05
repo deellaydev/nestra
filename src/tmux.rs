@@ -226,6 +226,7 @@ pub fn capture(name: &str) -> String {
 /// Напечатать текст в окно агента и нажать Enter.
 pub fn send(name: &str, text: &str) {
     let t = agent_pane(name);
-    let _ = tmux(&["send-keys", "-t", &t, "-l", text]);
+    // в PTY агента — без управляющих символов и переводов строки (перевод = «отправить»; аудит 2, Н1)
+    let _ = tmux(&["send-keys", "-t", &t, "-l", &crate::util::safe_text(text, false)]);
     let _ = tmux(&["send-keys", "-t", &t, "Enter"]);
 }

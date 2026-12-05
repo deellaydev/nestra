@@ -9,7 +9,6 @@
 // continued-in, после которого в старом файле больше не было сообщений (иначе разговор шёл и там).
 // Только метаданные: строки с сообщениями не разбираем, читаем хвост файла.
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// Сколько хвоста читать: continued-in пишется последним, дальше — несколько служебных строк.
@@ -28,16 +27,11 @@ fn file(proj: &Path, id: &str) -> PathBuf {
 
 /// Куда ушёл разговор из этого транскрипта: continued-in без сообщений после него.
 pub fn continued_in(path: &Path) -> Option<String> {
-    if !crate::iso::may_read(path) { return None; } // транскрипт в доме агента — только если и по ссылкам там
-    let mut f = fs::File::open(path).ok()?;
-    let len = f.metadata().ok()?.len();
-    let start = len.saturating_sub(TAIL);
-    f.seek(SeekFrom::Start(start)).ok()?;
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf).ok()?;
+    // транскрипт в доме агента — читает сам агент (iso::read_tail), ссылкой наружу не выйти
+    let buf = crate::iso::read_tail(path, TAIL).ok()?;
     let text = String::from_utf8_lossy(&buf);
     let mut lines: Vec<&str> = text.lines().collect();
-    if start > 0 && !lines.is_empty() {
+    if buf.len() as u64 >= TAIL && !lines.is_empty() {
         lines.remove(0); // первая строка обрезана
     }
     // хвост — не больше 256 КБ, разобрать каждую строку дёшево
@@ -91,8 +85,8 @@ pub fn owner(transcript: &str, session: &str) -> Option<String> {
 
 /// Время изменения транскрипта (секунды) или None.
 pub fn mtime(path: &Path) -> Option<u64> {
-    if !crate::iso::may_read(path) { return None; }
-    fs::metadata(path).ok()?.modified().ok()?
+    if !crate::iso::may_read(path) { return None; } // только stat, без открытия
+    fs::symlink_metadata(path).ok()?.modified().ok()?
         .duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())
 }
 

@@ -24,7 +24,7 @@ pub struct Info {
 }
 
 fn read(p: &std::path::Path) -> Option<Value> {
-    serde_json::from_str(&fs::read_to_string(p).ok()?).ok()
+    serde_json::from_str(&crate::iso::read_text(p, 64 << 20)?).ok() // файлы аккаунта агента — от его имени
 }
 
 fn mtime(p: &std::path::Path) -> Option<u64> {
@@ -117,8 +117,9 @@ pub fn get(acc: &Account) -> Info {
         }
         let p = dir.join(".credentials.json");
         i.written = mtime(&p);
-        if read(&p).is_none() { i.logged = i.written.is_some() && crate::iso::under_agent(&p); }
-        if let Some(v) = read(&p) {
+        let cred = read(&p); // в доме агента — от его имени (sudo): один раз
+        if cred.is_none() { i.logged = i.written.is_some() && crate::iso::under_agent(&p); }
+        if let Some(v) = cred {
             let o = &v["claudeAiOauth"];
             i.logged = o["accessToken"].as_str().map(|s| !s.is_empty()).unwrap_or(false);
             i.expires = o["expiresAt"].as_u64().map(|ms| ms / 1000);

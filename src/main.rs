@@ -387,8 +387,10 @@ fn send(name: &str, text: &str) -> i32 {
     reg::asked(name);
     if tmux::attached(name) {
         // окно открыто — владелец может набирать текст, печать смешала бы его с нашим
-        let from = std::env::var("NEST_WS").ok().filter(|w| !w.is_empty() && w != name);
-        watch::keep(name, &match &from { Some(f) => format!("[nest] от {f}: {text}"), None => text.to_string() });
+        // от агента (или от службы — от агента её профиля): его текст — только цитатой (аудит 2, Н1)
+        let from = std::env::var("NEST_WS").ok().filter(|w| !w.is_empty() && w != name)
+            .or_else(|| iso::forced().map(|p| format!("агента профиля {p}")));
+        watch::keep(name, &match &from { Some(f) => format!("[nest] сообщение от {f}: {}", util::quote(text, 2000)), None => text.to_string() });
         let title = match &from { Some(f) => format!("{name}: сообщение от {f}"), None => format!("{name}: сообщение") };
         let note = "агент получит с твоим следующим сообщением";
         util::fire("notify-send", &["-a", "nest", "-i", "utilities-terminal", "-u", "normal", &title, &format!("{text}\n{note}")]);
@@ -413,8 +415,8 @@ fn wait(name: &str, timeout: u64) -> i32 {
         let asked = reg::load(name).map(|w| w.asked).unwrap_or(0);
         if let Some(a) = agent_of(name) {
             match a.state {
-                St::Done if a.since >= asked => { println!("{}", a.msg); return 0; }
-                St::Waiting => { println!("ждёт: {}", a.msg); return 2; }
+                St::Done if a.since >= asked => { println!("{}", util::safe_text(&a.msg, true)); return 0; }
+                St::Waiting => { println!("ждёт: {}", util::safe_text(&a.msg, true)); return 2; }
                 _ => {}
             }
         }
@@ -428,7 +430,7 @@ fn wait(name: &str, timeout: u64) -> i32 {
 
 fn last(name: &str) -> i32 {
     match agent_of(name) {
-        Some(a) => { println!("{}", a.msg); 0 }
+        Some(a) => { println!("{}", util::safe_text(&a.msg, true)); 0 }
         None => { eprintln!("nest: у «{name}» нет данных об агенте"); 1 }
     }
 }
@@ -583,7 +585,7 @@ fn ls() {
 ///   A⇥профиль⇥аккаунт⇥агент⇥почта⇥тариф⇥ok|warn|none⇥коротко о входе
 ///   W⇥профиль⇥пространство⇥агент⇥бот 0/1⇥бот-хозяин⇥working|waiting|done|idle|shell|sleep⇥аккаунт
 fn dash() {
-    let tab = |s: &str| s.replace(['\t', '\n'], " ");
+    let tab = |s: &str| util::safe_text(s, false); // и \t/\n → пробел (поля TSV)
     for p in profile::all() {
         println!("P\t{}\t{}", tab(&p.name), tab(&p.color));
     }

@@ -83,7 +83,7 @@ pub fn run(bot: &str) -> std::io::Result<()> {
     let mut terminal = ratatui::init();
     let _ = execute!(std::io::stdout(), event::EnableMouseCapture);
     let result = loop {
-        if let Err(e) = terminal.draw(|f| draw(f, &mut app)) {
+        if let Err(e) = terminal.draw(|f| { draw(f, &mut app); crate::util::scrub(f.buffer_mut()) }) {
             break Err(e);
         }
         if event::poll(Duration::from_secs(2))? {

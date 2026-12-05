@@ -20,7 +20,16 @@ fn dir() -> PathBuf {
     crate::util::data_dir().join("inbox")
 }
 
+/// Текст в «Нужно тебе» (в нём бывают ответы агентов): очищен, не длиннее TEXT_MAX символов.
+fn cap(s: &str) -> String {
+    let t = crate::util::safe_text(s, true);
+    let n = t.chars().count();
+    if n <= TEXT_MAX { t } else { t.chars().skip(n - TEXT_MAX).collect() } // дописывается в конец — оставить свежее
+}
+const TEXT_MAX: usize = 8000;
+
 pub fn add(bot: &str, task: &str, text: &str) {
+    let (task, text) = (&crate::util::clip(task, 200), &cap(text));
     let _ = fs::create_dir_all(dir());
     let id = format!("{}-{bot}", now());
     let v = json!({ "bot": bot, "task": task, "text": text, "ts": now() });
@@ -41,7 +50,7 @@ pub fn add_switch(ws: &str, task: &str, text: &str, account: &str) {
 /// десяток), или новое.
 pub fn append(bot: &str, task: &str, text: &str) {
     if let Some(i) = all().into_iter().find(|i| i.bot == bot && i.task == task) {
-        let v = json!({ "bot": bot, "task": task, "text": format!("{}\n{text}", i.text), "ts": now() });
+        let v = json!({ "bot": bot, "task": task, "text": cap(&format!("{}\n{text}", i.text)), "ts": now() });
         let _ = fs::write(dir().join(format!("{}.json", i.id)), v.to_string());
     } else {
         add(bot, task, text);

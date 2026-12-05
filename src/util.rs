@@ -82,6 +82,8 @@ pub fn nest_bin() -> String {
 
 /// Запустить и не ждать вывода; ошибки не важны (уведомления, polybar).
 pub fn fire(cmd: &str, args: &[&str]) {
+    if cmd == "notify-send" && !notify_ok() { return; }
+    let args = if cmd == "notify-send" { notify_args(args) } else { args.iter().map(|a| a.to_string()).collect() };
     let _ = Command::new(cmd)
         .args(args)
         .stdin(Stdio::null())
@@ -178,8 +180,98 @@ fn parse_hex(s: &str) -> Option<(u8, u8, u8)> {
     Some((p(0)?, p(2)?, p(4)?))
 }
 
+/// Текст, который мог написать агент (его ответ, вопрос, задача, файл, вывод Docker/ssh), — для экрана,
+/// терминала и уведомлений (аудит 2, С3): ESC-последовательности (CSI, OSC 52/8, DCS, APC…) целиком,
+/// C0 (кроме \n в многострочном; \t → пробел), DEL и C1 убраны; невидимые символы направления (bidi) — «�»,
+/// нулевой ширины — убраны.
+pub fn safe_text(s: &str, multiline: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '\n' if multiline => out.push('\n'),
+            '\n' | '\t' => out.push(' '),
+            '\x1b' | '\u{9b}' | '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => skip_seq(c, &mut it),
+            c if c.is_control() => {} // остальные C0, DEL, C1 (\r тоже: CRLF → LF)
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{061c}' => out.push('�'),
+            '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Пропустить управляющую последовательность после её начала c (ESC или C1-вводный).
+fn skip_seq(c: char, it: &mut std::iter::Peekable<std::str::Chars>) {
+    let kind = if c == '\x1b' {
+        match it.peek() {
+            Some('[') => { it.next(); '[' }
+            Some(']' | 'P' | 'X' | '^' | '_') => { it.next(); ']' }
+            _ => {
+                // ESC, промежуточные 0x20–0x2F, финальный 0x30–0x7E (ESC c, ESC ( B, ESC 7…)
+                while it.next_if(|c| ('\x20'..='\x2f').contains(c)).is_some() {}
+                it.next_if(|c| ('\x30'..='\x7e').contains(c));
+                return;
+            }
+        }
+    } else if c == '\u{9b}' { '[' } else { ']' };
+    if kind == '[' {
+        while it.next_if(|c| ('\x20'..='\x3f').contains(c)).is_some() {}
+        it.next_if(|c| ('\x40'..='\x7e').contains(c));
+        return;
+    }
+    // строка (OSC, DCS, SOS, PM, APC) — до BEL, ESC \ или ST
+    while let Some(c) = it.next() {
+        match c {
+            '\x07' | '\u{9c}' => return,
+            '\x1b' => { it.next_if_eq(&'\\'); return; }
+            _ => {}
+        }
+    }
+}
+
+/// Последняя защита экранов nest (Ratatui сам управляющие символы в ячейках не фильтрует): перед выводом
+/// каждая ячейка с ними — очищена (ESC без продолжения уже ничего не начнёт).
+pub fn scrub(buf: &mut ratatui::buffer::Buffer) {
+    for cell in buf.content.iter_mut() {
+        let sym = cell.symbol();
+        if sym.chars().any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}' | '\u{061c}')) {
+            let clean = safe_text(sym, false);
+            cell.set_symbol(if clean.is_empty() { " " } else { &clean });
+        }
+    }
+}
+
+/// Аргументы notify-send: текст — очищен (safe_text), не длиннее 500 символов и без разметки dunst
+/// (<a href>, <b>…: markup у dunst включён) — текст агента ссылкой не станет.
+fn notify_args(args: &[&str]) -> Vec<String> {
+    args.iter().map(|a| {
+        let t: String = safe_text(a, true).chars().take(500).collect();
+        t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    }).collect()
+}
+
+/// Не больше 12 уведомлений nest за минуту (агент не завалит экран — аудит 2, Н1): общий счётчик в
+/// $XDG_RUNTIME_DIR (хук — каждый раз новый процесс).
+fn notify_ok() -> bool {
+    let f = std::env::var("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|_| state_dir()).join("nest-notify-rate");
+    let now = now();
+    let mut ts: Vec<u64> = fs::read_to_string(&f).unwrap_or_default().split_whitespace()
+        .filter_map(|t| t.parse().ok()).filter(|t| now.saturating_sub(*t) < 60).collect();
+    if ts.len() >= 12 { return false; }
+    ts.push(now);
+    let _ = fs::write(&f, ts.iter().map(u64::to_string).collect::<Vec<_>>().join(" "));
+    true
+}
+
+/// Команда notify-send с очищенными аргументами (для -p: номер уведомления нужен обратно). None — превышена частота.
+pub fn notify_cmd(args: &[&str]) -> Option<Command> {
+    notify_ok().then(|| { let mut c = Command::new("notify-send"); c.args(notify_args(args)); c })
+}
+
 /// Обрезать до n символов, сохраняя пробелы и отступы (для кода) — clip их схлопывает.
 pub fn trunc(s: &str, n: usize) -> String {
+    let s = &safe_text(s, false);
     if s.chars().count() <= n {
         s.to_string()
     } else {
@@ -189,9 +281,16 @@ pub fn trunc(s: &str, n: usize) -> String {
     }
 }
 
+/// Текст агента внутри фразы nest (аудит 2, Н1): одной строкой, очищен, не длиннее n, в «ёлочках»; свои «»
+/// и «[nest]» у агента заменены — выдать свой текст за сообщение nest или закрыть цитату он не может.
+pub fn quote(s: &str, n: usize) -> String {
+    let t = clip(s, n).replace(['«', '»'], "\"").replace("[nest", "(nest");
+    format!("«{t}»")
+}
+
 /// Обрезать до n символов (не байт) с «…»
 pub fn clip(s: &str, n: usize) -> String {
-    let one_line: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let one_line: String = safe_text(s, false).split_whitespace().collect::<Vec<_>>().join(" ");
     if one_line.chars().count() <= n {
         one_line
     } else {
@@ -280,5 +379,21 @@ mod tests {
         std::env::remove_var("NEST_BIN");
         let p = super::nest_bin();
         if std::path::Path::new("/usr/local/bin/nest").is_file() { assert_eq!(p, "/usr/local/bin/nest") } else { assert!(!p.ends_with("(deleted)")) }
+    }
+
+    #[test]
+    fn safe_text() {
+        use super::safe_text;
+        let evil = "a\x1b]52;c;ZWNobyBoaQ==\x07b\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\c\x1b[2J\x1b[31md\u{9b}1;2He\u{9d}0;t\u{9c}f\u{85}g\x7fh\u{202e}i\u{2066}j\u{200b}k\x1bcl\x00m\tn\r\no";
+        assert_eq!(safe_text(evil, true), "ablinkcdefgh\u{fffd}i\u{fffd}jklm n\no");
+        assert_eq!(safe_text(evil, false), "ablinkcdefgh\u{fffd}i\u{fffd}jklm n o");
+        assert_eq!(safe_text("неоконч. \x1b]0;title", false), "неоконч. ");
+        assert_eq!(super::clip("x\x1b[1mжирный\x1b[0m", 20), "xжирный");
+        let mut b = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 3, 1));
+        b.content[0].set_symbol("\x1b");
+        b.content[1].set_symbol("\u{202e}");
+        b.content[2].set_symbol("z");
+        super::scrub(&mut b);
+        assert_eq!(b.content.iter().map(|c| c.symbol()).collect::<String>(), " \u{fffd}z");
     }
 }

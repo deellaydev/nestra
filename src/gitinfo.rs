@@ -31,14 +31,14 @@ pub fn branch(dir: &str) -> Option<String> {
         let gitdir = if g.is_dir() {
             Some(g)
         } else if g.is_file() {
-            let t = fs::read_to_string(&g).ok()?;
+            let t = crate::iso::read_text(&g, 4096)?; // worktree агента — читает он сам
             let rel = t.trim().strip_prefix("gitdir:")?.trim().to_string();
             Some(if Path::new(&rel).is_absolute() { PathBuf::from(rel) } else { p.join(rel) })
         } else {
             None
         };
         if let Some(gd) = gitdir {
-            let head = fs::read_to_string(gd.join("HEAD")).ok()?;
+            let head = crate::iso::read_text(&gd.join("HEAD"), 4096)?;
             return head.trim().strip_prefix("ref: refs/heads/").map(str::to_string);
         }
         d = p.parent();

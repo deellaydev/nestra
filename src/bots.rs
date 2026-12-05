@@ -240,8 +240,7 @@ pub fn jobs(bot: &str) -> Vec<(u32, String, String)> {
             let p = e.path();
             let n: u32 = p.file_stem()?.to_str()?.parse().ok()?;
             (p.extension()?.to_str()? == "txt").then_some(())?;
-            crate::iso::may_read(&p).then_some(())?; // jobs/ в доме агента: ссылка на чужой файл — нет
-            let t = fs::read_to_string(&p).ok()?;
+            let t = crate::iso::read_text(&p, 64 << 10)?; // jobs/ в доме агента — читает сам агент
             let (spec, task) = t.split_once('\n')?;
             Some((n, spec.to_string(), task.trim().to_string()))
         }).collect();
@@ -277,8 +276,7 @@ pub fn run(bot: &str, job: &str) -> Result<(), String> {
 pub fn last(bot: &str, n: u32) -> Option<(u64, String, String)> {
     let w = reg::load(bot)?;
     let f = PathBuf::from(&w.dir).join("jobs").join(format!("{n}.last"));
-    crate::iso::may_read(&f).then_some(())?;
-    let v: Value = serde_json::from_str(&fs::read_to_string(f).ok()?).ok()?;
+    let v: Value = serde_json::from_str(&crate::iso::read_text(&f, 1 << 20)?).ok()?;
     let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     Some((v.get("ts").and_then(Value::as_u64).unwrap_or(0), s("status"), s("answer")))
 }
@@ -334,7 +332,7 @@ fn run_job(bot: &str, job: &str) -> Result<(&'static str, String), String> {
     let quiet = answer.is_empty() || answer.contains("[тихо]");
     if !quiet {
         crate::inbox::add(bot, &task, &answer);
-        fire("notify-send", &["-a", "nest", "-i", "mail-unread", &format!("{bot}: {}", clip(&task, 40)), &clip(&answer, 200)]);
+        fire("notify-send", &["-a", "nest", "-i", "mail-unread", &format!("{bot}: {}", clip(&task, 40)), &format!("ответ бота: {}", crate::util::quote(&answer, 200))]);
         crate::hook::bar_refresh();
     }
     let st = if !out.status.success() { "fail" } else if quiet { "quiet" } else { "answer" };

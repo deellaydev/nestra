@@ -169,8 +169,9 @@ fn unpinned(cmd: &str, args: &[String]) -> Option<String> {
     }
 }
 
+/// Файлы проектов и аккаунтов агента — от его имени (iso::read_text: только обычный файл, лимит, таймаут).
 fn read(p: &Path) -> Option<String> {
-    fs::read_to_string(p).ok()
+    crate::iso::read_text(p, 64 << 20)
 }
 
 fn json(p: &Path) -> Option<Value> {
@@ -1117,7 +1118,7 @@ fn dock_do(d: &Dock, c: Confirm) {
     let (live, kick) = (d.live.clone(), d.kick.clone());
     std::thread::spawn(move || {
         let (cmd, _, _, done) = c.act.verb();
-        let msg = match docker_cmd(&c.profile).args([cmd, c.id.as_str()]).output() {
+        let msg = match docker_cmd(&c.profile).args([cmd, "--", c.id.as_str()]).output() {
             Ok(o) if o.status.success() => format!("{} ({}): {done}", c.name, c.profile),
             Ok(o) => format!("{}: {}", c.name, crate::util::clip(String::from_utf8_lossy(&o.stderr).trim(), 200)),
             Err(e) => format!("docker: {e}"),
@@ -1151,7 +1152,8 @@ fn show_logs(p: &str, id: &str, name: &str, follow: bool) -> String {
     let mut dk = docker::cmd(p, "sh");
     dk.args(["-c", "exec docker logs --tail 200 -t \"$@\" 2>&1", "sh"]);
     if follow { dk.arg("-f"); }
-    dk.arg(id).stdout(Stdio::piped()).stderr(Stdio::null());
+    if !docker::valid_id(id) { return format!("{id}: не id контейнера"); }
+    dk.args(["--", id]).stdout(Stdio::piped()).stderr(Stdio::null());
     use std::os::unix::process::CommandExt;
     dk.process_group(0);
     let mut child = match dk.spawn() { Ok(c) => c, Err(e) => return format!("docker logs: {e}") };
@@ -1160,7 +1162,7 @@ fn show_logs(p: &str, id: &str, name: &str, follow: bool) -> String {
         .chars().flat_map(|c| if "?:.%\\".contains(c) { vec!['\\', c] } else { vec![c] }).collect();
     let out = child.stdout.take().map(Stdio::from).unwrap_or(Stdio::null());
     let old = unsafe { signal(2, 1) }; // SIGINT → SIG_IGN
-    let r = Command::new("less").args(["-R", if follow { "+F" } else { "+G" }, &format!("-Ps{esc}")]).stdin(out).status();
+    let r = Command::new("less").env("LESSSECURE", "1").args([if follow { "+F" } else { "+G" }, &format!("-Ps{esc}")]).stdin(out).status();
     unsafe { signal(2, old); }
     // SIGTERM группе: у изолированного профиля там sudo — он передаст его docker logs (SIGKILL передать не смог бы)
     unsafe { kill(-(child.id() as i32), 15); }
@@ -1393,31 +1395,44 @@ fn dock_key(app: &mut App, code: KeyCode) -> Option<Act> {
 
 // ───────────────────────── текстом ─────────────────────────
 
+/// Файл из дома агента — только просмотр (аудит 2, С2): прочитан от имени агента (iso::read_text), очищен
+/// и показан в less без -R; редактор владельца по пути агента не открываем (ссылка, FIFO, конфиг редактора).
+fn view(f: &Path) {
+    let text = crate::iso::read_text(f, 4 << 20).unwrap_or_else(|| "(не прочитать: нет файла, не обычный файл или нет доступа)".into());
+    let Ok(mut ch) = Command::new("less").env("LESSSECURE", "1").stdin(std::process::Stdio::piped()).spawn() else { return };
+    if let Some(mut i) = ch.stdin.take() {
+        let _ = std::io::Write::write_all(&mut i, format!("{}\n\n{}", tilde(f), crate::util::safe_text(&text, true)).as_bytes());
+    }
+    let _ = ch.wait();
+}
+
 /// `nest atlas --dump [узел]` — всё текстом (проверка без экрана). Узел — подстрока названия.
 pub fn dump(only: Option<&str>) {
+    // в выводе — тексты агентов (правила, MCP, Docker): только очищенными (аудит 2, С3)
+    macro_rules! p { ($($t:tt)*) => { println!("{}", crate::util::safe_text(&format!($($t)*), true)) } }
     let a = collect();
-    for l in &a.summary { println!("{}", l.iter().map(|x| x.0.as_str()).collect::<String>()); }
-    println!("предупреждений: {}", a.warns.len());
-    for w in &a.warns { println!("  ! {} [{} · {}]", w.text, a.nodes[w.node].label, TABS[w.tab]); }
+    for l in &a.summary { p!("{}", l.iter().map(|x| x.0.as_str()).collect::<String>()); }
+    p!("предупреждений: {}", a.warns.len());
+    for w in &a.warns { p!("  ! {} [{} · {}]", w.text, a.nodes[w.node].label, TABS[w.tab]); }
     for n in &a.nodes {
         if let Some(o) = only { if !n.label.contains(o) { continue; } }
         if matches!(n.kind, Kind::Warn) { continue; }
-        println!("\n{}■ {}  {}", "  ".repeat(n.depth), n.label, n.sub);
+        p!("\n{}■ {}  {}", "  ".repeat(n.depth), n.label, n.sub);
         if let Kind::Docker(p) = &n.kind {
-            println!("  ── Docker ──");
-            for (t, _) in dock_warns(&docker::status(&[p.clone()], false)) { println!("    ! {t}"); }
+            p!("  ── Docker ──");
+            for (t, _) in dock_warns(&docker::status(&[p.clone()], false)) { p!("    ! {t}"); }
             docker::cli(&["--profile", p]);
             continue;
         }
         for (ti, tab) in n.tabs.iter().enumerate() {
             if ti == T_DOCKER && tab.is_empty() { continue; }
-            println!("  ── {} ──", TABS[ti]);
+            p!("  ── {} ──", TABS[ti]);
             for it in tab {
-                if it.section { println!("    [{}]", it.title); continue; }
+                if it.section { p!("    [{}]", it.title); continue; }
                 let cells: Vec<&str> = it.cells.iter().map(|c| c.0.as_str()).filter(|c| !c.is_empty()).collect();
-                println!("    {}  {}", it.title, cells.join(" · "));
-                for (b, _) in &it.body { println!("        {b}"); }
-                if !it.hint.is_empty() { println!("        → {}", it.hint); }
+                p!("    {}  {}", it.title, cells.join(" · "));
+                for (b, _) in &it.body { p!("        {b}"); }
+                if !it.hint.is_empty() { p!("        → {}", it.hint); }
             }
         }
     }
@@ -1605,7 +1620,7 @@ pub fn run() -> std::io::Result<()> {
         if want && !app.dock.want.swap(true, Relaxed) { app.dock.kick.store(true, Relaxed); }
         if !want { app.dock.want.store(false, Relaxed); }
         if let Some(m) = app.dock.live.lock().ok().and_then(|mut l| l.msg.take()) { app.status = m; }
-        if let Err(e) = term.draw(|f| draw(f, &app)) { break Err(e); }
+        if let Err(e) = term.draw(|f| { draw(f, &app); crate::util::scrub(f.buffer_mut()) }) { break Err(e); }
         if !event::poll(Duration::from_millis(500))? { continue; }
         let Event::Key(k) = event::read()? else { continue };
         if k.kind != KeyEventKind::Press { continue; }
@@ -1615,10 +1630,14 @@ pub fn run() -> std::io::Result<()> {
             Act::Quit => break Ok(()),
             Act::Edit(f) => {
                 ratatui::restore();
-                let _ = Command::new("sh").args(["-c", "${VISUAL:-${EDITOR:-nano}} \"$1\"", "sh"]).arg(&f).status();
+                let agent = crate::iso::reader_of(&f).is_some();
+                if agent { view(&f); } else {
+                    let _ = Command::new("sh").args(["-c", "${VISUAL:-${EDITOR:-nano}} \"$1\"", "sh"]).arg(&f).status();
+                }
                 term = ratatui::init();
                 app.reload();
-                app.status = format!("{} — закрыт, данные перечитаны", tilde(&f));
+                app.status = if agent { format!("{} — файл агента: только просмотр (правит сам агент)", tilde(&f)) }
+                             else { format!("{} — закрыт, данные перечитаны", tilde(&f)) };
             }
             Act::Logs(p, id, name, follow) => {
                 ratatui::restore();
