@@ -222,7 +222,10 @@ pub fn open(name: &str) {
             return;
         }
     }
-    window(&format!("nest: {name}"), tmux::attach_argv(name));
+    // фон терминала — до attach (OSC 11), дальше exec: окно закроется вместе с tmux, возвращать некуда
+    let mut argv: Vec<String> = vec!["sh".into(), "-c".into(), "printf %s \"$0\"; exec \"$@\"".into(), tmux::osc_bg(true)];
+    argv.extend(tmux::attach_argv(name));
+    window(&format!("nest: {name}"), argv);
 }
 
 /// Окно класса nest-ws с этим заголовком: есть — перейти к нему, нет — alacritty с argv.

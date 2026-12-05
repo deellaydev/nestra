@@ -515,16 +515,22 @@ pub fn new_args(name: &str, dir: &str, wt: bool, agent: &str, profile: &str, acc
     a
 }
 
+/// Не exec: после detach (Ctrl+B D) в терминале может остаться оболочка — фон терминала вернуть (OSC 111).
 fn attach(name: &str) -> i32 {
-    use std::os::unix::process::CommandExt;
     if !tmux::exists(name) {
         if reg::load(name).is_none() { eprintln!("nest: нет пространства «{name}»"); return 1; }
         if let Err(e) = ws::wake(name) { eprintln!("nest: {e}"); return 1; }
     }
     let argv = tmux::attach_argv(name);
-    let e = std::process::Command::new(&argv[0]).args(&argv[1..]).exec();
-    eprintln!("nest: {e}");
-    1
+    // в /dev/tty, а не stdout: по ssh -t и при перенаправленном выводе тоже доходит до терминала
+    let tty = |s: String| { let _ = std::fs::OpenOptions::new().write(true).open("/dev/tty").and_then(|mut t| std::io::Write::write_all(&mut t, s.as_bytes())); };
+    tty(tmux::osc_bg(true));
+    let rc = match std::process::Command::new(&argv[0]).args(&argv[1..]).status() {
+        Ok(s) => s.code().unwrap_or(1),
+        Err(e) => { eprintln!("nest: {e}"); 1 }
+    };
+    tty(tmux::osc_bg(false));
+    rc
 }
 
 /// Для других машин (remote::poll): пространства nest этой машины — JSON-массивом. Статус — как в панелях.
