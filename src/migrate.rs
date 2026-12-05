@@ -5,7 +5,12 @@
 //     папки аккаунтов → B/.nest/accounts/<имя> (у deellay стандартные: ~/.claude, ~/.claude.json, ~/.codex → B/…);
 //     ssh профиля: папка .ssh профиля целиком (или ssh config) и ключ с .pub → B/.ssh; known_hosts владельца — копия;
 //     glab и общая история профиля (~/.local/share/nest/profiles/<п>/…) → B/.nest/…
-//   На старом месте — ссылка (владелец открывает как раньше). Содержимое не читаем: rename. Перед chown —
+//   На старом месте — ссылка (владелец открывает как раньше); кроме ~/.claude, ~/.claude.json, ~/.codex deellay:
+//   там у владельца — свои новые пустые (без входа), иначе он исполнял бы конфиг агента (хуки, MCP — аудит, В3).
+//   Перед переносом — проверка дома ag-<п> на закрепление (crontab, юниты, автозапуск, …): есть — отказ, пока
+//   владелец не разберётся (--i-checked). --undo — карантин: показать исполняемое в возвращаемом и спросить,
+//   записи cmd: — сбросить на claude, доверие папкам — снять (аудит, С2).
+//   NEST_MIGRATE_NO_DOCKER=1 — не трогать Docker агента (проверки переноса deellay в песочнице). Содержимое не читаем: rename. Перед chown —
 //   правки путей от владельца: ссылки истории в папках аккаунтов, ssh config, ключи projects в .claude.json,
 //   имена папок истории Claude (-home-…), git worktree repair. Потом `sudo delyos-agent-user adopt` (один пароль),
 //   поля профиля/аккаунтов/реестра, "isolated": true и служба nest daemon.
@@ -80,6 +85,11 @@ fn procs_in(dir: &Path) -> Vec<String> {
         let cwd = fs::read_link(e.path().join("cwd")).ok()?;
         cwd.starts_with(dir).then(|| format!("{pid} {}", fs::read_to_string(e.path().join("comm")).unwrap_or_default().trim()))
     }).collect()
+}
+
+/// Стандартный аккаунт deellay (~/.claude, ~/.claude.json, ~/.codex): на старом месте — не ссылка, а свой новый.
+fn std_acc(m: &Move) -> bool {
+    m.what.starts_with("аккаунт") && [".claude", ".claude.json", ".codex"].iter().any(|f| m.from == home().join(f))
 }
 
 fn dev(p: &Path) -> Option<u64> {
@@ -213,7 +223,10 @@ fn plan(p: &str) -> Plan {
     }
     // что поменяется для владельца
     if p == profile::DEFAULT && pl.moves.iter().any(|m| m.what.starts_with("аккаунт claude") || m.what.starts_with("аккаунт codex")) {
-        pl.notes.push("~/.claude, ~/.claude.json, ~/.codex станут агентскими: вход (600) — у ag-deellay, свой claude/codex в обычном терминале останется без входа — агентов запускай через nest".into());
+        pl.notes.push("~/.claude, ~/.claude.json, ~/.codex уедут к ag-deellay (вход — у него); у тебя на их месте — новые пустые \
+                       ~/.claude и ~/.codex (без входа, НЕ ссылки на агента: его хуки, MCP и apiKeyHelper ты больше не исполняешь). \
+                       Агентов — через nest; Win+Shift+A (ask) — от имени ag-deellay. Свой claude/codex в терминале — только со \
+                       своим входом; ссылку на конфиг агента себе не делай".into());
     }
     pl.notes.push(format!("git владельца в перенесённых репозиториях откажет («dubious ownership»; доверять чужим репозиториям git владельца не будем): \
                            git там — через агента (nest) или sudo -u ag-{p} git …"));
@@ -377,29 +390,40 @@ fn helper(verb: &str, p: &str, paths: &[PathBuf]) -> Result<(), String> {
 
 // ---------- перенос ----------
 
+const USAGE: &str = "nest migrate <профиль> [--dry-run] [--yes] [--i-checked] | nest migrate --undo <профиль> [--yes]";
+
 pub fn cli(args: &[&str]) -> i32 {
-    let (mut dry, mut yes, mut undo, mut p) = (false, false, false, None);
+    let (mut dry, mut yes, mut undo, mut checked, mut p) = (false, false, false, false, None);
     for a in args {
         match *a {
             "--dry-run" | "-n" => dry = true,
             "--yes" | "-y" => yes = true,
             "--undo" => undo = true,
+            "--i-checked" => checked = true,
             x if !x.starts_with('-') && p.is_none() => p = Some(x.to_string()),
-            _ => { eprintln!("nest migrate <профиль> [--dry-run] [--yes] | nest migrate --undo <профиль> [--yes]"); return 2; }
+            _ => { eprintln!("{USAGE}"); return 2; }
         }
     }
-    let Some(p) = p else { eprintln!("nest migrate <профиль> [--dry-run] [--yes] | nest migrate --undo <профиль> [--yes]"); return 2 };
-    let r = if undo { undo_cli(&p, dry, yes) } else { migrate(&p, dry, yes) };
+    let Some(p) = p else { eprintln!("{USAGE}"); return 2 };
+    let r = if undo { undo_cli(&p, dry, yes) } else { migrate(&p, dry, yes, checked) };
     match r {
         Ok(()) => 0,
         Err(e) => { eprintln!("nest: {e}"); 1 }
     }
 }
 
-fn migrate(p: &str, dry: bool, yes: bool) -> Result<(), String> {
+fn migrate(p: &str, dry: bool, yes: bool, checked: bool) -> Result<(), String> {
     let pl = plan(p);
     print_plan(p, &pl);
+    let found = if pl.base.as_os_str().is_empty() { vec![] } else { persistence(p, &pl.base) };
+    if !found.is_empty() {
+        println!("в доме ag-{p} уже что-то есть (до переноса агенты работали от тебя и могли подготовить себе ag-{p}):");
+        for f in &found { println!("  ! {f}"); }
+        if checked { println!("  (--i-checked: принимаю)"); }
+        else { println!("  → перед переносом разберись (sudo -u ag-{p} -i …; лишнее — убери), потом: nest migrate {p} --i-checked"); }
+    }
     if !pl.blockers.is_empty() { return Err(format!("перенос «{p}» сейчас нельзя — см. ✗ выше")); }
+    if !found.is_empty() && !checked && !dry { return Err(format!("в доме ag-{p} — см. ! выше")); }
     if dry { println!("(--dry-run: ничего не менял)"); return Ok(()); }
     if !yes && !confirm(&format!("Перенести профиль «{p}» к ag-{p}?")) { return Err("отменено".into()); }
     let b = pl.base.clone();
@@ -425,6 +449,14 @@ fn migrate(p: &str, dry: bool, yes: bool) -> Result<(), String> {
         for m in &pl.moves {
             if let Some(par) = m.to.parent() { fs::create_dir_all(par).map_err(|e| format!("{}: {e}", par.display()))?; }
             fs::rename(&m.from, &m.to).map_err(|e| format!("{} → {}: {e}", m.from.display(), m.to.display()))?;
+            if std_acc(m) {
+                // своя пустая папка владельца (без входа); .claude.json Claude владельца создаст сам
+                if m.to.is_dir() {
+                    use std::os::unix::fs::DirBuilderExt;
+                    fs::DirBuilder::new().mode(0o700).create(&m.from).map_err(|e| format!("{}: {e}", m.from.display()))?;
+                }
+                continue;
+            }
             std::os::unix::fs::symlink(&m.to, &m.from).map_err(|e| format!("ссылка {}: {e}", m.from.display()))?;
         }
         for (f, t) in &pl.copies { fs::copy(f, t).map_err(|e| format!("{}: {e}", t.display()))?; }
@@ -483,7 +515,7 @@ fn migrate(p: &str, dry: bool, yes: bool) -> Result<(), String> {
     save_man(p, &man)?;
     daemon();
     // Docker профиля — теперь у агента (свой демон с чистого листа), прежний сокет владельца выключается
-    match crate::docker::enable(p) {
+    match if no_docker() { Ok(vec![]) } else { crate::docker::enable(p) } {
         Ok(v) => for l in v { println!("{l}"); },
         Err(e) => eprintln!("внимание: {e} — потом: nest setup"),
     }
@@ -491,6 +523,10 @@ fn migrate(p: &str, dry: bool, yes: bool) -> Result<(), String> {
     let bots: Vec<String> = ws.iter().filter(|w| w.bot).map(|w| w.name.clone()).collect();
     if !bots.is_empty() { println!("дальше: разбуди ботов — {}", bots.iter().map(|b| format!("nest wake {b}")).collect::<Vec<_>>().join("; ")); }
     Ok(())
+}
+
+fn no_docker() -> bool {
+    std::env::var("NEST_MIGRATE_NO_DOCKER").is_ok_and(|v| v == "1")
 }
 
 fn set_bool(f: &Path, k: &str, v: bool) -> Result<(), String> {
@@ -534,13 +570,28 @@ fn undo_cli(p: &str, dry: bool, yes: bool) -> Result<(), String> {
     if let Some(a) = crate::state::all().into_iter().find(|a| a.alive() && accs.contains(&a.account_name())) {
         return Err(format!("работает агент аккаунта {} (pid {}) — закрой его", a.account_name(), a.pid));
     }
-    println!("  · в возвращённых папках — то, что писали агенты: перед git владельца там глянь .git/config и .git/hooks");
+    // карантин: всё это писали агенты, а после возврата оно исполнится от тебя
+    let run = runnable(&moves);
+    if run.is_empty() {
+        println!("  · исполняемого (хуки, MCP, настройки Claude/Codex, git-хуки, задачи ботов) в возвращаемом не нашёл");
+    } else {
+        println!("  исполнится от тебя после возврата (это писали агенты — посмотри до «да»):");
+        for r in &run { println!("    ! {r}"); }
+    }
+    let cmds: Vec<String> = crate::reg::all().into_iter()
+        .filter(|w| w.profile_name() == p && matches!(crate::agents::Kind::parse(&w.agent), crate::agents::Kind::Cmd(_)))
+        .map(|w| format!("{} ({})", w.name, w.agent)).collect();
+    if !cmds.is_empty() { println!("  · пространства со своей командой — сброшу на claude: {}", cmds.join(", ")); }
+    println!("  · доверие Claude папкам из возвращаемого — сниму (Claude спросит заново)");
     if dry { println!("(--dry-run: ничего не менял)"); return Ok(()); }
-    if !yes && !confirm(&format!("Вернуть профиль «{p}» владельцу?")) { return Err("отменено".into()); }
-    let _ = crate::docker::disable(p); // демон агента — остановить, пока профиль ещё изолирован (данные остаются у агента)
-    revert(p, &man, true)?; // и после adopt, и после сбоя посередине: return своих файлов ничего не портит
+    let q = if run.is_empty() { format!("Вернуть профиль «{p}» владельцу?") } else { format!("Вернуть профиль «{p}» владельцу вместе с этим ({} шт.)?", run.len()) };
+    if !yes && !confirm(&q) { return Err("отменено: ничего не возвращал (профиль остаётся у агента)".into()); }
+    if !no_docker() { let _ = crate::docker::disable(p); } // демон агента — остановить, пока профиль ещё изолирован (данные остаются у агента)
+    let r = revert(p, &man, true); // и после adopt, и после сбоя посередине: return своих файлов ничего не портит
+    if !profile::isolated(p) { quarantine(p, &moves); } // профиль вернулся владельцу (хотя бы частично)
+    r?;
     daemon();
-    match crate::docker::enable(p) { // Docker профиля — снова у владельца (его прежние данные на месте)
+    match if no_docker() { Ok(vec![]) } else { crate::docker::enable(p) } { // Docker профиля — снова у владельца (его прежние данные на месте)
         Ok(v) => for l in v { println!("{l}"); },
         Err(e) => eprintln!("внимание: {e} — потом: nest setup"),
     }
@@ -575,6 +626,14 @@ fn revert(p: &str, man: &Value, give_back: bool) -> Result<(), String> {
     for m in moves.iter().rev() {
         if fs::symlink_metadata(&m.to).is_err() { continue; } // не доехало
         if fs::read_link(&m.from).is_ok_and(|t| t == m.to) { let _ = fs::remove_file(&m.from); }
+        // ~/.claude, ~/.codex владельца, заведённые при переносе: пустые — убрать, с его входом/историей — отложить
+        if std_acc(m) && fs::symlink_metadata(&m.from).is_ok() && fs::remove_dir(&m.from).is_err() {
+            let aside = PathBuf::from(format!("{}.owner-{}", m.from.display(), crate::util::now()));
+            match fs::rename(&m.from, &aside) {
+                Ok(()) => eprintln!("внимание: твой {} (после переноса) — отложил в {}", tilde(&m.from), tilde(&aside)),
+                Err(e) => left.push(format!("{}: {e}", m.from.display())),
+            }
+        }
         if fs::symlink_metadata(&m.from).is_ok() { left.push(format!("{} — на старом месте что-то есть, оставил в {}", tilde(&m.from), m.to.display())); continue; }
         if let Err(e) = fs::rename(&m.to, &m.from) { left.push(format!("{}: {e}", m.to.display())); }
     }
@@ -618,6 +677,178 @@ fn revert(p: &str, man: &Value, give_back: bool) -> Result<(), String> {
     let _ = fs::rename(manifest(p), manifest(p).with_extension(format!("undone-{}.json", crate::util::now())));
     for l in &left { eprintln!("внимание: {l}"); }
     if left.is_empty() { Ok(()) } else { Err(format!("вернул не всё ({} шт.) — см. выше", left.len())) }
+}
+
+// ---------- до переноса: закрепление агента в его доме ----------
+
+/// Что в доме ag-<п> уже может запускаться само (аудит: до переноса агенты = владелец, sudo -u ag-* без пароля):
+/// crontab, свои юниты systemd --user и автозапуск, ключи ssh, правленые .bashrc/.profile, живые процессы (кроме
+/// systemd и служб из /usr, /etc — pipewire и т.п. — и Docker). Файлы смотрим от имени агента (по его ссылкам
+/// владелец не ходит); не прочиталось — тоже находка. home — его дом (в проверках — NEST_MIGRATE_ROOT).
+fn persistence(p: &str, home: &Path) -> Vec<String> {
+    let user = format!("ag-{p}");
+    let Some(u) = crate::iso::user(&user) else { return vec![] }; // нет пользователя — это blocker плана
+    const SCRIPT: &str = r#"h=$1; cd / || exit 1
+if l=$(crontab -l 2>/dev/null) && printf '%s\n' "$l" | grep -qv '^[[:space:]]*\(#\|$\)'; then echo "crontab: есть задачи (crontab -l)"; fi
+for d in .config/systemd/user .local/share/systemd/user .config/autostart .config/environment.d; do
+  [ -e "$h/$d" ] || [ -L "$h/$d" ] || continue
+  find "$h/$d" -mindepth 1 ! -type d 2>&1 | sed "s|^$h/||" | head -20
+done
+for f in .ssh/authorized_keys .ssh/authorized_keys2 .ssh/rc .ssh/environment .pam_environment .xprofile .xsessionrc .forward; do
+  if [ -e "$h/$f" ] || [ -L "$h/$f" ]; then echo "$f"; fi
+done
+for f in .bashrc .profile .bash_profile .bash_login .bash_logout; do
+  [ -e "$h/$f" ] || [ -L "$h/$f" ] || continue
+  [ ! -L "$h/$f" ] && [ -f "/etc/skel/$f" ] && cmp -s "$h/$f" "/etc/skel/$f" || echo "$f — не как в /etc/skel"
+done
+XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user show '*' -p Id -p FragmentPath -p Transient -p ActiveState 2>/dev/null | sed 's/^/unit /'
+"#;
+    let rt = format!("XDG_RUNTIME_DIR=/run/user/{}", u.uid);
+    let o = Command::new("sudo").args(["-n", "-u", &user, "-H", "--", "env", &rt, "sh", "-c", SCRIPT, "sh"]).arg(home)
+        .stdin(Stdio::null()).output();
+    let Ok(o) = o else { return vec![format!("не проверить от имени {user} (sudo -n)")] };
+    if !o.status.success() { return vec![format!("не проверить от имени {user}: {}", String::from_utf8_lossy(&o.stderr).trim())]; }
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    let mut out: Vec<String> = text.lines().filter(|l| !l.starts_with("unit ") && !l.trim().is_empty()).map(|l| l.trim().to_string()).collect();
+    // юниты менеджера агента: блоки «unit Id=…» до пустой строки
+    let mut units: Vec<(String, String, bool, String)> = Vec::new(); // id, fragment, transient, state
+    for l in text.lines().filter_map(|l| l.strip_prefix("unit ")) {
+        let (k, v) = l.split_once('=').unwrap_or((l, ""));
+        match k {
+            "Id" => units.push((v.into(), String::new(), false, String::new())),
+            "FragmentPath" => if let Some(x) = units.last_mut() { x.1 = v.into() },
+            "Transient" => if let Some(x) = units.last_mut() { x.2 = v == "yes" },
+            "ActiveState" => if let Some(x) = units.last_mut() { x.3 = v.into() },
+            _ => {}
+        }
+    }
+    let system = |id: &str| id == "init.scope" || id.starts_with("docker")
+        || units.iter().any(|(i, f, t, _)| i == id && !t && (f.starts_with("/usr/") || f.starts_with("/etc/")));
+    for (id, f, t, st) in &units {
+        if matches!(st.as_str(), "active" | "activating" | "reloading") && !system(id) && (*t || f.starts_with("/home/")) {
+            out.push(format!("юнит {id} ({})", if *t { "временный".to_string() } else { f.clone() }));
+        }
+    }
+    // процессы агента
+    use std::os::unix::fs::MetadataExt;
+    for e in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|x| x.parse::<u32>().ok()) else { continue };
+        if e.metadata().map(|m| m.uid()).ok() != Some(u.uid) { continue; }
+        let comm = fs::read_to_string(e.path().join("comm")).unwrap_or_default().trim().to_string();
+        let cg = fs::read_to_string(e.path().join("cgroup")).unwrap_or_default();
+        let unit = cg.trim().rsplit('/').next().unwrap_or("").to_string();
+        let mine = cg.contains(&format!("/user@{}.service/", u.uid));
+        if comm == "systemd" || comm == "(sd-pam)" || (mine && system(&unit)) { continue; }
+        out.push(format!("процесс {pid} {comm} ({})", if mine { unit } else { format!("вне его systemd --user: {}", cg.trim()) }));
+    }
+    out
+}
+
+// ---------- --undo: карантин ----------
+
+/// Что из возвращаемого (это писали агенты) исполнится от владельца: хуки/строка статуса/apiKeyHelper/env в
+/// настройках Claude, MCP (.mcp.json, .claude.json), хуки и notify/MCP Codex, git-хуки и команды в .git/config,
+/// .nest/setup (его выполняет nest new --wt), задачи ботов, плагины. Читает владелец (он в группе ag-*), по
+/// ссылкам не ходит; пути — как после возврата.
+fn runnable(moves: &[Move]) -> Vec<String> {
+    let back = pairs(moves, true);
+    let mut out = Vec::new();
+    for m in moves.iter().filter(|m| fs::symlink_metadata(&m.to).is_ok()) {
+        walk(&m.to, 0, &mut |f| {
+            if let Some(w) = risky(f) { out.push(format!("{} — {w}", tilde(&map(&back, f).unwrap_or_else(|| f.to_path_buf())))); }
+        });
+    }
+    out
+}
+
+fn walk(p: &Path, depth: usize, f: &mut dyn FnMut(&Path)) {
+    let Ok(m) = fs::symlink_metadata(p) else { return };
+    if !m.is_dir() { if m.is_file() { f(p); } return; }
+    if depth > 16 { return; }
+    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if ["node_modules", "target", ".venv", "venv", "__pycache__", ".cache"].contains(&name) { return; }
+    if name == ".git" {
+        f(&p.join("config"));
+        for e in fs::read_dir(p.join("hooks")).into_iter().flatten().flatten() { f(&e.path()); }
+        return;
+    }
+    for e in fs::read_dir(p).into_iter().flatten().flatten() { walk(&e.path(), depth + 1, f); }
+}
+
+fn risky(f: &Path) -> Option<String> {
+    let name = f.file_name()?.to_str()?;
+    let parent = f.parent()?.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if fs::symlink_metadata(f).map(|m| !m.is_file()).unwrap_or(true) { return None; }
+    let json = || fs::read_to_string(f).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    let keys = |v: &Value, k: &str| v[k].as_object().map(|o| o.keys().cloned().collect::<Vec<_>>().join(", ")).filter(|s| !s.is_empty());
+    match (parent, name) {
+        (".git", "config") => {
+            let t = fs::read_to_string(f).ok()?;
+            let bad: Vec<&str> = t.lines().map(str::trim).filter(|l| {
+                let k = l.to_ascii_lowercase();
+                ["fsmonitor", "hookspath", "sshcommand", "editor", "pager", "askpass", "gitproxy", "textconv", "command", "clean", "smudge", "process"]
+                    .iter().any(|x| k.starts_with(x) && k[x.len()..].trim_start().starts_with('='))
+                    || k.split_once('=').is_some_and(|(_, v)| v.trim_start().starts_with('!'))
+            }).collect();
+            (!bad.is_empty()).then(|| format!("команды в .git/config: {}", bad.join(" · ")))
+        }
+        ("hooks", n) if f.parent()?.parent()?.ends_with(".git") => (!n.ends_with(".sample")).then(|| "git-хук".into()),
+        ("jobs", n) if n.ends_with(".txt") => Some(format!("задача бота: {}", fs::read_to_string(f).ok()?.lines().next().unwrap_or("").chars().take(80).collect::<String>())),
+        (".nest", "setup") => Some("скрипт подготовки worktree (nest new --wt выполняет его)".into()),
+        (_, "settings.json" | "settings.local.json") => {
+            let v = json()?;
+            let k: Vec<&str> = ["hooks", "statusLine", "apiKeyHelper", "env", "awsAuthRefresh", "awsCredentialExport", "otelHeadersHelper", "enabledPlugins", "enableAllProjectMcpServers"]
+                .into_iter().filter(|k| v.get(*k).is_some()).collect();
+            (!k.is_empty()).then(|| format!("настройки Claude: {}", k.join(", ")))
+        }
+        (_, ".mcp.json") => Some(format!("MCP проекта: {}", keys(&json()?, "mcpServers").unwrap_or_else(|| "—".into()))),
+        (_, ".claude.json") => {
+            let v = json()?;
+            let mut s: Vec<String> = keys(&v, "mcpServers").into_iter().collect();
+            for (dir, x) in v["projects"].as_object().into_iter().flatten() {
+                if let Some(k) = keys(x, "mcpServers") { s.push(format!("{k} (в {dir})")); }
+            }
+            (!s.is_empty()).then(|| format!("MCP Claude: {}", s.join("; ")))
+        }
+        (_, "hooks.json") if parent == ".codex" || f.parent()?.join("config.toml").exists() => Some("хуки Codex".into()),
+        (_, "config.toml") if parent == ".codex" || f.parent()?.join("auth.json").exists() || f.parent()?.join("hooks.json").exists() => {
+            let t = fs::read_to_string(f).ok()?;
+            let k: Vec<&str> = t.lines().map(str::trim).filter(|l| l.starts_with("notify") || l.starts_with("[mcp_servers")).collect();
+            (!k.is_empty()).then(|| format!("Codex: {}", k.join(" · ")))
+        }
+        (_, "installed_plugins.json") => Some(format!("плагины Claude: {}", keys(&json()?, "plugins").unwrap_or_else(|| "—".into()))),
+        _ => None,
+    }
+}
+
+/// После возврата: записи cmd: профиля → claude (своя команда из реестра запустилась бы от владельца), доверие
+/// Claude папкам из возвращённого (его ставил nest — util::trust; Claude спросит заново).
+fn quarantine(p: &str, moves: &[Move]) {
+    for mut w in crate::reg::all().into_iter().filter(|w| w.profile_name() == p) {
+        if matches!(crate::agents::Kind::parse(&w.agent), crate::agents::Kind::Cmd(_)) {
+            println!("«{}»: агент {} → claude (новый разговор)", w.name, w.agent);
+            w.agent = "claude".into();
+            w.session.clear();
+            crate::reg::save(&w);
+        }
+    }
+    let dirs: Vec<&PathBuf> = moves.iter().filter(|m| !m.secret).map(|m| &m.from).collect();
+    let (_, _, jsons) = acc_dirs(moves, true);
+    // только файлы, что уже у владельца (не через ссылку в дом агента)
+    for f in jsons.iter().filter(|f| fs::symlink_metadata(f).is_ok_and(|m| m.is_file()) && !crate::iso::under_agent(f)) {
+        let Ok(t) = fs::read_to_string(f) else { continue };
+        let Ok(mut v) = serde_json::from_str::<Value>(&t) else { continue };
+        let mut n = 0;
+        for (k, x) in v["projects"].as_object_mut().into_iter().flatten() {
+            if dirs.iter().any(|d| Path::new(k).starts_with(d)) && x.as_object_mut().and_then(|o| o.remove("hasTrustDialogAccepted")).is_some() { n += 1; }
+        }
+        if n > 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(f).map(|m| m.permissions().mode() & 0o777).unwrap_or(0o600);
+            let _ = crate::mcpsync::write_atomic(f, &serde_json::to_string_pretty(&v).unwrap_or_default(), mode);
+            println!("доверие Claude снято: {n} папк. в {}", tilde(f));
+        }
+    }
 }
 
 #[cfg(test)]

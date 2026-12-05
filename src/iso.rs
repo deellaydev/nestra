@@ -223,6 +223,9 @@ pub fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
 
 /// Команда панели tmux для агента изолированного профиля (NEST_PROFILE в env): от имени ag-<п>, umask 007,
 /// в папке dir, со своими XDG_RUNTIME_DIR и шиной (linger — свой systemd --user для scope ccs/cxs).
+/// Всё под панелью — в scope менеджера агента (systemd-run --user --scope: тот же pid и pty), а не в
+/// session-N.scope владельца: иначе logind/polkit считали бы процесс агента частью активной сессии владельца
+/// (allow_active: NetworkManager, udisks, выключение). Менеджера нет — панель не запускается (не в сессию владельца).
 /// Профиль не изолирован — None (команда как раньше).
 pub fn wrap(name: &str, dir: &str, cmd: &str, env: &[(String, String)]) -> Result<Option<String>, String> {
     let Some(p) = env.iter().find(|(k, _)| k == "NEST_PROFILE").map(|(_, v)| v.as_str()) else { return Ok(None) };
@@ -235,7 +238,8 @@ pub fn wrap(name: &str, dir: &str, cmd: &str, env: &[(String, String)]) -> Resul
     let vars: Vec<String> = vars.iter().map(|v| sh_quote(v)).collect();
     let inner = format!("umask 007; cd {} || exit 1; {cmd}", sh_quote(dir));
     // экран владельца агенту не нужен (DISPLAY/XAUTHORITY sudo-rs пропускает)
-    Ok(Some(format!("exec sudo -n -u ag-{p} -H -- env -u DISPLAY -u XAUTHORITY {} sh -c {}", vars.join(" "), sh_quote(&inner))))
+    Ok(Some(format!("exec sudo -n -u ag-{p} -H -- env -u DISPLAY -u XAUTHORITY {} systemd-run --user --scope --quiet --collect -- sh -c {}",
+                    vars.join(" "), sh_quote(&inner))))
 }
 
 /// Есть ли изолированные профили.
@@ -430,6 +434,9 @@ pub fn check(c: &Ctx, argv: &[String], env: &[(String, String)], stdin: &str) ->
                     "--on" => return Err("другие машины — только у владельца".into()),
                     "--profile" if val()? != c.prof => return Err(format!("профиль — только «{}»", c.prof)),
                     "--account" => c.own_acc(val()?)?,
+                    // своя команда (Kind::Cmd) — сырая строка в панели мимо ccs/cxs: агентам — только Claude и Codex
+                    "--agent" if !matches!(crate::agents::Kind::parse(val()?), crate::agents::Kind::Claude | crate::agents::Kind::Codex) =>
+                        return Err("агент — только claude или codex".into()),
                     "--agent" | "--profile" => {}
                     "--" => { out.extend(rest[i..].iter().map(|s| s.to_string())); break; }
                     d => { out.push(c.inside(d)?); dir = true; i += 1; continue; }
@@ -691,7 +698,8 @@ mod tests {
                     &["hook"], &["hook", "claude"], &["hook", "codex"], &["hook", "claude", "--account", "claude"],
                     &["statusline"], &["new", "his"], &["new", "w", "--profile", "deellay"], &["new", "w", "--account", "claude"],
                     &["new", "w", "/home/deellay/projects"], &["new", "w", "../../../deellay"], &["new", "w", "--on", "pc"],
-                    &["new", "w", "/home/ag-neorbia-x"], &["gc", "--profile", "deellay"], &["gc", "--only", "his"], &["last", "../x"]] {
+                    &["new", "w", "/home/ag-neorbia-x"], &["gc", "--profile", "deellay"], &["gc", "--only", "his"], &["last", "../x"],
+                    &["new", "w", "--agent", "sh -c 'nmcli'"], &["new", "w", "--agent", "cmd:bash"], &["new", "w", "--agent"]] {
             let r = run(bad, &[]);
             assert!(r.is_err(), "{bad:?}: {r:?}");
         }
@@ -709,6 +717,8 @@ mod tests {
         assert_eq!(e, vec![("NEST_WS".into(), "mybot".into()), ("NEST_PROFILE".into(), "neorbia".into()),
                            ("NEST_FORCE_PROFILE".into(), "neorbia".into())]);
         assert_eq!(run(&["new", "w", "~/p"], &[]).unwrap().0[2], "/home/ag-neorbia/p");
+        assert_eq!(run(&["new", "w", "--agent", "codex"], &[]).unwrap().0, v(&["new", "w", "--agent", "codex"]));
+        assert!(run(&["new", "w", "--agent", "claude"], &[]).is_ok());
         assert_eq!(run(&["gc"], &[]).unwrap().0, v(&["gc", "--profile", "neorbia"]));
         assert_eq!(run(&["gc", "--profile", "neorbia", "-n"], &[]).unwrap().0, v(&["gc", "--profile", "neorbia", "-n"]));
     }

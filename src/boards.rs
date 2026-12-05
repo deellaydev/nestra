@@ -12,10 +12,12 @@
 // нет, в памяти ничего. Открытая страница опрашивает /api/poll раз в 2 с (спрятанная — реже) и тем держит
 // сервер живым.
 //
-// Безопасность: только 127.0.0.1; Host — 127.0.0.1:<порт> или localhost:<порт>; вход — токен
-// ($XDG_RUNTIME_DIR/nest-boards/token, 600, новый после перезагрузки): `nest board` открывает
-// /o/<профиль>?t=<токен>, сервер ставит cookie (HttpOnly, SameSite=Strict) и уводит на /board/ — токена
-// больше нет ни в адресе, ни в WM_CLASS окна. Все остальные запросы — только с этой cookie; API — ещё и с
+// Безопасность: только 127.0.0.1 и только владелец (uid собеседника — по /proc/net/tcp; агенты ag-* — отказ);
+// Host — 127.0.0.1:<порт> или localhost:<порт>; вход — одноразовый код профиля ($XDG_RUNTIME_DIR/nest-boards/
+// code-<профиль>, 600, живёт 120 с): `nest board` кладёт его и открывает /o/<профиль> (в argv Chrome секретов нет —
+// argv всех процессов виден в /proc), сервер забирает код и ставит cookie профиля nest_board_<порт>_<профиль>
+// (секрет sess-<профиль>, 600, до перезагрузки; HttpOnly, SameSite=Strict). API — только профилю, в который
+// выдан вход (и «→ агенту» — только его пространствам). Все остальные запросы — только с cookie; API — ещё и с
 // заголовком X-Nest (простой запрос с чужой страницы его не пошлёт), запись — только с Origin = наш адрес.
 // CORS-заголовков нет. Имя доски — без «/», «\», управляющих символов и ведущей точки; файлы-ссылки не
 // читаем и не пишем: всё — только внутри папки досок профиля.
@@ -163,29 +165,77 @@ extern "C" {
     fn getpid() -> i32;
 }
 
-/// Токен входа: 32 случайных байта hex, файл 600 в $XDG_RUNTIME_DIR (tmpfs: после перезагрузки — новый).
-pub fn token() -> Result<String, String> {
+/// 32 случайных байта hex.
+fn random_hex() -> Result<String, String> {
+    let mut b = [0u8; 32];
+    fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).map_err(|e| e.to_string())?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+fn rt_dir() -> Result<PathBuf, String> {
     let d = runtime();
     fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
     let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o700));
-    let p = d.join("token");
+    Ok(d)
+}
+
+const GRANT_TTL: u64 = 120;
+
+/// Одноразовый код входа в доски профиля: `nest board` кладёт его файлом 600 ($XDG_RUNTIME_DIR/nest-boards, 700) —
+/// не в argv/окружение Chrome (их видно в /proc всем). Сервер забирает его при первом /o/<профиль> (rename: второй
+/// раз не взять) и ставит cookie этого профиля; не забрали за GRANT_TTL секунд — гаснет.
+fn grant(prof: &str) -> Result<(), String> {
+    let p = rt_dir()?.join(format!("code-{prof}"));
+    let tmp = p.with_file_name(format!(".code-{prof}-{}", std::process::id()));
+    fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)
+        .and_then(|mut f| f.write_all(format!("{} {}", util::now(), random_hex().unwrap_or_default()).as_bytes()))
+        .and_then(|_| fs::rename(&tmp, &p)).map_err(|e| format!("{}: {e}", p.display()))
+}
+
+/// Забрать код входа профиля (только свежий); после этого его нет.
+fn take_grant(prof: &str) -> bool {
+    let Ok(d) = rt_dir() else { return false };
+    let mine = d.join(format!(".taken-{prof}-{}-{:?}", std::process::id(), std::thread::current().id()));
+    if fs::rename(d.join(format!("code-{prof}")), &mine).is_err() { return false; }
+    let t = fs::read_to_string(&mine).unwrap_or_default();
+    let _ = fs::remove_file(&mine);
+    let at: u64 = t.split_whitespace().next().and_then(|x| x.parse().ok()).unwrap_or(0);
+    util::now().saturating_sub(at) <= GRANT_TTL
+}
+
+/// Секрет сессии профиля (значение cookie): файл 600, до перезагрузки (tmpfs) — переживает выход сервера по простою.
+fn session(prof: &str) -> Result<String, String> {
+    let d = rt_dir()?;
+    let p = d.join(format!("sess-{prof}"));
     if let Ok(t) = fs::read_to_string(&p) {
         let t = t.trim();
         if t.len() == 64 { return Ok(t.to_string()); }
     }
-    let mut b = [0u8; 32];
-    fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).map_err(|e| e.to_string())?;
-    let t: String = b.iter().map(|x| format!("{x:02x}")).collect();
-    let tmp = d.join(format!(".token-{}", std::process::id()));
+    let t = random_hex()?;
+    let tmp = d.join(format!(".sess-{prof}-{}", std::process::id()));
     fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)
         .and_then(|mut f| f.write_all(t.as_bytes())).map_err(|e| e.to_string())?;
-    // кто-то успел раньше — берём его токен
+    // кто-то успел раньше — берём его
     if fs::hard_link(&tmp, &p).is_err() {
         let _ = fs::remove_file(&tmp);
         return fs::read_to_string(&p).map(|s| s.trim().to_string()).map_err(|e| e.to_string());
     }
     let _ = fs::remove_file(&tmp);
     Ok(t)
+}
+
+/// uid собеседника по TCP на 127.0.0.1 — из /proc/net/tcp (строка его сокета: local = его адрес, rem = наш).
+/// Сервер слушает только loopback; агенты (ag-*) — другие uid: им отказ ещё до разбора запроса.
+fn peer_uid(s: &TcpStream) -> Option<u32> {
+    let hex = |a: SocketAddr| match a {
+        SocketAddr::V4(v) => Some(format!("{:08X}:{:04X}", u32::from_ne_bytes(v.ip().octets()), v.port())),
+        SocketAddr::V6(_) => None,
+    };
+    let (peer, me) = (hex(s.peer_addr().ok()?)?, hex(s.local_addr().ok()?)?);
+    fs::read_to_string("/proc/net/tcp").ok()?.lines().skip(1).find_map(|l| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        (f.len() > 7 && f[1] == peer && f[2] == me).then(|| f[7].parse().ok()).flatten()
+    })
 }
 
 fn enc(s: &str) -> String {
@@ -273,11 +323,11 @@ pub fn open(prof: &str, name: &str) -> Result<(), String> {
         let _ = std::process::Command::new("i3-msg").args(["-q", &format!("[con_id={id}] focus")]).status();
         return Ok(());
     }
-    let t = token()?;
-    let mut url = format!("http://127.0.0.1:{}/o/{prof}?t={t}", port());
-    if !name.is_empty() { url.push_str(&format!("&b={}", enc(name))); }
+    grant(prof)?;
+    let mut url = format!("http://127.0.0.1:{}/o/{prof}", port());
+    if !name.is_empty() { url.push_str(&format!("?b={}", enc(name))); }
     let browser = std::env::var("NEST_BOARDS_BROWSER").unwrap_or_else(|_| "google-chrome-stable".into());
-    // адрес с токеном — только в argv Chrome (тот же пользователь); дальше его заменяет cookie
+    // в адресе секретов нет (argv виден всем в /proc): код входа — файлом, его заберёт сервер
     std::process::Command::new("setsid").arg("-f").arg(&browser).arg(format!("--app={url}"))
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
         .status().map_err(|e| format!("{browser}: {e}"))?;
@@ -369,10 +419,6 @@ struct Req {
 impl Req {
     fn q(&self, k: &str) -> &str { self.query.get(k).map(String::as_str).unwrap_or("") }
     fn h(&self, k: &str) -> &str { self.headers.get(k).map(String::as_str).unwrap_or("") }
-    fn cookie(&self, name: &str) -> Option<String> {
-        self.h("cookie").split(';').filter_map(|c| c.trim().split_once('='))
-            .find(|(k, _)| *k == name).map(|(_, v)| v.to_string())
-    }
 }
 
 struct Resp { code: u16, ctype: &'static str, headers: Vec<(String, String)>, body: Vec<u8> }
@@ -446,7 +492,8 @@ fn ct_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn cookie_name() -> String { format!("nest_board_{}", port()) }
+/// Cookie входа профиля: nest_board_<порт>_<профиль> (cookie_name("") — общее начало).
+fn cookie_name(prof: &str) -> String { format!("nest_board_{}_{prof}", port()) }
 
 fn web_dir() -> PathBuf {
     if let Ok(d) = std::env::var("NEST_BOARDS_WEB") { return PathBuf::from(d); }
@@ -495,23 +542,33 @@ fn handle(r: &Req, host_ok: &[String]) -> (Resp, bool) {
     let host = r.h("host");
     if !host_ok.iter().any(|h| h == host) { return (err(403, "чужой Host"), true); }
     let origin = format!("http://{host}");
-    let token = match token() { Ok(t) => t, Err(e) => return (err(500, e), true) };
+    let site = r.h("sec-fetch-site");
 
-    // вход: /o/<профиль>?t=…&b=… → cookie и на страницу (токен уходит из адреса)
+    // вход: /o/<профиль>[?b=…] → забрать код входа профиля (его положил nest board), cookie профиля и на страницу
     if let Some(prof) = r.path.strip_prefix("/o/") {
         if r.method != "GET" { return (err(405, "только GET"), true); }
-        if !ct_eq(r.q("t"), &token) { return (err(403, "неверный токен — открой через nest board"), true); }
+        // окно открыл nest board (адрес из командной строки — Sec-Fetch-Site: none), а не ссылка с чужой страницы
+        if !site.is_empty() && site != "none" { return (err(403, "чужой сайт"), true); }
+        if !crate::ws::valid_name(prof) || !profile::exists(prof) { return (err(404, "нет такого профиля"), true); }
+        if !take_grant(prof) { return (err(403, "код входа истёк или уже использован — открой заново: nest board"), true); }
+        let sess = match session(prof) { Ok(t) => t, Err(e) => return (err(500, e), true) };
         let mut loc = format!("/board/?p={}", enc(prof));
         if !r.q("b").is_empty() { loc.push_str(&format!("&b={}", enc(r.q("b")))); }
         let mut x = resp(302, "text/plain; charset=utf-8", "");
         x.headers.push(("Location".into(), loc));
-        x.headers.push(("Set-Cookie".into(), format!("{}={token}; Path=/; HttpOnly; SameSite=Strict", cookie_name())));
+        x.headers.push(("Set-Cookie".into(), format!("{}={sess}; Path=/; HttpOnly; SameSite=Strict", cookie_name(prof))));
         return (x, true);
     }
-    if !r.cookie(&cookie_name()).map(|c| ct_eq(&c, &token)).unwrap_or(false) {
+    // профили, в которые есть вход (у каждого свой cookie и свой секрет)
+    let authed: Vec<String> = r.h("cookie").split(';').filter_map(|c| c.trim().split_once('='))
+        .filter_map(|(k, v)| {
+            let p = k.strip_prefix(&cookie_name(""))?;
+            (crate::ws::valid_name(p) && fs::read_to_string(runtime().join(format!("sess-{p}"))).is_ok_and(|t| ct_eq(t.trim(), v)))
+                .then(|| p.to_string())
+        }).collect();
+    if authed.is_empty() {
         return (resp(403, "text/plain; charset=utf-8", "Нет входа: открой доски командой nest board (Win+O → W)."), true);
     }
-    let site = r.h("sec-fetch-site");
     if !site.is_empty() && site != "same-origin" && site != "none" { return (err(403, "чужой сайт"), true); }
 
     if let Some(rel) = r.path.strip_prefix("/board/") {
@@ -527,6 +584,9 @@ fn handle(r: &Req, host_ok: &[String]) -> (Resp, bool) {
     if r.h("x-nest") != "1" { return (err(403, "нужен заголовок X-Nest"), true); }
     if r.method == "POST" && r.h("origin") != origin { return (err(403, "чужой Origin"), true); }
     let _ = port;
+    // профиль запроса — только тот, в который выдан вход (доска и «→ агенту» — только его пространствам)
+    let prof = if r.q("p").is_empty() { profile::DEFAULT } else { r.q("p") };
+    if !authed.iter().any(|a| a == prof) { return (err(403, format!("нет входа в профиль «{prof}» — открой его доски: nest board --profile {prof}")), true); }
     (api_call(api, r), true)
 }
 
@@ -652,10 +712,12 @@ fn serve(idle: u64) -> i32 {
         let spawned = std::thread::Builder::new().stack_size(256 << 10).spawn(move || {
             let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
             let _ = s.set_write_timeout(Some(Duration::from_secs(30)));
-            match read_req(&mut s) {
+            if peer_uid(&s) != Some(unsafe { getuid() }) {
+                write_resp(&mut s, err(403, "только владелец"), true);
+            } else { match read_req(&mut s) {
                 Ok(r) => { let (x, api) = handle(&r, &hosts); write_resp(&mut s, x, api); }
                 Err(code) => write_resp(&mut s, err(code, "плохой запрос"), true),
-            }
+            } }
             last2.store(start.elapsed().as_secs(), Ordering::Relaxed);
             act.fetch_sub(1, Ordering::Relaxed);
         });
@@ -740,6 +802,15 @@ mod tests {
         for bad in ["", "../x", "a/b", ".hidden", "a..b", "a\\b", " x", "x ", "a\nb", &"я".repeat(81)] {
             assert!(!valid_name(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn peer_is_owner() {
+        // uid собеседника по loopback — из /proc/net/tcp (агенту ag-* сервер по нему отказывает)
+        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let _c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (s, _) = l.accept().unwrap();
+        assert_eq!(peer_uid(&s), Some(unsafe { getuid() }));
     }
 
     #[test]

@@ -66,6 +66,7 @@ pub fn create(name: &str, dir: &str, use_worktree: bool, prompt: &str, kind: &Ki
         if c.trim().is_empty() {
             return Err("своя команда: впиши её в поле «команда»".into());
         }
+        if crate::profile::isolated(profile) { return Err(NO_CMD.into()); }
     }
     // Подготовка worktree: если в репозитории есть исполняемый .nest/setup (поставить зависимости,
     // скопировать .env и т.п.) — выполнить его в новой копии до старта агента, на виду в окне.
@@ -85,6 +86,9 @@ pub fn create(name: &str, dir: &str, use_worktree: bool, prompt: &str, kind: &Ki
                     account: acc.map(|a| a.name).unwrap_or_default(), parent: parent.into(), asked: now(), side_off: false });
     Ok(dir)
 }
+
+/// Своя команда у изолированного профиля: сырая строка в панели агента мимо ccs/cxs (без лимита памяти и scope).
+const NO_CMD: &str = "своя команда — не для изолированного профиля: агенты ag-* — только claude или codex";
 
 /// Поднять спящее пространство: та же папка, тот же разговор (claude --resume <id>).
 /// Если разговор неизвестен (агент так и не ответил) — новый.
@@ -121,6 +125,8 @@ pub fn wake(name: &str) -> Result<(), String> {
         return Err(format!("папки {} больше нет", w.dir));
     }
     let kind = Kind::parse(&w.agent);
+    // запись реестра с cmd: (могла остаться или быть заведена агентом) — у изолированного профиля не запускаем
+    if matches!(kind, Kind::Cmd(_)) && crate::profile::isolated(&w.profile_name()) { return Err(NO_CMD.into()); }
     let acc = w.account();
     if kind.has_hooks() && acc.is_none() {
         return Err(format!("аккаунта «{}» больше нет (nest account list)", w.account_name()));

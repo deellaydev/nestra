@@ -608,16 +608,21 @@ impl Account {
     pub fn config_dir(&self) -> PathBuf {
         match &self.dir {
             Some(d) => d.clone(),
-            None if self.agent == "codex" => home().join(".codex"),
-            None => home().join(".claude"),
+            None if self.agent == "codex" => self.std_home().join(".codex"),
+            None => self.std_home().join(".claude"),
         }
+    }
+    /// Дом стандартного аккаунта (без dir): дом владельца, а после переноса профиля к ag-<п> — дом агента
+    /// (у владельца там тогда свои ~/.claude, ~/.codex — не агентские, ссылок нет: аудит 5 декабря, В3).
+    fn std_home(&self) -> PathBuf {
+        agent_dir(&self.profile).unwrap_or_else(home)
     }
     /// Файл Claude с доверием папкам: ~/.claude.json, а при CLAUDE_CONFIG_DIR — внутри неё
     /// (проверено на claude 2.1.332).
     pub fn claude_json(&self) -> PathBuf {
         match &self.dir {
             Some(d) => d.join(".claude.json"),
-            None => home().join(".claude.json"),
+            None => self.std_home().join(".claude.json"),
         }
     }
     /// Переменные, которые направляют агента в папку аккаунта (стандартному — никаких).
@@ -723,7 +728,7 @@ const CODEX_SHARED: [&str; 2] = ["sessions", "archived_sessions"];
 /// Общая папка истории профиля для агента.
 pub fn history_base(profile: &str, agent: &str) -> PathBuf {
     if let Some(a) = agent_dir(profile) {
-        // изолирован: у агента (у deellay ~/.claude — ссылка в его дом: ссылки аккаунтов — на настоящий путь)
+        // изолирован: у агента (у deellay — его ~/.claude, ~/.codex)
         return match (profile == DEFAULT, agent == "codex") {
             (true, true) => a.join(".codex"),
             (true, false) => a.join(".claude"),
