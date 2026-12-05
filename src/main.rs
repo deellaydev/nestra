@@ -799,6 +799,7 @@ fn profile_set(name: &str, rest: &[&str], create: bool) -> i32 {
             if create {
                 println!("Docker профиля: DOCKER_HOST=unix://{} (свой rootless dockerd, поднимется при первой команде)", docker::sock(name).display());
             }
+            if create { profile::ensure_agent_user(name); }
             if create && profile::accounts().iter().all(|a| a.profile != name) {
                 println!("аккаунта у него пока нет: nest account add {name}-claude --profile {name}");
             }

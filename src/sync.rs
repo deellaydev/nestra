@@ -563,6 +563,9 @@ fn clone(p: &str, url: &str) -> Result<Vec<String>, String> {
             }
         }
     }
+    if !crate::profile::agent_user_exists(p) {
+        out.push(format!("пользователь агентов ag-{p}: {}", crate::profile::agent_user_cmd(p)));
+    }
     out.push("дальше: nest setup (хуки, скиллы, MCP), вход в аккаунты — nest account login <имя>; секреты MCP — nest mcp secret".into());
     Ok(out)
 }

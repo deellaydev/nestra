@@ -1021,8 +1021,11 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                     if p.bots.is_empty() { p.bots = format!("~/profiles/{}/bots", p.name); }
                     match crate::profile::store(&p, pf.create) {
                         Ok(warn) => {
-                            let done = if pf.create { format!("профиль «{}» создан — a: добавить аккаунт", p.name) }
-                                       else { format!("профиль «{}» сохранён", p.name) };
+                            let done = if !pf.create { format!("профиль «{}» сохранён", p.name) }
+                                       // пароля sudo в TUI не спросить — подсказка с командой
+                                       else if !crate::profile::agent_user_exists(&p.name) {
+                                           format!("профиль «{}» создан — пользователь агентов: {} · a: добавить аккаунт", p.name, crate::profile::agent_user_cmd(&p.name))
+                                       } else { format!("профиль «{}» создан — a: добавить аккаунт", p.name) };
                             app.status = std::iter::once(done).chain(warn.into_iter().map(|w| format!("внимание: {w}"))).collect::<Vec<_>>().join(" · ");
                             app.profiles = crate::profile::all();
                             let sel = app.profiles.iter().position(|x| x.name == p.name).unwrap_or(0);

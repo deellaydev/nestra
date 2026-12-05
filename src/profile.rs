@@ -206,6 +206,28 @@ pub fn store(p: &Profile, create: bool) -> Result<Vec<String>, String> {
     Ok(warn)
 }
 
+/// Пользователь Linux агентов профиля — ag-<имя> (изоляция, этап 1: только создаётся, агенты пока под владельцем).
+/// Создаёт root: `sudo delyos-agent-user add <имя>` (install.sh — для всех профилей).
+pub fn agent_user_cmd(name: &str) -> String {
+    format!("sudo delyos-agent-user add {name}")
+}
+
+pub fn agent_user_exists(name: &str) -> bool {
+    let pre = format!("ag-{name}:");
+    fs::read_to_string("/etc/passwd").is_ok_and(|t| t.lines().any(|l| l.starts_with(&pre)))
+}
+
+/// После создания профиля: нет ag-<имя> — спросить пароль sudo (только в терминале). Не вышло — команда для владельца.
+pub fn ensure_agent_user(name: &str) {
+    use std::io::IsTerminal;
+    if agent_user_exists(name) { return; }
+    let ok = std::io::stdin().is_terminal() && {
+        println!("пользователь агентов ag-{name}: {} (пароль sudo)", agent_user_cmd(name));
+        std::process::Command::new("sudo").args(["delyos-agent-user", "add", name]).status().is_ok_and(|s| s.success())
+    };
+    if !ok { println!("пользователя агентов ag-{name} нет — создай: {}", agent_user_cmd(name)); }
+}
+
 /// Удалить профиль — только пустой (без пространств и ботов), deellay — никогда.
 /// Убираются файлы профиля в ~/.local/share/nest/profiles, его includeIf и описания его аккаунтов;
 /// папки проектов, ботов и аккаунтов (с входом) остаются на диске — `nest account add` с тем же
