@@ -91,7 +91,23 @@ fn home_of(p: &str) -> Option<PathBuf> {
 /// Пользователь ag-*, в чьём доме лежит путь — по написанию или по-настоящему (ссылка из дома владельца туда).
 fn agent_of(path: &Path) -> Option<String> {
     let of = |p: &Path| p.to_str()?.strip_prefix("/home/ag-")?.split('/').next().map(String::from);
-    of(path).or_else(|| of(&real(path)))
+    // по родителю (сам файл может быть ссылкой агента наружу — писать по нему от владельца нельзя) и по-настоящему
+    of(path).or_else(|| of(&real_parent(path))).or_else(|| of(&real(path)))
+}
+
+/// Путь для команды от имени агента: в его доме — без раскрытия последней ссылки (её он и трогает), а путь
+/// из дома владельца (ссылка ~/.claude.json → дом агента) — настоящий: через дом владельца агент не пройдёт.
+fn agent_path(p: &Path) -> PathBuf {
+    let rp = real_parent(p);
+    if rp.starts_with("/home") && rp.to_string_lossy().starts_with("/home/ag-") { rp } else { real(p) }
+}
+
+/// Ссылки раскрыты у папок пути, но не у самого файла (сама ссылка — объект, с которым работаем).
+pub fn real_parent(p: &Path) -> PathBuf {
+    match (p.parent(), p.file_name()) {
+        (Some(d), Some(n)) if !d.as_os_str().is_empty() => real(d).join(n),
+        _ => real(p),
+    }
 }
 
 /// Путь лежит в доме какого-то агента ag-* (его файлы — его правда: ссылкой он покажет куда угодно).
@@ -147,40 +163,62 @@ fn as_agent(p: Option<String>, prog: &str, env: &[(String, String)]) -> Command 
     c
 }
 
-fn status(mut c: Command) -> std::io::Result<()> {
-    let o = c.stdin(Stdio::null()).output()?;
-    if o.status.success() { Ok(()) } else { Err(std::io::Error::other(String::from_utf8_lossy(&o.stderr).trim().to_string())) }
+
+/// sh -c script с аргументами: в доме изолированного агента — от его имени (пути — настоящие: через ссылку из
+/// дома владельца агент не пройдёт), иначе — от владельца. stdin — data.
+pub fn sh(at: &Path, script: &str, args: &[&Path], data: Option<&[u8]>) -> std::io::Result<Vec<u8>> {
+    let agent = owner_of(at).is_some();
+    let mut c = if agent { command(at, "sh", &[]) } else { Command::new("sh") };
+    c.args(["-c", script, "sh"]).args(args.iter().map(|p| if agent { agent_path(p) } else { p.to_path_buf() }));
+    c.stdin(if data.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut ch = c.spawn()?;
+    if let (Some(d), Some(mut i)) = (data, ch.stdin.take()) { i.write_all(d)?; }
+    let o = ch.wait_with_output()?;
+    if o.status.success() { return Ok(o.stdout); }
+    let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+    let kind = if err.contains("No such file") { std::io::ErrorKind::NotFound } else { std::io::ErrorKind::Other };
+    Err(std::io::Error::new(kind, err))
 }
 
 /// create_dir_all; в доме изолированного агента — от его имени.
 pub fn mkdir(d: &Path) -> std::io::Result<()> {
     if owner_of(d).is_none() { return std::fs::create_dir_all(d); }
-    let mut c = command(d, "mkdir", &[]);
-    c.arg("-p").arg(d);
-    status(c)
+    sh(d, "mkdir -p -- \"$1\"", &[d], None).map(|_| ())
 }
 
 /// Дописать в конец; в доме изолированного агента — от его имени (ссылкой на чужой файл не дописать).
 pub fn append(f: &Path, data: &str) -> std::io::Result<()> {
     if owner_of(f).is_none() {
-        use std::io::Write;
         return std::fs::OpenOptions::new().create(true).append(true).open(f)?.write_all(data.as_bytes());
     }
-    let mut c = command(f, "sh", &[]);
-    let mut ch = c.args(["-c", "cat >> \"$1\"", "sh"]).arg(f).stdin(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-    ch.stdin.take().unwrap().write_all(data.as_bytes())?;
-    let o = ch.wait_with_output()?;
-    if o.status.success() { Ok(()) } else { Err(std::io::Error::other(String::from_utf8_lossy(&o.stderr).trim().to_string())) }
+    sh(f, "cat >> \"$1\"", &[f], Some(data.as_bytes())).map(|_| ())
 }
 
-/// fs::write; в доме изолированного агента — от его имени (файл его, группа ag-*, 660).
+/// fs::write; в доме изолированного агента — от его имени (файл его, группа ag-*, 660), через временный
+/// файл рядом: Claude читает .claude.json и settings.json в любой момент.
 pub fn write(f: &Path, data: impl AsRef<[u8]>) -> std::io::Result<()> {
     if owner_of(f).is_none() { return std::fs::write(f, data); }
-    let mut c = command(f, "sh", &[]);
-    let mut ch = c.args(["-c", "cat > \"$1\"", "sh"]).arg(f).stdin(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-    ch.stdin.take().unwrap().write_all(data.as_ref())?;
-    let o = ch.wait_with_output()?;
-    if o.status.success() { Ok(()) } else { Err(std::io::Error::other(String::from_utf8_lossy(&o.stderr).trim().to_string())) }
+    sh(f, "cat > \"$1.nest-tmp\" && mv -f -- \"$1.nest-tmp\" \"$1\"", &[f], Some(data.as_ref())).map(|_| ())
+}
+
+/// fs::read_to_string; в доме изолированного агента — от его имени: ссылкой на файл владельца агент не
+/// получит его текст обратно (nest дописал бы его в файл агента — правила, настройки).
+pub fn read(f: &Path) -> std::io::Result<String> {
+    if owner_of(f).is_none() { return std::fs::read_to_string(f); }
+    String::from_utf8(sh(f, "exec cat -- \"$1\"", &[f], None)?).map_err(std::io::Error::other)
+}
+
+/// Удалить файл или ссылку; в доме изолированного агента — от его имени.
+pub fn remove(f: &Path) -> std::io::Result<()> {
+    if owner_of(f).is_none() { return std::fs::remove_file(f); }
+    sh(f, "[ -e \"$1\" ] || [ -L \"$1\" ] || { echo \"$1: No such file\" >&2; exit 1; }; exec rm -f -- \"$1\"", &[f], None).map(|_| ())
+}
+
+/// Ссылка link → target; в доме изолированного агента — от его имени (цель — как есть, текстом).
+pub fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    if owner_of(link).is_none() { return std::os::unix::fs::symlink(target, link); }
+    let script = format!("exec ln -s -- {} \"$1\"", sh_quote(&target.to_string_lossy()));
+    sh(link, &script, &[link], None).map(|_| ())
 }
 
 /// Команда панели tmux для агента изолированного профиля (NEST_PROFILE в env): от имени ag-<п>, umask 007,

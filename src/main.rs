@@ -28,6 +28,7 @@ mod iso;
 mod limits;
 mod mcp;
 mod mcpsync;
+mod migrate;
 mod nav;
 mod gitinfo;
 mod history;
@@ -102,6 +103,7 @@ fn main() {
         ["settings", rest @ ..] => settings::cli(rest),
         ["docker", rest @ ..] => docker::cli(rest),
         ["gc", rest @ ..] => gc::cli(rest),
+        ["migrate", rest @ ..] => migrate::cli(rest),
         ["autosleep", rest @ ..] => autosleep::cli(rest),
         ["config", rest @ ..] => autosleep::config_cli(rest),
         ["board", rest @ ..] | ["boards", rest @ ..] => boards::cli(rest),
@@ -689,7 +691,7 @@ fn setup_account(acc: &profile::Account, remove: bool) -> i32 {
 /// (5 часов / неделя). Свою строку статуса владельца не трогаем — ставим, только если её нет
 /// или она уже наша (тогда обновляем путь); `--remove` убирает только нашу.
 fn claude_statusline(path: &std::path::Path, command: &str, remove: bool) {
-    let Ok(text) = std::fs::read_to_string(path) else { return };
+    let Ok(text) = iso::read(path) else { return };
     let Ok(mut v) = serde_json::from_str::<Value>(&text) else { return };
     let ours = v["statusLine"]["command"].as_str().map(|c| c.contains("nest statusline")).unwrap_or(false);
     let free = v.get("statusLine").map(Value::is_null).unwrap_or(true);
@@ -701,7 +703,7 @@ fn claude_statusline(path: &std::path::Path, command: &str, remove: bool) {
         println!("у Claude ({}) уже своя строка статуса — лимиты этого аккаунта на дашборде не появятся (её не трогаю)", path.display());
         return;
     }
-    let _ = std::fs::write(path, serde_json::to_string_pretty(&v).unwrap() + "\n");
+    let _ = iso::write(path, serde_json::to_string_pretty(&v).unwrap() + "\n");
 }
 
 // ---------- профили и аккаунты ----------
@@ -742,8 +744,8 @@ fn profile_glab(name: &str, rest: &[&str]) -> i32 {
     };
     let env = profile::env(name, None);
     println!("вход glab профиля «{name}» на {host}: {}", util::expand(&profile::glab_dir(name).to_string_lossy()).display());
-    match std::process::Command::new("glab").args(["auth", "login", "--hostname", &host])
-        .envs(env.iter().map(|(k, v)| (k, v))).status() {
+    // изолирован — токен у агента: вход от его имени
+    match iso::command_of(name, "glab", &env).args(["auth", "login", "--hostname", &host]).status() {
         Ok(s) if s.success() => 0,
         Ok(_) => 1,
         Err(e) => { eprintln!("nest: glab: {e} (не установлен? он в packages.txt — sudo install.sh)"); 1 }
@@ -913,9 +915,9 @@ fn account_login(name: &str, device: bool) -> i32 {
     } else {
         println!("вход: Claude в папке аккаунта «{name}» (спросит тему и предложит войти; если нет — /login); потом /exit");
     }
-    let st = std::process::Command::new(bin).args(args)
+    // вход — в папке аккаунта; у изолированного профиля — от имени агента (файл входа его)
+    let st = iso::command(&acc.config_dir(), bin, &acc.env()).args(args)
         .current_dir(util::expand(&profile::get(&acc.profile).projects))
-        .envs(acc.env())
         .status();
     match st {
         Ok(s) if s.success() => 0,
@@ -928,14 +930,15 @@ fn account_login(name: &str, device: bool) -> i32 {
 /// {"hooks": {"Событие": [{"hooks": [{"type": "command", "command": …}]}]}}).
 /// Наши записи узнаём по «nest hook» в команде; повторный запуск заменяет их, чужие не трогает.
 fn setup_file(path: &std::path::Path, events: &[&str], command: &str, timeout: u32, remove: bool) -> i32 {
-    let text = std::fs::read_to_string(path).unwrap_or_else(|_| "{}".into());
+    // папка аккаунта в доме агента — читаем и пишем от его имени (iso)
+    let text = iso::read(path).unwrap_or_else(|_| "{}".into());
     let mut v: Value = match serde_json::from_str(&text) {
         Ok(v) => v,
         Err(e) => { eprintln!("nest: {} не разобрать ({e}) — ничего не меняю", path.display()); return 1; }
     };
     let backup = path.with_extension("json.nest-bak");
     if path.exists() && !backup.exists() {
-        let _ = std::fs::write(&backup, &text);
+        let _ = iso::write(&backup, &text);
     }
     let ours = |g: &Value| g["hooks"].as_array().map(|hs| hs.iter().any(|h| {
         h["command"].as_str().map(|c| c.contains("nest hook")).unwrap_or(false)
@@ -958,8 +961,8 @@ fn setup_file(path: &std::path::Path, events: &[&str], command: &str, timeout: u
     if v["hooks"].as_object().map(|h| h.is_empty()).unwrap_or(false) {
         if let Some(o) = v.as_object_mut() { o.remove("hooks"); }
     }
-    let _ = std::fs::create_dir_all(path.parent().unwrap());
-    match std::fs::write(path, serde_json::to_string_pretty(&v).unwrap() + "\n") {
+    let _ = iso::mkdir(path.parent().unwrap());
+    match iso::write(path, serde_json::to_string_pretty(&v).unwrap() + "\n") {
         Ok(()) => {
             println!("{} хуки nest: {}", if remove { "убраны" } else { "подключены" }, path.display());
             0

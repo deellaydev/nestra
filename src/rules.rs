@@ -141,7 +141,7 @@ pub fn sync(acc: &Account, remove: bool) -> Result<bool, String> {
         return Ok(false);
     }
     let f = target(acc);
-    let old = fs::read_to_string(&f).ok();
+    let old = crate::iso::read(&f).ok(); // в доме агента — от его имени (iso), как и запись
     let rest = strip(old.as_deref().unwrap_or(""));
     let body = if remove { String::new() } else { assemble(&acc.profile) };
     let new = if body.is_empty() { rest } else { block(acc, &body) + &rest };
@@ -150,7 +150,11 @@ pub fn sync(acc: &Account, remove: bool) -> Result<bool, String> {
     }
     if new.trim().is_empty() {
         // в файле был только наш блок
-        let _ = fs::remove_file(&f);
+        let _ = crate::iso::remove(&f);
+        return Ok(true);
+    }
+    if crate::iso::owner_of(&f).is_some() {
+        crate::iso::write(&f, &new).map_err(|e| format!("{}: {e}", f.display()))?;
         return Ok(true);
     }
     let tmp = f.with_extension("md.nest-tmp");
