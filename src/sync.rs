@@ -42,17 +42,32 @@ fn remote(p: &str) -> String {
 
 // ---------- git ----------
 
-/// git в клоне: git профиля (ssh-ключ, hooksPath с проверкой remotes), без вопросов в терминал.
-/// net — сетевая команда: под timeout, чтобы без сети не висеть.
-fn git_cmd(p: &str, dir: &Path, net: bool) -> Command {
-    let mut c = if net { let mut c = Command::new("timeout"); c.args(["90", "git"]); c } else { Command::new("git") };
-    c.arg("-C").arg(dir)
-        .args(["-c", &format!("user.name={}", machine()), "-c", "user.email=nest@localhost", "-c", "core.quotePath=false"])
-        // коммиты — с подписью ключа этой машины; проверка пришедших — по локальному списку доверенных (С3)
+/// git в клоне владельца — всегда своя фиксированная конфигурация (аудит 2, В1): пустое окружение, без системной и
+/// глобальной конфигурации (у изолированного профиля gitconfig лежит в доме агента — git владельца его не читает),
+/// без хуков и fsmonitor, пришедшие объекты — со строгой проверкой (fsck). Клон и его .git/config — владельца.
+fn git_cmd(_p: &str, dir: &Path, _net: bool) -> Command {
+    let mut c = Command::new("git");
+    c.env_clear().envs([("PATH", "/usr/bin:/bin"), ("HOME", "/nonexistent"), ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                        ("GIT_NO_REPLACE_OBJECTS", "1"), ("GIT_TERMINAL_PROMPT", "0")]);
+    c.arg("-C").arg(dir).args(["--no-pager", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "transfer.fsckObjects=true"]);
+    fixed(&mut c);
+    c
+}
+
+/// Общие -c: машина — автор, коммиты подписаны ключом машины, пришедшие проверяются по локальному списку доверенных (С3).
+fn fixed(c: &mut Command) {
+    c.args(["-c", &format!("user.name={}", machine()), "-c", "user.email=nest@localhost", "-c", "core.quotePath=false"])
         .args(["-c", "gpg.format=ssh", "-c", "commit.gpgsign=true", "-c", "tag.gpgsign=false"])
         .arg("-c").arg(format!("user.signingkey={}", key_path().display()))
-        .arg("-c").arg(format!("gpg.ssh.allowedSignersFile={}", signers_file().display()))
-        .env("GIT_TERMINAL_PROMPT", "0");
+        .arg("-c").arg(format!("gpg.ssh.allowedSignersFile={}", signers_file().display()));
+}
+
+/// Сетевой git НЕизолированного профиля: git профиля (его ssh-ключ, hooksPath с проверкой remotes — файлы владельца),
+/// под timeout, чтобы без сети не висеть. У изолированного сеть — только от имени агента (agent_run).
+fn net_cmd(p: &str, dir: &Path) -> Command {
+    let mut c = Command::new("timeout");
+    c.args(["90", "git", "-C"]).arg(dir).args(["-c", "transfer.fsckObjects=true"]).env("GIT_TERMINAL_PROMPT", "0");
+    fixed(&mut c);
     if let Some(g) = crate::profile::gitconfig(p) { c.env("GIT_CONFIG_GLOBAL", g); }
     c
 }
@@ -62,7 +77,86 @@ fn git(p: &str, dir: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 fn git_net(p: &str, dir: &Path, args: &[&str]) -> Result<String, String> {
-    run(git_cmd(p, dir, true).args(args), args)
+    debug_assert!(mirror(p).is_none(), "сеть изолированного профиля — только от имени агента");
+    run(net_cmd(p, dir).args(args), args)
+}
+
+// ---------- транспорт изолированного профиля (аудит 2, В1) ----------
+// Ключ GitLab и git профиля после переноса — у агента (600, в его доме): fetch/push делает он сам, в своём голом
+// зеркале <agent_dir>/.nest/sync.git, со своей конфигурацией. Владельцу оттуда — только байты bundle (заголовок
+// проверяем, объекты — index-pack с fsck в клоне владельца), а не репозиторий и не конфиг. Ключ подписи машины и
+// allowed_signers остаются у владельца: агенту их не передаём, подпись и проверка — git владельца (git_cmd).
+
+/// Зеркало агента — только у изолированного профиля.
+fn mirror(p: &str) -> Option<PathBuf> {
+    crate::profile::agent_dir(p).map(|a| a.join(".nest/sync.git"))
+}
+
+const MAX_BUNDLE: u64 = 512 << 20;
+const FETCH_SH: &str = r#"set -e; [ -d "$1" ] || git init -q --bare "$1"
+timeout 90 git --git-dir="$1" fetch -q --prune "$2" '+refs/heads/*:refs/heads/*'
+[ -z "$(git --git-dir="$1" for-each-ref --count=1 refs/heads)" ] || exec git --git-dir="$1" bundle create -q - --branches"#;
+const PUSH_SH: &str = r#"set -e; [ -d "$1" ] || git init -q --bare "$1"
+t=$(mktemp "$1/nest-out.XXXXXX"); trap 'rm -f "$t"' EXIT
+cat > "$t"; git --git-dir="$1" fetch -q "$t" '+HEAD:refs/nest/out'
+timeout 90 git --git-dir="$1" push -q "$2" "refs/nest/out:refs/heads/$3""#;
+
+/// sh-скрипт от имени агента профиля p (его HOME, его git профиля), stdin — файл владельца, stdout — в out
+/// (не больше MAX_BUNDLE). Err — stderr агента (обрезанный, без управляющих).
+fn agent_run(p: &str, script: &str, args: &[&str], input: Option<&Path>, out: &mut dyn std::io::Write) -> Result<(), String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut env = vec![("GIT_TERMINAL_PROMPT".to_string(), "0".to_string())];
+    if let Some(g) = crate::profile::gitconfig(p) { env.push(("GIT_CONFIG_GLOBAL".into(), g.to_string_lossy().into_owned())); }
+    let mut c = crate::iso::command_of(p, "sh", &env);
+    c.args(["-c", script, "sh"]).args(args).current_dir("/").stdout(Stdio::piped()).stderr(Stdio::piped())
+        .stdin(match input { Some(f) => Stdio::from(fs::File::open(f).map_err(|e| e.to_string())?), None => Stdio::null() });
+    let mut ch = c.spawn().map_err(|e| format!("sudo -u ag-{p}: {e}"))?;
+    let mut se = ch.stderr.take().unwrap();
+    let errt = std::thread::spawn(move || { let mut b = vec![]; let _ = (&mut se).take(8192).read_to_end(&mut b); let _ = std::io::copy(&mut se, &mut std::io::sink()); b });
+    let n = std::io::copy(&mut ch.stdout.take().unwrap().take(MAX_BUNDLE + 1), out).map_err(|e| e.to_string());
+    let st = ch.wait().map_err(|e| e.to_string())?;
+    let err = clean(String::from_utf8_lossy(&errt.join().unwrap_or_default()).trim());
+    if n? > MAX_BUNDLE { return Err(format!("агент ag-{p} отдал больше {} МБ — не принимаю", MAX_BUNDLE >> 20)); }
+    if !st.success() { return Err(format!("git от имени ag-{p}: {}", if err.is_empty() { "ошибка" } else { &err })); }
+    Ok(())
+}
+
+/// fetch origin → refs/remotes/origin/*.
+fn fetch(p: &str, dir: &Path) -> Result<(), String> {
+    let Some(m) = mirror(p) else { return git_net(p, dir, &["fetch", "-q", "origin"]).map(|_| ()) };
+    let f = dir.join(".git/nest-in.bundle");
+    let r = (|| {
+        let mut file = fs::File::create(&f).map_err(|e| e.to_string())?;
+        agent_run(p, FETCH_SH, &[&m.to_string_lossy(), &remote_url(p, dir)], None, &mut file)?;
+        let mut head = [0u8; 16];
+        let n = std::io::Read::read(&mut fs::File::open(&f).map_err(|e| e.to_string())?, &mut head).map_err(|e| e.to_string())?;
+        if n == 0 { return Ok(()); } // на remote ещё нет веток
+        if &head != b"# v2 git bundle\n" && &head != b"# v3 git bundle\n" { return Err("от агента пришёл не git bundle — не принимаю".into()); }
+        git(p, dir, &["fetch", "-q", "--prune", &f.to_string_lossy(), "+refs/heads/*:refs/remotes/origin/*"]).map(|_| ())
+    })();
+    let _ = fs::remove_file(&f);
+    r
+}
+
+/// push HEAD → origin/<b>.
+fn push(p: &str, dir: &Path, b: &str) -> Result<(), String> {
+    let Some(m) = mirror(p) else { return git_net(p, dir, &["push", "-q", "-u", "origin", &format!("HEAD:{b}")]).map(|_| ()) };
+    let f = dir.join(".git/nest-out.bundle");
+    // shortcut: bundle — вся история HEAD (репозиторий синхронизации маленький); станет большим — `HEAD ^origin/<b>`
+    let r = git(p, dir, &["bundle", "create", "-q", &f.to_string_lossy(), "HEAD"])
+        .and_then(|_| agent_run(p, PUSH_SH, &[&m.to_string_lossy(), &remote_url(p, dir), b], Some(&f), &mut std::io::sink()))
+        .and_then(|_| git(p, dir, &["update-ref", &format!("refs/remotes/origin/{b}"), "HEAD"]).map(|_| ()));
+    let _ = fs::remove_file(&f);
+    r
+}
+
+/// Ветки на remote (ls-remote --heads).
+fn ls_heads(p: &str, dir: &Path) -> Result<String, String> {
+    if mirror(p).is_none() { return git_net(p, dir, &["ls-remote", "--heads", "origin"]); }
+    let mut out = vec![];
+    agent_run(p, r#"exec timeout 90 git ls-remote --heads "$1""#, &[&remote_url(p, dir)], None, &mut out)?;
+    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 fn run(c: &mut Command, args: &[&str]) -> Result<String, String> {
@@ -189,17 +283,20 @@ fn sig_key(p: &str, dir: &Path, sha: &str) -> Option<String> {
 /// подписью, но не из доверенных, — показать с отпечатками и после «да» добавить (TOFU).
 fn check_signed(p: &str, dir: &Path, rev: &str, clone: bool) -> Result<(), String> {
     let tofu = clone;
-    let list = |p: &str| -> Vec<(String, String, String, String)> {
+    // ошибка git log — отказ (аудит 2, перепроверка С3): пустой список значил бы «всё подписано»
+    let list = |p: &str| -> Result<Vec<(String, String, String, String)>, String> {
         let mut a = vec!["log", "--format=%H%x09%G?%x09%GF%x09%an", rev];
         if clone { a.push("-n1"); } else if has_rev(p, dir, "HEAD") { a.extend(["--not", "HEAD"]); }
-        git(p, dir, &a).unwrap_or_default().lines().filter_map(|l| {
+        let out = git(p, dir, &a).map_err(|e| format!("проверка подписей не отработала ({e}) — ничего не применяю"))?;
+        Ok(out.lines().map(|l| {
             let f: Vec<&str> = l.splitn(4, '\t').collect();
-            (f.len() == 4 && f[1] != "G").then(|| (f[0].to_string(), f[1].to_string(), f[2].to_string(), safe_name(f[3])))
-        }).collect()
+            if f.len() == 4 { (f[0].to_string(), f[1].to_string(), f[2].to_string(), safe_name(f[3])) }
+            else { (l.to_string(), "?".into(), String::new(), "?".into()) } // непонятная строка — как без подписи
+        }).filter(|x| x.1 != "G").collect())
     };
-    let bad = list(p);
+    let bad = list(p)?;
     if bad.is_empty() { return Ok(()); }
-    let short = |v: &[&(String, String, String, String)]| v.iter().take(5).map(|(h, _, fp, m)| format!("  {} от «{m}»{}", &h[..12], if fp.is_empty() { String::new() } else { format!(" — ключ {fp}") })).collect::<Vec<_>>().join("\n");
+    let short = |v: &[&(String, String, String, String)]| v.iter().take(5).map(|(h, _, fp, m)| format!("  {} от «{m}»{}", clean(h.get(..12).unwrap_or(h)), if fp.is_empty() { String::new() } else { format!(" — ключ {fp}") })).collect::<Vec<_>>().join("\n");
     let unsigned: Vec<_> = bad.iter().filter(|b| b.1 != "U" || b.2.is_empty()).collect();
     if !unsigned.is_empty() {
         return Err(format!("на remote коммиты без подписи или с неверной подписью ({}) — ничего не применяю; кто-то, кроме твоих машин, пишет в репозиторий синхронизации (или там старый nest без подписи):\n{}", unsigned.len(), short(&unsigned)));
@@ -213,7 +310,7 @@ fn check_signed(p: &str, dir: &Path, rev: &str, clone: bool) -> Result<(), Strin
         println!("сверь отпечаток: на той машине `nest sync key` печатает его");
         if crate::skills::confirm("доверять этим ключам?", false) {
             for (_, m, h) in &keys { trust(m, &sig_key(p, dir, h).ok_or("не разобрал ключ из подписи")?)?; }
-            if list(p).is_empty() { return Ok(()); }
+            if list(p)?.is_empty() { return Ok(()); }
         }
     }
     let all: Vec<_> = bad.iter().collect();
@@ -287,14 +384,14 @@ fn pending(p: &str) -> Option<String> {
 }
 
 /// Пришедшее запускаемое old..new: строки «M\tпуть».
-fn runnable_changes(p: &str, dir: &Path, old: &str, new: &str) -> Vec<String> {
-    git(p, dir, &["diff", "--name-status", "--no-renames", old, new]).unwrap_or_default().lines()
-        .filter(|l| l.split_once('\t').is_some_and(|(_, f)| runnable(f) && !skip(f))).map(str::to_string).collect()
+fn runnable_changes(p: &str, dir: &Path, old: &str, new: &str) -> Result<Vec<String>, String> {
+    Ok(git(p, dir, &["diff", "--name-status", "--no-renames", old, new])?.lines()
+        .filter(|l| l.split_once('\t').is_some_and(|(_, f)| runnable(f) && !skip(f))).map(str::to_string).collect())
 }
 
 /// Сколько файлов ждут подтверждения (для статуса и дашборда).
 fn pending_count(p: &str, dir: &Path) -> usize {
-    pending(p).map(|b| runnable_changes(p, dir, &b, "HEAD").len()).unwrap_or(0)
+    pending(p).map(|b| runnable_changes(p, dir, &b, "HEAD").map_or(1, |l| l.len())).unwrap_or(0)
 }
 
 /// Без управляющих символов: escape-последовательности в пришедших файлах не должны дойти до терминала.
@@ -322,7 +419,7 @@ fn take(p: &str, dir: &Path, old: Option<&str>, new: &str, out: &mut Vec<String>
         }
     }
     let base = pending(p).unwrap_or_else(|| old.unwrap_or(EMPTY_TREE).to_string());
-    let list = runnable_changes(p, dir, &base, new);
+    let list = runnable_changes(p, dir, &base, new)?;
     if list.is_empty() { let _ = fs::remove_file(confirm_file(p)); return Ok(()); }
     println!("пришло запускаемое (правила, хуки, MCP, плагины, скиллы, инструкции и джобы ботов) — {} файл.:", list.len());
     for l in &list { println!("  {}", clean(l)); }
@@ -540,6 +637,7 @@ fn gitleaks(dir: &Path, range: Option<&str>) -> Result<(), String> {
     }
     let report = dir.join(".git/nest-gitleaks.json");
     let mut c = Command::new("gitleaks");
+    c.envs([("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null")]); // его git — без чужой конфигурации (В1)
     c.arg(if range.is_some() { "detect" } else { "protect" }).args(["--no-banner", "--redact", "--exit-code", "3", "-f", "json", "-r"]).arg(&report).arg("-s").arg(dir);
     match range { Some(r) => { c.arg(format!("--log-opts={r}")); } None => { c.arg("--staged"); } }
     let o = c.output().map_err(|_| "нет gitleaks (sudo apt install gitleaks) — без проверки на секреты не отправляю".to_string())?;
@@ -692,7 +790,7 @@ pub fn sync(p: &str) -> Result<Vec<String>, String> {
         out.push(format!("отсюда: {}", summary_line(&ch)));
     }
     // 2. чужое — слить и разложить (только то, что поменялось в слиянии)
-    git_net(p, &dir, &["fetch", "-q", "origin"]).map_err(|e| format!("нет связи с remote ({e}) — локальный коммит останется до следующего раза"))?;
+    fetch(p, &dir).map_err(|e| format!("нет связи с remote ({e}) — локальный коммит останется до следующего раза"))?;
     let b = branch(p, &dir);
     let up = format!("origin/{b}");
     let mut conflicts = vec![];
@@ -716,7 +814,7 @@ pub fn sync(p: &str) -> Result<Vec<String>, String> {
     if ahead > 0 {
         check_private(&remote_url(p, &dir))?;
         gitleaks(&dir, Some(&if has_rev(p, &dir, &up) { format!("{up}..HEAD") } else { "HEAD".into() }))?;
-        git_net(p, &dir, &["push", "-q", "-u", "origin", &format!("HEAD:{b}")])?;
+        push(p, &dir, &b)?;
         out.push(format!("отправлено коммитов: {ahead}"));
     }
     let _ = fs::write(stamp_file(p), now().to_string());
@@ -746,7 +844,7 @@ fn setup(p: &str, url: &str) -> Result<Vec<String>, String> {
     let init = || -> Result<(), String> {
         git(p, &dir, &["init", "-q", "-b", "main"])?;
         git(p, &dir, &["remote", "add", "origin", url])?;
-        let heads = git_net(p, &dir, &["ls-remote", "--heads", "origin"])?;
+        let heads = ls_heads(p, &dir)?;
         if !heads.trim().is_empty() {
             return Err("в репозитории уже что-то есть — на этой машине: nest sync clone <url>".into());
         }
@@ -761,12 +859,13 @@ fn setup(p: &str, url: &str) -> Result<Vec<String>, String> {
 fn clone(p: &str, url: &str) -> Result<Vec<String>, String> {
     let dir = clone_dir(p);
     if dir.join(".git").exists() { return Err(format!("клон уже есть: {} — просто nest sync", tilde(&dir))); }
-    if dir.exists() { let _ = fs::remove_dir(&dir); } // пустая — убрать; непустую git clone не тронет
-    fs::create_dir_all(dir.parent().unwrap()).map_err(|e| e.to_string())?;
+    if dir.exists() && fs::remove_dir(&dir).is_err() { return Err(format!("папка {} не пуста — убери её сам", tilde(&dir))); }
     check_private(url)?;
     own_key()?;
-    let o = git_cmd(p, dir.parent().unwrap(), true).args(["clone", "-q", "--no-checkout", url]).arg(&dir).output().map_err(|e| e.to_string())?;
-    if !o.status.success() { return Err(format!("git clone: {}", String::from_utf8_lossy(&o.stderr).trim())); }
+    // не `git clone`: у изолированного профиля сеть — от имени агента (fetch), клон — всегда владельца
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let got = git(p, &dir, &["init", "-q", "-b", "main"]).and_then(|_| git(p, &dir, &["remote", "add", "origin", url])).and_then(|_| fetch(p, &dir));
+    if let Err(e) = got { let _ = fs::remove_dir_all(&dir); return Err(format!("git clone: {e}")); }
     if !has_rev(p, &dir, "HEAD") {
         // HEAD remote указывает на несуществующую ветку (голый репо с master, а пушили main) — взять main или первую
         let rb = git(p, &dir, &["branch", "-r", "--format=%(refname:short)"]).unwrap_or_default();
@@ -831,7 +930,7 @@ fn open_conflicts(rel: &str, real: &Path) -> Vec<String> {
 pub fn status(p: &str, fetch: bool) -> Option<Status> {
     let dir = clone_dir(p);
     if !dir.join(".git").is_dir() { return None; }
-    let fetched = fetch.then(|| git_net(p, &dir, &["fetch", "-q", "origin"]).is_ok());
+    let fetched = fetch.then(|| self::fetch(p, &dir).is_ok());
     let up = format!("origin/{}", branch(p, &dir));
     let has_up = has_rev(p, &dir, &up);
     let local = collect(p, &dir, true).map(|c| c.len()).unwrap_or(0);
@@ -888,7 +987,7 @@ fn bot_check(bot: &str) {
     if !fresh {
         let _ = fs::create_dir_all(mark.parent().unwrap());
         let _ = fs::write(&mark, "");
-        if git_net(&p, &dir, &["fetch", "-q", "origin"]).is_err() { return; }
+        if fetch(&p, &dir).is_err() { return; }
     }
     let up = format!("origin/{}", branch(&p, &dir));
     if !has_rev(&p, &dir, &up) { return; }
