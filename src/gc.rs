@@ -270,8 +270,6 @@ pub fn cli(args: &[&str]) -> i32 {
 
 /// Из хука (агент закрылся) и nest sleep: проверить одно пространство в фоне.
 pub fn spawn(ws: &str) {
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = Command::new("setsid").arg("-f").arg(exe).args(["gc", "--only", ws])
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
-    }
+    let _ = Command::new("setsid").arg("-f").arg(crate::util::nest_bin()).args(["gc", "--only", ws])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
 }

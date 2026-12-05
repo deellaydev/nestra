@@ -903,7 +903,7 @@ fn bot_check(bot: &str) {
 /// Запустить bot_check в фоне (не задерживать открытие бота сетью).
 pub fn bot_check_bg(bot: &str) {
     if !clone_dir(&crate::reg::load(bot).map(|w| w.profile_name()).unwrap_or_default()).join(".git").is_dir() { return; }
-    let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "nest".into());
+    let exe = crate::util::nest_bin();
     fire(&exe, &["sync", "bot-check", bot]);
 }
 

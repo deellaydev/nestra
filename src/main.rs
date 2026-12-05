@@ -463,7 +463,7 @@ pub fn toggle_window(class: &str, args: &[&str]) {
         Some(true) => i3(&format!("[class=\"^{class}$\"] kill")),
         Some(false) => i3(&format!("[class=\"^{class}$\"] focus")),
         None => {
-            let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "nest".into());
+            let exe = crate::util::nest_bin();
             let title = if args.is_empty() { "nest".to_string() } else { format!("nest {}", args.join(" ")) };
             let mut a: Vec<&str> = vec!["-f", "alacritty", "--class", class, "--title", &title, "-e", &exe];
             a.extend_from_slice(args);
@@ -674,7 +674,7 @@ fn setup_account(acc: &profile::Account, remove: bool) -> i32 {
             Err(e) => eprintln!("nest: {e}"),
         }
     }
-    let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "nest".into());
+    let exe = crate::util::nest_bin();
     let flag = if acc.dir.is_some() { format!(" --account {}", acc.name) } else { String::new() };
     let conf = acc.config_dir();
     if acc.agent == "claude" {

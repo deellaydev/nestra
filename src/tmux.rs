@@ -20,7 +20,7 @@ pub fn socket() -> String {
 /// (иначе новые хуки и клавиши появились бы только после того, как уснут все пространства).
 fn conf_path() -> PathBuf {
     let p = state_dir().join("tmux.conf");
-    let exe = std::env::current_exe().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|_| "nest".into());
+    let exe = crate::util::nest_bin();
     let text = CONF.replace("@NEST@", &exe).replace("@SOCK@", &socket());
     let text = colorize(&text);
     if std::fs::read_to_string(&p).map(|t| t != text).unwrap_or(true) {

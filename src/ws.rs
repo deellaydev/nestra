@@ -379,7 +379,7 @@ pub fn apply_pending(name: &str) -> Option<Result<String, String>> {
 /// tmux-сервер, если пробуждение его запустит, оказался бы в scope закрытого агента (под его лимитом).
 pub fn spawn_pending(name: &str) {
     if !pending_path(name).is_file() { return; }
-    let Ok(exe) = std::env::current_exe() else { return };
+    let exe = crate::util::nest_bin();
     let mut cmd = Command::new("setsid");
     cmd.arg("-f");
     let rt = std::env::var("XDG_RUNTIME_DIR").unwrap_or_default();

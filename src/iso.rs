@@ -520,9 +520,8 @@ pub fn daemon() -> i32 {
         println!("nest daemon: изолированных профилей нет — служба не нужна");
         return 0;
     }
-    // путь из argv: после обновления nest (install.sh) команды выполнит уже новый бинарник
-    let exe = std::env::args().next().map(PathBuf::from).filter(|p| p.is_absolute())
-        .or_else(|| std::env::current_exe().ok()).unwrap_or_else(|| "nest".into());
+    // не current_exe: после обновления nest (install.sh) команды выполнит уже новый бинарник
+    let exe = PathBuf::from(crate::util::nest_bin());
     let mut threads = Vec::new();
     for p in profs {
         match listen(&p) {

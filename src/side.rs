@@ -170,7 +170,7 @@ pub fn fit(name: &str) {
     if (want_l.is_some() || want_r.is_some()) && !agent.agent {
         tmux::mark_agent(&agent.id); // старая сессия: пометить агента, пока он не боковой
     }
-    let exe = std::env::current_exe().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|_| "nest".into());
+    let exe = crate::util::nest_bin();
     let sock = format!("NEST_TMUX={}", tmux::socket());
     // недостающие: сначала правая, потом левая (-b — слева от агента). -d: фокус остаётся у агента;
     // несколько аргументов — tmux запускает без shell. Поставили и она сразу закрылась (упала,
@@ -434,7 +434,7 @@ fn show_job(bot: &str, n: u32) {
     let client = tmux::run(&["list-clients", "-t", &format!("={bot}"), "-F", "#{client_name}"])
         .and_then(|o| o.lines().next().map(str::to_string));
     let Some(client) = client else { return };
-    let exe = std::env::current_exe().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|_| "nest".into());
+    let exe = crate::util::nest_bin();
     let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
     let cmd = format!("{} bot last {} {n} | less -R -Ps'q — закрыть'", q(&exe), q(bot));
     let title = format!(" {bot} · задача {n} ");
@@ -452,7 +452,7 @@ fn start_job(bot: &str, n: u32) {
         crate::util::fire("systemctl", &["--user", "start", "--no-block", &unit]);
         return;
     }
-    let exe = std::env::current_exe().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|_| "nest".into());
+    let exe = crate::util::nest_bin();
     let _ = Command::new("setsid").args([exe.as_str(), "run", bot, &n.to_string()])
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
         .spawn();

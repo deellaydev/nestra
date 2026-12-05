@@ -67,6 +67,19 @@ pub fn log(file: &str, line: &str) {
     }
 }
 
+/// Путь к nest для всего, что переживёт этот процесс (tmux.conf и его хуки, команды панелей, хуки агентов,
+/// юниты, окна, фоновые запуски): NEST_BIN (песочницы тестов) → установленный /usr/local/bin/nest → argv[0]
+/// (абсолютный) → текущий бинарник. Иначе тестовая сборка прописала бы туда себя, а после пересборки —
+/// «…/nest (deleted)» и «returned 127».
+pub fn nest_bin() -> String {
+    if let Some(p) = std::env::var("NEST_BIN").ok().filter(|p| !p.is_empty()) { return p; }
+    const INSTALLED: &str = "/usr/local/bin/nest";
+    if std::path::Path::new(INSTALLED).is_file() { return INSTALLED.into(); }
+    std::env::args().next().filter(|p| p.starts_with('/'))
+        .or_else(|| std::env::current_exe().ok().map(|p| p.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "nest".into())
+}
+
 /// Запустить и не ждать вывода; ошибки не важны (уведомления, polybar).
 pub fn fire(cmd: &str, args: &[&str]) {
     let _ = Command::new(cmd)
@@ -255,4 +268,17 @@ pub fn stamp(t: u64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     format!("{d:02}.{m:02} {hm}")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn nest_bin_order() {
+        // NEST_BIN читает только nest_bin — гонки с другими тестами нет
+        std::env::set_var("NEST_BIN", "/x/nest");
+        assert_eq!(super::nest_bin(), "/x/nest");
+        std::env::remove_var("NEST_BIN");
+        let p = super::nest_bin();
+        if std::path::Path::new("/usr/local/bin/nest").is_file() { assert_eq!(p, "/usr/local/bin/nest") } else { assert!(!p.ends_with("(deleted)")) }
+    }
 }

@@ -283,7 +283,7 @@ impl PForm {
 /// (как у ws::open — экран nest закрывается и не должен утащить его за собой SIGHUP).
 fn nest_window(title: &str, args: &[&str]) {
     use std::os::unix::process::CommandExt;
-    let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "nest".into());
+    let exe = crate::util::nest_bin();
     let script = "\"$0\" \"$@\"; echo; printf '  Enter — закрыть окно '; read _";
     let mut a: Vec<String> = ["-f", "alacritty", "--class", "nest-ws", "--title", title, "-e", "sh", "-c", script, &exe]
         .iter().map(|s| s.to_string()).collect();

@@ -189,7 +189,7 @@ fn literal(spec: &Value, k: &str) -> Map<String, Value> {
 }
 
 fn exe() -> String {
-    std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "nest".into())
+    crate::util::nest_bin()
 }
 
 pub fn args_of(spec: &Value) -> Vec<String> {

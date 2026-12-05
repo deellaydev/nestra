@@ -300,7 +300,7 @@ fn ensure_server() -> Result<(), String> {
             .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
         if listening() { return Ok(()); }
     }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = crate::util::nest_bin();
     std::process::Command::new("setsid").arg("-f").arg(exe).args(["board", "serve"])
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
         .status().map_err(|e| e.to_string())?;
@@ -370,7 +370,7 @@ fn message(prof: &str, name: &str, note: &str) -> Result<String, String> {
 fn send_to(prof: &str, ws: &str, text: &str) -> Result<String, String> {
     let w = reg::load(ws).ok_or(format!("нет пространства «{ws}»"))?;
     if w.profile_name() != prof { return Err(format!("«{ws}» — не из профиля {prof}")); }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = crate::util::nest_bin();
     let running = tmux::exists(ws);
     // под systemd (nest-boards.service) — в своём scope: сервер выходит по простою, и systemd убил бы
     // вместе с ним и доставку, и tmux-сервер, если пробуждение агента его запустит
@@ -399,7 +399,7 @@ fn deliver(ws: &str, text: &str) -> i32 {
         }
         std::thread::sleep(Duration::from_secs(2));
     }
-    let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "nest".into());
+    let exe = crate::util::nest_bin();
     match std::process::Command::new(exe).args(["send", ws, text]).status() {
         Ok(s) if s.success() => 0,
         _ => 1,
@@ -788,7 +788,7 @@ fn help() {
 
 /// Открыть из TUI/панели: свой процесс в фоне (окно nest может сразу закрыться).
 pub fn open_bg(prof: &str) {
-    let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "nest".into());
+    let exe = crate::util::nest_bin();
     util::fire("setsid", &["-f", &exe, "board", "--profile", prof]);
 }
 

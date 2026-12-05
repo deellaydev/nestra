@@ -170,7 +170,7 @@ pub fn every(bot: &str, when: &str, task: &str) -> Result<String, String> {
 fn install_timer(bot: &str, n: u32, spec: &str) -> Result<(), String> {
     let unit = format!("nest-bot-{bot}-{n}");
     let _ = fs::create_dir_all(units_dir());
-    let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "nest".into());
+    let exe = crate::util::nest_bin();
     fs::write(units_dir().join(format!("{unit}.service")), format!(
 "# nest: задача {n} бота «{bot}» ({spec}). Убрать: nest bot off {bot} {n}
 [Unit]
