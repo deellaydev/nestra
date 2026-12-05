@@ -343,16 +343,17 @@ pub fn disable(p: &str) -> String {
 
 /// Строки для `nest migrate --dry-run` (этап 3): данные Docker профиля не переносятся — rootless-данные
 /// (образы, тома) записаны с subuid владельца, у агента свой диапазон; у ag-<п> Docker с чистого листа.
-#[allow(dead_code)] // подключит nest migrate (этап 3)
-pub fn migrate_plan(p: &str) -> Vec<String> {
+/// `du` — размер папки (передаёт migrate: он же считает размеры своего плана).
+pub fn migrate_plan(p: &str, du: impl Fn(&std::path::Path) -> String) -> Vec<String> {
     if !installed() { return vec![]; }
     let old = home().join(".local/share").join(if p == DEFAULT { "docker".into() } else { format!("docker-{p}") });
     let new = PathBuf::from(format!("/home/ag-{p}/.local/share/docker"));
     let mut v = vec![format!("Docker: данные НЕ переносятся (rootless-данные завязаны на subuid владельца) — у ag-{p} \
                               Docker с чистого листа: {} (образы и тома — заново: docker pull / compose up)", new.display())];
     if old.exists() {
-        v.push(format!("Docker: старые данные остаются у владельца: {} — удалить потом самому: rootlesskit rm -rf {}",
-                       crate::util::tilde(&old), crate::util::tilde(&old)));
+        // часть файлов — subuid контейнеров, du их не обходит: размер — «не меньше»
+        v.push(format!("Docker: старые данные (≥{}) остаются у владельца и не удаляются: {} — удалить потом самому: rootlesskit rm -rf {}",
+                       du(&old), crate::util::tilde(&old), crate::util::tilde(&old)));
     }
     if p != DEFAULT {
         v.push(format!("Docker: сокет владельца docker@{}.socket выключится (nest setup после переноса), агентам — \

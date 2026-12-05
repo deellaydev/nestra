@@ -104,6 +104,7 @@ fn main() {
         ["docker", rest @ ..] => docker::cli(rest),
         ["gc", rest @ ..] => gc::cli(rest),
         ["migrate", rest @ ..] => migrate::cli(rest),
+        ["git", rest @ ..] => iso::git_cli(rest),
         ["autosleep", rest @ ..] => autosleep::cli(rest),
         ["config", rest @ ..] => autosleep::config_cli(rest),
         ["board", rest @ ..] | ["boards", rest @ ..] => boards::cli(rest),
@@ -260,6 +261,9 @@ fn help() {
                                           хост — по умолчанию из «пуш только в»
   nest profile env <имя> [--account А]    окружение агентов профиля (PATH с ssh профиля, GIT_CONFIG_GLOBAL,
                                           DOCKER_HOST — свой rootless Docker у каждого профиля)
+  nest migrate <профиль> [--dry-run] [--yes] | --undo <профиль>
+                                          перенос профиля к ag-<профиль> (изоляция) и обратно
+  nest git [аргументы git]                git в текущей папке: в репозитории изолированного агента — от его имени
   nest docker [--profile П]               Docker профилей: работает/спит, контейнеры (состояние, код выхода,
                                           время, порты, compose-проект, память, CPU), всего против лимита
   nest board [имя] [--profile П]          доски профиля (Excalidraw локально, окно Chrome; W в nest):

@@ -217,7 +217,8 @@ fn plan(p: &str) -> Plan {
     }
     pl.notes.push(format!("git владельца в перенесённых репозиториях откажет («dubious ownership»; доверять чужим репозиториям git владельца не будем): \
                            git там — через агента (nest) или sudo -u ag-{p} git …"));
-    pl.notes.push(format!("glab агентов — свой, войти: nest profile glab {p}; docker профиля агентам пока недоступен (этап 4)"));
+    pl.notes.push(format!("glab агентов — свой, войти: nest profile glab {p}"));
+    pl.notes.extend(crate::docker::migrate_plan(p, du));
     pl
 }
 
@@ -481,6 +482,11 @@ fn migrate(p: &str, dry: bool, yes: bool) -> Result<(), String> {
     man["done"] = json!(true);
     save_man(p, &man)?;
     daemon();
+    // Docker профиля — теперь у агента (свой демон с чистого листа), прежний сокет владельца выключается
+    match crate::docker::enable(p) {
+        Ok(v) => for l in v { println!("{l}"); },
+        Err(e) => eprintln!("внимание: {e} — потом: nest setup"),
+    }
     println!("готово: профиль «{p}» у ag-{p} ({}); вернуть — nest migrate --undo {p}", b.display());
     let bots: Vec<String> = ws.iter().filter(|w| w.bot).map(|w| w.name.clone()).collect();
     if !bots.is_empty() { println!("дальше: разбуди ботов — {}", bots.iter().map(|b| format!("nest wake {b}")).collect::<Vec<_>>().join("; ")); }
@@ -531,8 +537,13 @@ fn undo_cli(p: &str, dry: bool, yes: bool) -> Result<(), String> {
     println!("  · в возвращённых папках — то, что писали агенты: перед git владельца там глянь .git/config и .git/hooks");
     if dry { println!("(--dry-run: ничего не менял)"); return Ok(()); }
     if !yes && !confirm(&format!("Вернуть профиль «{p}» владельцу?")) { return Err("отменено".into()); }
+    let _ = crate::docker::disable(p); // демон агента — остановить, пока профиль ещё изолирован (данные остаются у агента)
     revert(p, &man, true)?; // и после adopt, и после сбоя посередине: return своих файлов ничего не портит
     daemon();
+    match crate::docker::enable(p) { // Docker профиля — снова у владельца (его прежние данные на месте)
+        Ok(v) => for l in v { println!("{l}"); },
+        Err(e) => eprintln!("внимание: {e} — потом: nest setup"),
+    }
     println!("готово: профиль «{p}» снова у владельца");
     Ok(())
 }

@@ -728,3 +728,25 @@ mod tests {
         assert_eq!(wrap("w", "/x", "ccs", &[]).unwrap(), None);
     }
 }
+
+/// `nest git …` — git владельца в репозитории агента: текущая папка (по-настоящему) в доме изолированного
+/// агента — git от его имени (git владельца там откажет «dubious ownership», и так и надо: доверять репозиториям агента git владельца не будем),
+/// иначе — обычный git. Терминал общий (sudo-rs даёт pty): пейджер и редактор работают.
+pub fn git_cli(args: &[&str]) -> i32 {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut c = match owner_of(&cwd) {
+        Some(p) => {
+            // git профиля (имя, почта, ssh-ключ агента) и то, чем владелец смотрит и пишет
+            let mut env: Vec<(String, String)> = crate::profile::gitconfig(&p).map(|g| ("GIT_CONFIG_GLOBAL".into(), g.to_string_lossy().into_owned())).into_iter().collect();
+            for k in ["TERM", "COLORTERM", "LANG", "LC_ALL", "LC_MESSAGES", "EDITOR", "VISUAL", "GIT_EDITOR", "PAGER", "GIT_PAGER", "LESS"] {
+                if let Ok(v) = std::env::var(k) { env.push((k.into(), v)); }
+            }
+            as_agent(Some(p), "git", &env)
+        }
+        None => Command::new("git"),
+    };
+    match c.args(args).status() {
+        Ok(s) => s.code().unwrap_or(1),
+        Err(e) => { eprintln!("nest git: {e}"); 1 }
+    }
+}
