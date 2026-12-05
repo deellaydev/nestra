@@ -551,6 +551,12 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                 crate::atlas::open();
                 return true;
             }
+            KeyCode::Char('S') | KeyCode::Char('Ы') => {
+                // синхронизировать профиль (вид, иначе deellay) — в окне терминала: сеть, вывод и конфликты видны
+                let prof = app.view.clone().unwrap_or_else(|| crate::profile::DEFAULT.into());
+                nest_window(&format!("nest sync: {prof}"), &["sync", "--profile", &prof]);
+                return true;
+            }
             KeyCode::Char('W') | KeyCode::Char('Ц') => {
                 // доски профиля (Excalidraw в окне Chrome): вид профиля, иначе профиль выбранной строки
                 let prof = app.view.clone().or_else(|| app.current().map(|r| r.profile.clone()))
@@ -824,6 +830,10 @@ fn key(app: &mut App, code: KeyCode) -> bool {
             }
             match code {
                 KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('u') => app.mode = Mode::List,
+                KeyCode::Char('S') | KeyCode::Char('Ы') => {
+                    nest_window(&format!("nest sync: {}", p.name), &["sync", "--profile", &p.name]);
+                    return true;
+                }
                 KeyCode::Down | KeyCode::Char('j') => { *sel = (*sel + 1).min(n.saturating_sub(1)); *acc = 0; }
                 KeyCode::Up | KeyCode::Char('k') => { *sel = sel.saturating_sub(1); *acc = 0; }
                 KeyCode::Tab | KeyCode::Right => step(acc, mine.len(), true),
@@ -1307,7 +1317,7 @@ fn draw(f: &mut Frame, app: &App) {
         Mode::Switch { ref ask, .. } if !ask.is_empty() => "y — бот и воркеры · n / Enter — только бот · Esc — отмена",
         Mode::Switch { .. } => "↑↓ — аккаунт · Enter — перейти (агент поднимется с тем же разговором) · Esc — отмена",
         Mode::Profiles { confirm: true, .. } => "y / Enter — удалить профиль · другая — отмена",
-        Mode::Profiles { .. } => "↑↓ профиль · ←→/Tab аккаунт · l войти заново (Codex: L — кодом) · m MCP · n новый · Enter/e изменить · r правила профиля · g общие правила · a добавить аккаунт · x удалить (пустой) · Esc назад",
+        Mode::Profiles { .. } => "↑↓ профиль · ←→/Tab аккаунт · l войти заново (Codex: L — кодом) · m MCP · S синхр. · n новый · Enter/e изменить · r правила профиля · g общие правила · a добавить аккаунт · x удалить (пустой) · Esc назад",
         Mode::ProfileForm(_) => "Tab — поле · Пробел/←→ — цвет · пустые папки = ~/profiles/<имя>/… · Enter — сохранить · Esc — отмена",
         Mode::AddAccount { .. } => "Tab — поле · Пробел/←→ — Claude/Codex, вход: браузер/код · Enter — создать и открыть окно входа · Esc — отмена",
         Mode::NewBot { .. } => "Tab — поле · Пробел/←→ — профиль, агент, аккаунт · Enter — создать · Esc — отмена",
@@ -1579,6 +1589,7 @@ fn draw_profiles(f: &mut Frame, app: &App, sel: usize, confirm: bool, acc: usize
             else { vec![Span::raw(style::cut(&format!("{rn} строк · {rf}"), vw)), Span::styled("   r — править", muted)] })));
         rows.push((i, field("скиллы", vec![Span::raw(style::cut(&crate::skills::summary(&p.name), vw))])));
         rows.push((i, field("MCP", vec![Span::raw(style::cut(&crate::mcpsync::summary(&p.name).trim_start_matches("MCP: "), vw)), Span::styled("   m — подробно", muted)])));
+        rows.push((i, field("синхр.", vec![Span::raw(style::cut(&crate::sync::summary_cached(&p.name), vw)), Span::styled("   S — синхронизировать", muted)])));
         rows.push((i, Line::from(style::bar(c, true))));
         if mine.is_empty() {
             rows.push((i, field("аккаунты", vec![Span::styled("нет — a: добавить", warn)])));
@@ -1745,6 +1756,7 @@ fn draw_help(f: &mut Frame, app: &App, title: Style) {
         ("", "m MCP профиля: аккаунты, боты, проекты (только имена)"),
         ("A", "nest atlas: карта настроек агентов на весь экран"),
         ("W", "доски профиля (Excalidraw): нарисовать и → агенту"),
+        ("S", "синхронизировать профиль между машинами (nest sync, окно с выводом)"),
         ("?", "эта подсказка"),
         ("", ""),
         ("", "Окно бота: слева боты и агенты профиля, справа воркеры,"),

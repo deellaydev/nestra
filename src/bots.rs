@@ -159,6 +159,12 @@ pub fn every(bot: &str, when: &str, task: &str) -> Result<String, String> {
     let _ = fs::create_dir_all(&jobs);
     let n = (1..).find(|i| !jobs.join(format!("{i}.txt")).exists()).unwrap();
     fs::write(jobs.join(format!("{n}.txt")), format!("{spec}\n{task}\n")).map_err(|e| e.to_string())?;
+    install_timer(bot, n, &spec)?;
+    Ok(format!("задача {n} бота «{bot}»: {spec} — {}", clip(task, 60)))
+}
+
+/// Таймер и служба задачи n (OnCalendar = spec).
+fn install_timer(bot: &str, n: u32, spec: &str) -> Result<(), String> {
     let unit = format!("nest-bot-{bot}-{n}");
     let _ = fs::create_dir_all(units_dir());
     let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "nest".into());
@@ -187,7 +193,41 @@ WantedBy=timers.target
 ")).map_err(|e| e.to_string())?;
     systemctl(&["daemon-reload"]);
     systemctl(&["enable", "--now", &format!("{unit}.timer")]);
-    Ok(format!("задача {n} бота «{bot}»: {spec} — {}", clip(task, 60)))
+    Ok(())
+}
+
+fn remove_timer(bot: &str, n: u32) {
+    let unit = format!("nest-bot-{bot}-{n}");
+    systemctl(&["disable", "--now", &format!("{unit}.timer")]);
+    let _ = fs::remove_file(units_dir().join(format!("{unit}.timer")));
+    let _ = fs::remove_file(units_dir().join(format!("{unit}.service")));
+    systemctl(&["daemon-reload"]);
+}
+
+/// Таймеры по jobs/<n>.txt (джобы пришли с другой машины — nest sync): нет таймера или другое время —
+/// поставить; таймер есть, а задачи нет — убрать. Возвращает, что сделано.
+pub fn sync_timers(bot: &str) -> Vec<String> {
+    let mut out = vec![];
+    let have = jobs(bot);
+    for (n, spec, _) in &have {
+        let cur = fs::read_to_string(units_dir().join(format!("nest-bot-{bot}-{n}.timer"))).unwrap_or_default();
+        if !cur.contains(&format!("\nOnCalendar={spec}\n")) {
+            match install_timer(bot, *n, spec) {
+                Ok(()) => out.push(format!("таймер: бот {bot}, задача {n} ({spec})")),
+                Err(e) => out.push(format!("таймер {bot}/{n} не поставлен: {e}")),
+            }
+        }
+    }
+    let prefix = format!("nest-bot-{bot}-");
+    for e in fs::read_dir(units_dir()).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(n) = name.strip_prefix(&prefix).and_then(|r| r.strip_suffix(".timer")).and_then(|r| r.parse::<u32>().ok()) else { continue };
+        if !have.iter().any(|(i, _, _)| *i == n) {
+            remove_timer(bot, n);
+            out.push(format!("таймер убран: бот {bot}, задача {n}"));
+        }
+    }
+    out
 }
 
 pub fn jobs(bot: &str) -> Vec<(u32, String, String)> {
@@ -207,11 +247,7 @@ pub fn jobs(bot: &str) -> Vec<(u32, String, String)> {
 
 pub fn off(bot: &str, n: u32) -> Result<(), String> {
     let w = reg::load(bot).ok_or(format!("бота «{bot}» нет"))?;
-    let unit = format!("nest-bot-{bot}-{n}");
-    systemctl(&["disable", "--now", &format!("{unit}.timer")]);
-    let _ = fs::remove_file(units_dir().join(format!("{unit}.timer")));
-    let _ = fs::remove_file(units_dir().join(format!("{unit}.service")));
-    systemctl(&["daemon-reload"]);
+    remove_timer(bot, n);
     fs::remove_file(PathBuf::from(&w.dir).join("jobs").join(format!("{n}.txt"))).map_err(|_| format!("задачи {n} нет"))
 }
 
@@ -256,6 +292,7 @@ fn run_job(bot: &str, job: &str) -> Result<(&'static str, String), String> {
     };
     let stamp = String::from_utf8_lossy(&Command::new("date").arg("+%F %H:%M").output().map(|o| o.stdout).unwrap_or_default()).trim().to_string();
     let prompt = format!("[Плановый запуск, {stamp}] Задача: {task}\nОтветь коротко: что нашёл и что нужно от владельца. Если сказать нечего — ровно [тихо].");
+    crate::sync::bot_check_bg(bot); // на remote память бота новее — предупредить (в фоне)
     let kind = Kind::parse(&w.agent);
     // Аккаунт — свой у бота (предпочтительный), если у него есть вход и не кончился лимит; иначе — аккаунт
     // профиля для этого агента с наибольшим остатком лимита. Разговор плановый (без --resume), поэтому

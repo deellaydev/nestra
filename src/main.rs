@@ -11,6 +11,7 @@
 //   nest config sleep-after 30m  — порог автосна (0 — выключен)
 //   nest docker [--profile П]    — Docker профилей: демон, контейнеры, память (docker.rs)
 //   nest board [имя]             — доски профиля: Excalidraw в окне Chrome (boards.rs)
+//   nest sync [status|setup|clone] — профиль между машинами через приватный git (sync.rs)
 //   nest bar                     — строка для polybar
 mod accinfo;
 mod agents;
@@ -38,6 +39,7 @@ mod skills;
 mod side;
 mod state;
 mod style;
+mod sync;
 mod tmux;
 mod tui;
 mod util;
@@ -81,6 +83,7 @@ fn main() {
         ["board", rest @ ..] | ["boards", rest @ ..] => boards::cli(rest),
         ["plugins", rest @ ..] => skills::plugins_cli(rest),
         ["side", rest @ ..] => side::cli(rest),
+        ["sync", rest @ ..] => sync::cli(rest),
         ["setup"] => setup(false),
         ["setup", "--remove"] => setup(true),
         ["open", name] => {
@@ -233,6 +236,9 @@ fn help() {
                                           время, порты, compose-проект, память, CPU), всего против лимита
   nest board [имя] [--profile П]          доски профиля (Excalidraw локально, окно Chrome; W в nest):
                                           list · new <имя> · mv <старое> <новое> · dir (nest board help)
+  nest sync [--profile П]                 профиль между машинами (приватный git): собрать → слить → разложить → push
+  nest sync setup <url>                   первая машина (пустой репозиторий), напр. git@gitlab.com:deellaydev/nest-deellay.git
+  nest sync clone <url>                   новая машина: клон и раскладка;  nest sync status [--short] [--no-fetch]
   nest rules [--profile П]                правила агентов: общие (все профили) или профиля — в $EDITOR,
                                           потом собрать в CLAUDE.md / AGENTS.md каждого аккаунта
   nest rules show [--profile П]           что получат агенты профиля;  nest rules sync — только собрать

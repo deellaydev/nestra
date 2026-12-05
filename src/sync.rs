@@ -1,0 +1,723 @@
+// nest sync — профиль между машинами через приватный git-репозиторий. Только по команде (решение владельца).
+// Клон — ~/.local/share/nest/sync/<профиль> (адрес — поле профиля sync_remote). Настоящие места не трогаем
+// git'ом: файлы копируются между ними и клоном (зеркало без .git).
+//   config/…   — ~/.config/nest: общие rules.md, skills/, plugins, mcp/, settings.json, actions, config
+//                и файлы этого профиля (rules/<П>.md, skills-<П>/, plugins-<П>, mcp-<П>/, settings-<П>.json)
+//   bots/<бот>/ — папки ботов профиля (без .git и jobs/*.last); bots.json — имя → агент (реестр nest на новой машине)
+//   profile.json — цвет, git-имя/почта, remotes (без машинных путей: ключ ssh, ssh config — свои у машины)
+//   projects.json — проекты профиля: имя → origin (сами проекты не копируем; объединение по машинам)
+// Не синхронизируется: аккаунты (вход, история), ключи, секреты (mcp secret — в ~/.local/share, туда не смотрим;
+// похожее на секрет по имени — пропускаем), состояние и реестр пространств, чужие профили.
+// Поток `nest sync`: собрать → gitleaks по индексу → commit → fetch → merge → разложить пришедшее (только то,
+// что поменялось в merge) → проверка приватности + gitleaks по неотправленным → push.
+// Конфликт: локальная версия остаётся на месте, пришедшая — рядом «<файл>.conflict-<машина>», запись в «Нужно тебе».
+use crate::util::{data_dir, fire, now, state_dir, tilde};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const BOT_CHECK_EVERY: u64 = 600; // проверка «память бота на remote новее» — fetch не чаще раза в 10 мин
+
+pub fn clone_dir(p: &str) -> PathBuf {
+    data_dir().join("sync").join(p)
+}
+
+fn machine() -> String {
+    std::env::var("NEST_SYNC_MACHINE").ok().filter(|m| !m.is_empty())
+        .or_else(|| fs::read_to_string("/proc/sys/kernel/hostname").ok().map(|h| h.trim().to_string()))
+        .unwrap_or_else(|| "machine".into())
+}
+
+fn remote(p: &str) -> String {
+    crate::profile::field(p, "sync_remote")
+}
+
+// ---------- git ----------
+
+/// git в клоне: git профиля (ssh-ключ, hooksPath с проверкой remotes), без вопросов в терминал.
+/// net — сетевая команда: под timeout, чтобы без сети не висеть.
+fn git_cmd(p: &str, dir: &Path, net: bool) -> Command {
+    let mut c = if net { let mut c = Command::new("timeout"); c.args(["90", "git"]); c } else { Command::new("git") };
+    c.arg("-C").arg(dir)
+        .args(["-c", &format!("user.name={}", machine()), "-c", "user.email=nest@localhost", "-c", "core.quotePath=false"])
+        .env("GIT_TERMINAL_PROMPT", "0");
+    if let Some(g) = crate::profile::gitconfig(p) { c.env("GIT_CONFIG_GLOBAL", g); }
+    c
+}
+
+fn git(p: &str, dir: &Path, args: &[&str]) -> Result<String, String> {
+    run(git_cmd(p, dir, false).args(args), args)
+}
+
+fn git_net(p: &str, dir: &Path, args: &[&str]) -> Result<String, String> {
+    run(git_cmd(p, dir, true).args(args), args)
+}
+
+fn run(c: &mut Command, args: &[&str]) -> Result<String, String> {
+    let o = c.output().map_err(|e| e.to_string())?;
+    if o.status.success() { Ok(String::from_utf8_lossy(&o.stdout).into_owned()) }
+    else { Err(format!("git {}: {}", args.first().unwrap_or(&""), String::from_utf8_lossy(&o.stderr).trim())) }
+}
+
+fn show(p: &str, dir: &Path, rev: &str, path: &str) -> Option<Vec<u8>> {
+    let o = git_cmd(p, dir, false).args(["show", &format!("{rev}:{path}")]).output().ok()?;
+    o.status.success().then_some(o.stdout)
+}
+
+fn branch(p: &str, dir: &Path) -> String {
+    git(p, dir, &["symbolic-ref", "--short", "HEAD"]).map(|s| s.trim().to_string()).unwrap_or_else(|_| "main".into())
+}
+
+fn has_rev(p: &str, dir: &Path, rev: &str) -> bool {
+    git(p, dir, &["rev-parse", "--verify", "-q", &format!("{rev}^{{commit}}")]).is_ok()
+}
+
+fn count(p: &str, dir: &Path, range: &str, path: Option<&str>) -> usize {
+    let mut a = vec!["rev-list", "--count", range];
+    if let Some(x) = path { a.extend(["--", x]); }
+    git(p, dir, &a).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0)
+}
+
+// ---------- что синхронизируем ----------
+
+/// (путь в клоне, настоящее место) — файл или папка.
+fn roots(p: &str) -> Vec<(String, PathBuf)> {
+    let c = crate::rules::conf_dir();
+    let mut v: Vec<(String, PathBuf)> = ["rules.md", "plugins", "settings.json", "actions", "config", "skills", "mcp"]
+        .iter().map(|f| (format!("config/{f}"), c.join(f))).collect();
+    for f in [format!("rules/{p}.md"), format!("plugins-{p}"), format!("settings-{p}.json"), format!("skills-{p}"), format!("mcp-{p}")] {
+        v.push((format!("config/{f}"), c.join(&f)));
+    }
+    v.push(("bots".into(), crate::bots::bots_dir(p)));
+    v
+}
+
+/// Не берём: .git, итоги запусков джобов, локальные настройки и всё, что по имени похоже на секрет или ключ.
+fn skip(rel: &str) -> bool {
+    rel.split('/').any(|c| {
+        let l = c.to_lowercase();
+        c == ".git" || c == "node_modules" || l.ends_with(".last") || l == "settings.local.json"
+            || l == ".env" || l.starts_with(".env.") || l.ends_with(".pem") || l.ends_with(".key") || l.ends_with(".p12")
+            || l.starts_with("id_rsa") || l.starts_with("id_ed25519") || l.starts_with("id_ecdsa")
+            || l.contains("secret") || l.contains("token") || l.contains("credential") || l == "auth.json"
+    })
+}
+
+/// Файлы под base (base — файл: одна пустая строка). Ссылки не идём: в зеркало — только обычные файлы.
+fn walk(base: &Path) -> BTreeSet<String> {
+    fn go(dir: &Path, pre: &str, out: &mut BTreeSet<String>) {
+        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let Ok(name) = e.file_name().into_string() else { continue };
+            let rel = if pre.is_empty() { name } else { format!("{pre}/{name}") };
+            let Ok(t) = e.file_type() else { continue };
+            if skip(&rel) { continue; }
+            if t.is_dir() { go(&e.path(), &rel, out); } else if t.is_file() { out.insert(rel); }
+        }
+    }
+    let mut out = BTreeSet::new();
+    match fs::symlink_metadata(base) {
+        Ok(m) if m.is_file() => { out.insert(String::new()); }
+        Ok(m) if m.is_dir() => go(base, "", &mut out),
+        _ => {}
+    }
+    out
+}
+
+fn join(base: &Path, rel: &str) -> PathBuf {
+    if rel.is_empty() { base.to_path_buf() } else { base.join(rel) }
+}
+
+fn copy(from: &Path, to: &Path) -> Result<(), String> {
+    if let Some(d) = to.parent() { fs::create_dir_all(d).map_err(|e| e.to_string())?; }
+    fs::copy(from, to).map(|_| ()).map_err(|e| format!("{}: {e}", to.display()))
+}
+
+fn write(to: &Path, data: &[u8]) -> Result<(), String> {
+    if let Some(d) = to.parent() { fs::create_dir_all(d).map_err(|e| e.to_string())?; }
+    fs::write(to, data).map_err(|e| format!("{}: {e}", to.display()))
+}
+
+/// Настоящие места → клон. Возвращает изменения («+ путь», «~ путь», «- путь»); dry — только посчитать.
+fn collect(p: &str, dir: &Path, dry: bool) -> Result<Vec<String>, String> {
+    let mut ch = vec![];
+    for (rel, real) in roots(p) {
+        let base = dir.join(&rel);
+        let (have, had) = (walk(&real), walk(&base));
+        for f in &have {
+            let (src, dst) = (join(&real, f), join(&base, f));
+            let path = if f.is_empty() { rel.clone() } else { format!("{rel}/{f}") };
+            match fs::read(&dst) {
+                Ok(old) if fs::read(&src).map(|n| n == old).unwrap_or(true) => continue,
+                Ok(_) => ch.push(format!("~ {path}")),
+                Err(_) => ch.push(format!("+ {path}")),
+            }
+            if !dry { copy(&src, &dst)?; }
+        }
+        for f in had.difference(&have) {
+            ch.push(format!("- {}", if f.is_empty() { rel.clone() } else { format!("{rel}/{f}") }));
+            if !dry { let _ = fs::remove_file(join(&base, f)); }
+        }
+    }
+    for (name, v) in [("profile.json", profile_json(p)), ("bots.json", bots_json(p)), ("projects.json", projects_json(p, dir))] {
+        let text = serde_json::to_string_pretty(&v).unwrap() + "\n";
+        let path = dir.join(name);
+        match fs::read_to_string(&path) {
+            Ok(old) if old == text => continue,
+            Ok(_) => ch.push(format!("~ {name}")),
+            Err(_) => ch.push(format!("+ {name}")),
+        }
+        if !dry { write(&path, text.as_bytes())?; }
+    }
+    Ok(ch)
+}
+
+/// Переносимое из профиля: без путей к ключу и ssh config (они свои у каждой машины).
+fn profile_json(p: &str) -> Value {
+    let pr = crate::profile::get(p);
+    json!({ "color": pr.color, "git_name": pr.git_name, "git_email": pr.git_email, "remotes": pr.remotes })
+}
+
+/// Боты профиля: имя → агент (чтобы на новой машине завести их в реестр nest).
+fn bots_json(p: &str) -> Value {
+    let mut m = Map::new();
+    for e in fs::read_dir(crate::bots::bots_dir(p)).into_iter().flatten().flatten() {
+        let Ok(name) = e.file_name().into_string() else { continue };
+        if !e.path().is_dir() || name.starts_with('.') { continue; }
+        let agent = crate::reg::load(&name).filter(|w| w.bot).map(|w| w.agent).unwrap_or_else(|| "claude".into());
+        m.insert(name, json!({ "agent": agent }));
+    }
+    Value::Object(m)
+}
+
+/// Проекты: имя → origin. Объединение с тем, что уже в клоне: на этой машине может не быть проекта другой.
+// shortcut: проект отсюда не убрать (только руками в клоне), если понадобится — `nest sync forget-project`
+fn projects_json(p: &str, dir: &Path) -> Value {
+    let mut m: Map<String, Value> = fs::read_to_string(dir.join("projects.json")).ok()
+        .and_then(|t| serde_json::from_str(&t).ok()).and_then(|v: Value| v.as_object().cloned()).unwrap_or_default();
+    let base = crate::util::expand(&crate::profile::get(p).projects);
+    for e in fs::read_dir(&base).into_iter().flatten().flatten() {
+        let Ok(name) = e.file_name().into_string() else { continue };
+        let o = Command::new("git").arg("-C").arg(e.path()).args(["remote", "get-url", "origin"]).output();
+        let Ok(o) = o else { continue };
+        if !o.status.success() { continue; }
+        let url = strip_userinfo(String::from_utf8_lossy(&o.stdout).trim());
+        if !url.is_empty() { m.insert(name, json!(url)); }
+    }
+    Value::Object(m)
+}
+
+/// https://user:token@host/… → https://host/… (токен в адресе не должен уехать в репозиторий).
+fn strip_userinfo(url: &str) -> String {
+    if let Some((scheme, rest)) = url.split_once("://") {
+        if let Some((cred, tail)) = rest.split_once('@') {
+            if !cred.contains('/') && cred.contains(':') { return format!("{scheme}://{tail}"); }
+        }
+    }
+    url.to_string()
+}
+
+// ---------- раскладка пришедшего ----------
+
+/// Что поменялось old → new в клоне — в настоящие места. Локальный файл, отличающийся и от старой, и от
+/// новой версии, не затираем молча: он уходит в «<файл>.conflict-<эта машина>». Возвращает (сделано, конфликты).
+fn apply(p: &str, dir: &Path, old: Option<&str>, new: &str) -> Result<(Vec<String>, Vec<String>), String> {
+    let out = git_cmd(p, dir, false).args(["diff", "--name-status", "--no-renames", "-z", old.unwrap_or(EMPTY_TREE), new])
+        .output().map_err(|e| e.to_string())?;
+    let raw = String::from_utf8_lossy(&out.stdout).into_owned();
+    let parts: Vec<&str> = raw.split('\0').collect();
+    let roots = roots(p);
+    let (mut done, mut conflicts, mut bots) = (vec![], vec![], BTreeSet::new());
+    for pair in parts.chunks(2) {
+        let [st, path] = pair else { continue };
+        if path.is_empty() { continue; }
+        match *path {
+            "profile.json" => { if apply_profile(p, dir) { done.push("профиль".into()); } continue; }
+            "bots.json" | "projects.json" => continue,
+            _ => {}
+        }
+        let Some((rel, real)) = roots.iter().find(|(r, _)| path == r || path.starts_with(&format!("{r}/"))) else { continue };
+        let sub = path[rel.len()..].trim_start_matches('/');
+        if skip(sub) { continue; }
+        let real = join(real, sub);
+        if rel == "bots" { if let Some(b) = sub.split('/').next() { bots.insert(b.to_string()); } }
+        let before = old.and_then(|o| show(p, dir, o, path));
+        let cur = fs::read(&real).ok();
+        if st.starts_with('D') {
+            // удалено там; здесь файл тот же, что был, — удаляем, поменялся — оставляем
+            if cur.is_some() && cur == before { let _ = fs::remove_file(&real); done.push(format!("- {path}")); }
+            continue;
+        }
+        let src = dir.join(path);
+        let now_ = fs::read(&src).ok();
+        if cur.is_some() && cur != before && cur != now_ {
+            let keep = PathBuf::from(format!("{}.conflict-{}", real.display(), machine()));
+            write(&keep, cur.as_deref().unwrap())?;
+            conflicts.push(tilde(&keep));
+        }
+        if cur != now_ { copy(&src, &real)?; done.push(format!("{} {path}", if cur.is_some() { "~" } else { "+" })); }
+    }
+    for b in bots { done.extend(restore_bot(p, dir, &b)); }
+    Ok((done, conflicts))
+}
+
+fn apply_profile(p: &str, dir: &Path) -> bool {
+    let Some(v) = fs::read_to_string(dir.join("profile.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return false };
+    let mut pr = crate::profile::get(p);
+    let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let remotes: Vec<String> = v.get("remotes").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+    let next = (s("color"), s("git_name"), s("git_email"), remotes);
+    if (pr.color.clone(), pr.git_name.clone(), pr.git_email.clone(), pr.remotes.clone()) == next { return false; }
+    (pr.color, pr.git_name, pr.git_email, pr.remotes) = next;
+    if pr.color.is_empty() { pr.color = "accent".into(); }
+    crate::profile::save(&pr).is_ok()
+}
+
+/// Бот пришёл с другой машины: запись в реестре nest (спит — разговор начнётся заново), свой git, таймеры джобов.
+fn restore_bot(p: &str, dir: &Path, name: &str) -> Vec<String> {
+    let bdir = crate::bots::bots_dir(p).join(name);
+    if !bdir.is_dir() { return crate::bots::sync_timers(name); }
+    let mut out = vec![];
+    if crate::reg::load(name).is_none() && crate::ws::valid_name(name) {
+        let agent = fs::read_to_string(dir.join("bots.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|v| v[name]["agent"].as_str().map(str::to_string)).unwrap_or_else(|| "claude".into());
+        let kind = crate::agents::Kind::parse(&agent);
+        let acc = crate::profile::pick(p, &kind, "").ok().flatten();
+        let d = bdir.to_string_lossy().into_owned();
+        if let Some(a) = &acc { crate::util::trust(&d, a); }
+        crate::reg::save(&crate::reg::Ws { name: name.into(), dir: d, created: now(), agent: kind.key(), session: String::new(),
+            task: String::new(), touched: now(), title: String::new(), bot: true, profile: p.into(),
+            account: acc.map(|a| a.name).unwrap_or_default(), parent: String::new(), asked: now(), side_off: false });
+        out.push(format!("бот «{name}» заведён в nest"));
+    }
+    if !bdir.join(".git").exists() {
+        for a in [&["init", "-q"][..], &["add", "-A"], &["commit", "-qm", "бот с другой машины (nest sync)"]] {
+            let _ = Command::new("git").arg("-C").arg(&bdir).args(["-c", "user.name=nest", "-c", "user.email=nest@localhost"]).args(a).output();
+        }
+    }
+    out.extend(crate::bots::sync_timers(name));
+    out
+}
+
+// ---------- проверки перед push ----------
+
+/// Секреты в индексе (staged) или в коммитах range. Нашёл — Err со списком «файл:строка (правило)», без самих значений.
+fn gitleaks(dir: &Path, range: Option<&str>) -> Result<(), String> {
+    if dir.join(".gitleaks.toml").exists() {
+        return Err(".gitleaks.toml в клоне — свои правила gitleaks не принимаем, убери файл".into());
+    }
+    let report = dir.join(".git/nest-gitleaks.json");
+    let mut c = Command::new("gitleaks");
+    c.arg(if range.is_some() { "detect" } else { "protect" }).args(["--no-banner", "--redact", "--exit-code", "3", "-f", "json", "-r"]).arg(&report).arg("-s").arg(dir);
+    match range { Some(r) => { c.arg(format!("--log-opts={r}")); } None => { c.arg("--staged"); } }
+    let o = c.output().map_err(|_| "нет gitleaks (sudo apt install gitleaks) — без проверки на секреты не отправляю".to_string())?;
+    let text = fs::read_to_string(&report).unwrap_or_default();
+    let _ = fs::remove_file(&report);
+    match o.status.code() {
+        Some(0) => Ok(()),
+        Some(3) => {
+            let found: Vec<String> = serde_json::from_str::<Value>(&text).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default().iter()
+                .map(|f| format!("{}:{} ({})", f["File"].as_str().unwrap_or("?"), f["StartLine"], f["RuleID"].as_str().unwrap_or("?"))).collect();
+            Err(format!("gitleaks нашёл похожее на секрет — не отправляю:\n  {}", found.join("\n  ")))
+        }
+        _ => Err(format!("gitleaks не отработал: {}", String::from_utf8_lossy(&o.stderr).trim())),
+    }
+}
+
+/// (хост, путь проекта) из адреса remote; локальный путь/file:// — None.
+fn host_path(url: &str) -> Option<(String, String)> {
+    let (host, path) = if let Some(rest) = url.split_once("://").filter(|(s, _)| *s != "file").map(|(_, r)| r) {
+        let (hp, path) = rest.split_once('/')?;
+        let host = hp.rsplit('@').next()?.split(':').next()?;
+        (host.to_string(), path.to_string())
+    } else if !url.starts_with('/') && !url.starts_with("file:") && url.contains(':') {
+        let (h, path) = url.split_once(':')?;
+        (h.rsplit('@').next()?.to_string(), path.to_string())
+    } else {
+        return None;
+    };
+    Some((host, path.trim_end_matches('/').trim_end_matches(".git").to_string()))
+}
+
+fn urlencode(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// Репозиторий должен быть приватным: анонимный запрос к API хостинга обязан вернуть 404.
+/// NEST_SYNC_API — подменить адрес API (проверка в песочнице).
+fn check_private(url: &str) -> Result<(), String> {
+    let api = std::env::var("NEST_SYNC_API").ok().filter(|a| !a.is_empty());
+    let Some((host, path)) = host_path(url).or_else(|| api.as_ref().map(|_| ("local".into(), url.trim_end_matches(".git").to_string()))) else {
+        return Ok(()); // локальная папка — не публикация
+    };
+    let q = match (&api, host.as_str()) {
+        (Some(a), _) => format!("{a}/projects/{}", urlencode(&path)),
+        (None, "github.com") => format!("https://api.github.com/repos/{path}"),
+        (None, h) => format!("https://{h}/api/v4/projects/{}", urlencode(&path)),
+    };
+    let o = Command::new("curl").args(["-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "15", &q]).output()
+        .map_err(|_| "нет curl — не могу проверить, что репозиторий приватный".to_string())?;
+    match String::from_utf8_lossy(&o.stdout).trim() {
+        "404" => Ok(()),
+        "200" => Err(format!("репозиторий {host}:{path} виден без входа (публичный) — не отправляю. Сделай его приватным.")),
+        c => Err(format!("не удалось проверить приватность {host}:{path} (ответ {c}) — не отправляю")),
+    }
+}
+
+// ---------- слияние ----------
+
+/// Слить пришедшее. Конфликт: своя версия на месте, пришедшая — «<файл>.conflict-<её машина>»;
+/// projects.json/bots.json — объединение, profile.json — своё. Возвращает конфликтные файлы (пути в клоне).
+fn merge(p: &str, dir: &Path, upstream: &str) -> Result<Vec<String>, String> {
+    if git(p, dir, &["merge", "-q", "--no-edit", upstream]).is_ok() { return Ok(vec![]); }
+    let un = git(p, dir, &["diff", "--name-only", "-z", "--diff-filter=U"]).unwrap_or_default();
+    let un: Vec<String> = un.split('\0').filter(|s| !s.is_empty()).map(str::to_string).collect();
+    if un.is_empty() {
+        let _ = git(p, dir, &["merge", "--abort"]);
+        return Err("git merge не удался (не конфликт) — клон оставлен как был".into());
+    }
+    let theirs_machine: String = git(p, dir, &["log", "-1", "--format=%an", "MERGE_HEAD"]).unwrap_or_default().trim()
+        .chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    let mut conflicts = vec![];
+    for path in &un {
+        let (ours, theirs) = (show(p, dir, ":2", path), show(p, dir, ":3", path));
+        let f = dir.join(path);
+        match path.as_str() {
+            "projects.json" | "bots.json" => {
+                let obj = |b: &Option<Vec<u8>>| b.as_ref().and_then(|b| serde_json::from_slice::<Value>(b).ok())
+                    .and_then(|v| v.as_object().cloned()).unwrap_or_default();
+                let mut m = obj(&theirs);
+                m.extend(obj(&ours));
+                write(&f, (serde_json::to_string_pretty(&Value::Object(m)).unwrap() + "\n").as_bytes())?;
+            }
+            _ => match (&ours, &theirs) {
+                (Some(o), Some(t)) => {
+                    write(&f, o)?;
+                    if o != t || path == "profile.json" {
+                        let side = format!("{path}.conflict-{theirs_machine}");
+                        write(&dir.join(&side), t)?;
+                        git(p, dir, &["add", "--", &side])?;
+                        conflicts.push(path.clone());
+                    }
+                }
+                // удалено с одной стороны, изменено с другой — изменённое остаётся
+                (Some(x), None) | (None, Some(x)) => write(&f, x)?,
+                (None, None) => { let _ = git(p, dir, &["rm", "-q", "--cached", "--", path]); continue; }
+            },
+        }
+        git(p, dir, &["add", "--", path])?;
+    }
+    git(p, dir, &["commit", "-q", "--no-edit", "-m", &format!("{}: слияние с {theirs_machine}, конфликтов {}", machine(), conflicts.len())])?;
+    Ok(conflicts)
+}
+
+// ---------- команды ----------
+
+struct Lock(PathBuf);
+impl Drop for Lock { fn drop(&mut self) { let _ = fs::remove_file(&self.0); } }
+
+fn lock(p: &str) -> Result<Lock, String> {
+    let f = state_dir().join("sync").join(format!("{p}.lock"));
+    let _ = fs::create_dir_all(f.parent().unwrap());
+    if let Ok(pid) = fs::read_to_string(&f) {
+        if Path::new(&format!("/proc/{}", pid.trim())).exists() { return Err("синхронизация этого профиля уже идёт".into()); }
+        let _ = fs::remove_file(&f);
+    }
+    fs::OpenOptions::new().write(true).create_new(true).open(&f).map_err(|_| "синхронизация этого профиля уже идёт".to_string())?;
+    let _ = fs::write(&f, std::process::id().to_string());
+    Ok(Lock(f))
+}
+
+fn stamp_file(p: &str) -> PathBuf {
+    state_dir().join("sync").join(format!("{p}.last"))
+}
+
+fn summary_line(ch: &[String]) -> String {
+    let names: Vec<&str> = ch.iter().take(8).map(|c| c.get(2..).unwrap_or(c)).collect();
+    format!("{} изм.: {}{}", ch.len(), names.join(", "), if ch.len() > 8 { ", …" } else { "" })
+}
+
+/// nest sync: собрать → commit → fetch/merge → разложить → push. Ok — что сделано (строки для вывода).
+pub fn sync(p: &str) -> Result<Vec<String>, String> {
+    let dir = clone_dir(p);
+    if !dir.join(".git").is_dir() {
+        return Err(format!("синхронизация профиля «{p}» не настроена: nest sync setup <url> (первая машина) или nest sync clone <url>"));
+    }
+    let _l = lock(p)?;
+    let mut out = vec![];
+    if dir.join(".git/MERGE_HEAD").exists() { let _ = git(p, &dir, &["merge", "--abort"]); }
+    // 1. своё — в клон и коммитом
+    let ch = collect(p, &dir, false)?;
+    git(p, &dir, &["add", "-A"])?;
+    if git(p, &dir, &["diff", "--cached", "--quiet"]).is_err() {
+        if let Err(e) = gitleaks(&dir, None) {
+            let _ = git(p, &dir, &["reset", "-q"]);
+            return Err(e);
+        }
+        let stamp = crate::util::stamp(now());
+        git(p, &dir, &["commit", "-q", "-m", &format!("{} {stamp}: {}", machine(), summary_line(&ch))])?;
+        out.push(format!("отсюда: {}", summary_line(&ch)));
+    }
+    // 2. чужое — слить и разложить (только то, что поменялось в слиянии)
+    git_net(p, &dir, &["fetch", "-q", "origin"]).map_err(|e| format!("нет связи с remote ({e}) — локальный коммит останется до следующего раза"))?;
+    let b = branch(p, &dir);
+    let up = format!("origin/{b}");
+    let mut conflicts = vec![];
+    if has_rev(p, &dir, &up) {
+        if !has_rev(p, &dir, "HEAD") {
+            git(p, &dir, &["reset", "-q", "--hard", &up])?; // здесь ещё ничего не было
+            let (done, c) = apply(p, &dir, None, "HEAD")?;
+            out.extend(done.into_iter().map(|d| format!("оттуда: {d}")));
+            conflicts.extend(c);
+        } else if count(p, &dir, &format!("HEAD..{up}"), None) > 0 {
+            let old = git(p, &dir, &["rev-parse", "HEAD"])?.trim().to_string();
+            let merged = merge(p, &dir, &up)?;
+            let (done, c) = apply(p, &dir, Some(&old), "HEAD")?;
+            out.extend(done.into_iter().map(|d| format!("оттуда: {d}")));
+            conflicts.extend(c);
+            conflicts.extend(merged.iter().map(|m| format!("{m} (пришедшая версия — рядом, .conflict-*)")));
+        }
+    }
+    // 3. отправить — только в приватный и без секретов
+    let ahead = if has_rev(p, &dir, &up) { count(p, &dir, &format!("{up}..HEAD"), None) } else { count(p, &dir, "HEAD", None) };
+    if ahead > 0 {
+        check_private(&remote_url(p, &dir))?;
+        gitleaks(&dir, Some(&if has_rev(p, &dir, &up) { format!("{up}..HEAD") } else { "HEAD".into() }))?;
+        git_net(p, &dir, &["push", "-q", "-u", "origin", &format!("HEAD:{b}")])?;
+        out.push(format!("отправлено коммитов: {ahead}"));
+    }
+    let _ = fs::write(stamp_file(p), now().to_string());
+    if !conflicts.is_empty() {
+        let text = format!("обе версии сохранены, разберись и удали лишнюю:\n{}", conflicts.join("\n"));
+        crate::inbox::add("nest-sync", &format!("конфликт синхронизации профиля {p}"), &text);
+        fire("notify-send", &["-a", "nest", "-u", "critical", "nest sync: конфликт", &text]);
+        crate::hook::bar_refresh();
+        out.push(format!("КОНФЛИКТ — {text}"));
+    }
+    if out.is_empty() { out.push("всё совпадает".into()); }
+    crate::util::log("sync.log", &format!("{p}: {}", out.join("; ")));
+    Ok(out)
+}
+
+fn remote_url(p: &str, dir: &Path) -> String {
+    git(p, dir, &["remote", "get-url", "origin"]).map(|s| s.trim().to_string()).unwrap_or_else(|_| remote(p))
+}
+
+/// Первая машина: пустой репозиторий на remote, клон, первый sync.
+fn setup(p: &str, url: &str) -> Result<Vec<String>, String> {
+    let dir = clone_dir(p);
+    if dir.join(".git").exists() { return Err(format!("клон уже есть: {} (адрес: {})", tilde(&dir), remote_url(p, &dir))); }
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let init = || -> Result<(), String> {
+        git(p, &dir, &["init", "-q", "-b", "main"])?;
+        git(p, &dir, &["remote", "add", "origin", url])?;
+        let heads = git_net(p, &dir, &["ls-remote", "--heads", "origin"])?;
+        if !heads.trim().is_empty() {
+            return Err("в репозитории уже что-то есть — на этой машине: nest sync clone <url>".into());
+        }
+        check_private(url)
+    };
+    if let Err(e) = init() { let _ = fs::remove_dir_all(&dir); return Err(e); }
+    crate::profile::set_field(p, "sync_remote", url)?;
+    sync(p)
+}
+
+/// Новая машина: клон и раскладка всего.
+fn clone(p: &str, url: &str) -> Result<Vec<String>, String> {
+    let dir = clone_dir(p);
+    if dir.join(".git").exists() { return Err(format!("клон уже есть: {} — просто nest sync", tilde(&dir))); }
+    if dir.exists() { let _ = fs::remove_dir(&dir); } // пустая — убрать; непустую git clone не тронет
+    fs::create_dir_all(dir.parent().unwrap()).map_err(|e| e.to_string())?;
+    check_private(url)?;
+    let o = git_cmd(p, dir.parent().unwrap(), true).args(["clone", "-q", url]).arg(&dir).output().map_err(|e| e.to_string())?;
+    if !o.status.success() { return Err(format!("git clone: {}", String::from_utf8_lossy(&o.stderr).trim())); }
+    crate::profile::set_field(p, "sync_remote", url)?;
+    let _l = lock(p)?;
+    let mut out = vec![];
+    if !has_rev(p, &dir, "HEAD") {
+        // HEAD remote указывает на несуществующую ветку (голый репо с master, а пушили main) — взять main или первую
+        let rb = git(p, &dir, &["branch", "-r", "--format=%(refname:short)"]).unwrap_or_default();
+        let list: Vec<&str> = rb.lines().filter(|l| l.starts_with("origin/") && *l != "origin/HEAD").collect();
+        if let Some(b) = list.iter().find(|l| **l == "origin/main").or(list.first()) {
+            git(p, &dir, &["checkout", "-q", "-B", b.trim_start_matches("origin/"), b])?;
+        }
+    }
+    if has_rev(p, &dir, "HEAD") {
+        let (done, conflicts) = apply(p, &dir, None, "HEAD")?;
+        out.push(format!("разложено: {}", done.len()));
+        if !conflicts.is_empty() {
+            let text = format!("здесь уже были другие версии — сохранены рядом:\n{}", conflicts.join("\n"));
+            crate::inbox::add("nest-sync", &format!("nest sync clone: профиль {p}"), &text);
+            out.push(text);
+        }
+    }
+    let _ = fs::write(stamp_file(p), now().to_string());
+    // проекты не копируем — подсказать, какие клонировать
+    let base = crate::profile::get(p).projects;
+    if let Some(m) = fs::read_to_string(dir.join("projects.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v.as_object().cloned()) {
+        for (name, url) in m {
+            if !crate::util::expand(&base).join(&name).exists() {
+                out.push(format!("проект: git clone {} {base}/{name}", url.as_str().unwrap_or("")));
+            }
+        }
+    }
+    out.push("дальше: nest setup (хуки, скиллы, MCP), вход в аккаунты — nest account login <имя>; секреты MCP — nest mcp secret".into());
+    Ok(out)
+}
+
+pub struct Status { pub local: usize, pub ahead: usize, pub behind: usize, pub last: u64, pub machine: String, pub fetched: Option<bool> }
+
+pub fn status(p: &str, fetch: bool) -> Option<Status> {
+    let dir = clone_dir(p);
+    if !dir.join(".git").is_dir() { return None; }
+    let fetched = fetch.then(|| git_net(p, &dir, &["fetch", "-q", "origin"]).is_ok());
+    let up = format!("origin/{}", branch(p, &dir));
+    let has_up = has_rev(p, &dir, &up);
+    let local = collect(p, &dir, true).map(|c| c.len()).unwrap_or(0);
+    let ahead = if has_up { count(p, &dir, &format!("{up}..HEAD"), None) } else { count(p, &dir, "HEAD", None) };
+    let behind = if has_up && has_rev(p, &dir, "HEAD") { count(p, &dir, &format!("HEAD..{up}"), None) } else if has_up { 1 } else { 0 };
+    let last = fs::read_to_string(stamp_file(p)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    let rev = if has_up { up.as_str() } else { "HEAD" };
+    let machine = git(p, &dir, &["log", "-1", "--format=%an", rev]).map(|s| s.trim().to_string()).unwrap_or_default();
+    Some(Status { local, ahead, behind, last, machine, fetched })
+}
+
+/// Строка для экрана профилей (без сети): «не настроена» / «всё отправлено · 2ч назад» / «есть неотправленное».
+pub fn summary(p: &str) -> String {
+    match status(p, false) {
+        None => "не настроена (nest sync setup <url>)".into(),
+        Some(s) => {
+            let mut parts = vec![];
+            if s.local + s.ahead > 0 { parts.push(format!("неотправлено: {} файл., {} комм.", s.local, s.ahead)); }
+            if s.behind > 0 { parts.push(format!("на remote новее: {} комм.", s.behind)); }
+            if parts.is_empty() { parts.push("всё отправлено".into()); }
+            if s.last > 0 { parts.push(format!("синхр. {} назад", crate::util::age(s.last))); }
+            if !s.machine.is_empty() { parts.push(format!("последний коммит — {}", s.machine)); }
+            parts.join(" · ")
+        }
+    }
+}
+
+/// summary() для экрана профилей: он перерисовывается часто, а summary зовёт git — не чаще раза в 10 с.
+pub fn summary_cached(p: &str) -> String {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Vec<(String, std::time::Instant, String)>> = Mutex::new(vec![]);
+    let mut c = CACHE.lock().unwrap();
+    if let Some((_, t, s)) = c.iter().find(|(n, _, _)| n == p) {
+        if t.elapsed().as_secs() < 10 { return s.clone(); }
+    }
+    let s = summary(p);
+    c.retain(|(n, _, _)| n != p);
+    c.push((p.to_string(), std::time::Instant::now(), s.clone()));
+    s
+}
+
+/// Бот запускается: если на remote его память новее (кто-то работал с ним на другой машине) — предупредить.
+/// fetch — не чаще раза в BOT_CHECK_EVERY (метка — mtime файла). Вызывается в фоне (ws::wake, bots::run).
+fn bot_check(bot: &str) {
+    let Some(w) = crate::reg::load(bot).filter(|w| w.bot) else { return };
+    let p = w.profile_name();
+    let dir = clone_dir(&p);
+    if !dir.join(".git").is_dir() { return; }
+    let mark = state_dir().join("sync").join(format!("{p}.fetch"));
+    let fresh = fs::metadata(&mark).and_then(|m| m.modified()).ok()
+        .and_then(|t| t.elapsed().ok()).map(|e| e.as_secs() < BOT_CHECK_EVERY).unwrap_or(false);
+    if !fresh {
+        let _ = fs::create_dir_all(mark.parent().unwrap());
+        let _ = fs::write(&mark, "");
+        if git_net(&p, &dir, &["fetch", "-q", "origin"]).is_err() { return; }
+    }
+    let up = format!("origin/{}", branch(&p, &dir));
+    if !has_rev(&p, &dir, &up) { return; }
+    let n = if has_rev(&p, &dir, "HEAD") { count(&p, &dir, &format!("HEAD..{up}"), Some(&format!("bots/{bot}"))) } else { 1 };
+    if n > 0 {
+        let m = format!("на remote память бота «{bot}» новее ({n} комм. с другой машины) — сначала nest sync, иначе получится развилка");
+        crate::util::log("sync.log", &m);
+        fire("notify-send", &["-a", "nest", "-u", "critical", "nest sync", &m]);
+    }
+}
+
+/// Запустить bot_check в фоне (не задерживать открытие бота сетью).
+pub fn bot_check_bg(bot: &str) {
+    if !clone_dir(&crate::reg::load(bot).map(|w| w.profile_name()).unwrap_or_default()).join(".git").is_dir() { return; }
+    let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "nest".into());
+    fire(&exe, &["sync", "bot-check", bot]);
+}
+
+/// При выключении (nest-sync-remind.service, ExecStop): только локально, без сети — есть неотправленное → лог + уведомление.
+fn remind() {
+    for e in fs::read_dir(data_dir().join("sync")).into_iter().flatten().flatten() {
+        let Ok(p) = e.file_name().into_string() else { continue };
+        let Some(s) = status(&p, false) else { continue };
+        if s.local + s.ahead > 0 {
+            let m = format!("профиль {p} не отправлен: {} файл. изменено, {} коммитов не отправлено — nest sync", s.local, s.ahead);
+            crate::util::log("sync.log", &m);
+            fire("notify-send", &["-a", "nest", "nest sync", &m]);
+        }
+    }
+}
+
+fn print(r: Result<Vec<String>, String>) -> i32 {
+    match r {
+        Ok(lines) => { for l in lines { println!("{l}"); } 0 }
+        Err(e) => { eprintln!("nest sync: {e}"); 1 }
+    }
+}
+
+pub fn cli(rest: &[&str]) -> i32 {
+    let mut p = crate::profile::current();
+    let mut args = vec![];
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        if *a == "--profile" { p = it.next().map(|s| s.to_string()).unwrap_or_default(); } else { args.push(*a); }
+    }
+    if !crate::profile::exists(&p) { eprintln!("nest: нет профиля «{p}»"); return 1; }
+    match args.as_slice() {
+        [] => print(sync(&p)),
+        ["setup", url] => print(setup(&p, url)),
+        ["clone", url] => print(clone(&p, url)),
+        ["status", flags @ ..] => {
+            let short = flags.contains(&"--short");
+            let Some(s) = status(&p, !flags.contains(&"--no-fetch")) else {
+                println!("{}", if short { "none".to_string() } else { format!("синхронизация профиля «{p}» не настроена: nest sync setup <url>") });
+                return 0;
+            };
+            let fetch = match s.fetched { Some(true) => "ok", Some(false) => "fail", None => "skip" };
+            if short {
+                println!("local={} ahead={} behind={} last={} machine={} fetch={fetch}", s.local, s.ahead, s.behind, s.last, s.machine);
+            } else {
+                println!("профиль {p} ↔ {}", remote_url(&p, &clone_dir(&p)));
+                println!("  изменено здесь (не собрано): {}", s.local);
+                println!("  коммитов не отправлено:      {}", s.ahead);
+                println!("  на remote новее:             {}{}", s.behind, if s.fetched == Some(false) { " (fetch не удался — данные старые)" } else { "" });
+                println!("  последняя синхронизация:     {}", if s.last > 0 { format!("{} назад", crate::util::age(s.last)) } else { "не было".into() });
+                println!("  последний коммит — машина:   {}", if s.machine.is_empty() { "—" } else { &s.machine });
+            }
+            0
+        }
+        ["bot-check", bot] => { bot_check(bot); 0 }
+        ["remind"] => { remind(); 0 }
+        _ => {
+            eprintln!("nest sync [--profile П] · sync setup <url> · sync clone <url> · sync status [--short] [--no-fetch]");
+            2
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn parse() {
+        assert_eq!(host_path("git@gitlab.com:deellaydev/nest-deellay.git"), Some(("gitlab.com".into(), "deellaydev/nest-deellay".into())));
+        assert_eq!(host_path("ssh://git@gitlab.com:22/a/b.git"), Some(("gitlab.com".into(), "a/b".into())));
+        assert_eq!(host_path("https://github.com/a/b"), Some(("github.com".into(), "a/b".into())));
+        assert_eq!(host_path("/var/tmp/x.git"), None);
+        assert_eq!(host_path("file:///var/tmp/x.git"), None);
+        assert_eq!(urlencode("deellaydev/nest-deellay"), "deellaydev%2Fnest-deellay");
+        assert_eq!(strip_userinfo("https://u:tok@gitlab.com/a/b.git"), "https://gitlab.com/a/b.git");
+        assert!(skip("DelyOS/memory/api-token.md") && skip("x/.git/config") && skip("x/jobs/1.last") && !skip("DelyOS/MEMORY.md"));
+    }
+}
