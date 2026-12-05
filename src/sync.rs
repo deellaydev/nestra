@@ -131,13 +131,16 @@ fn join(base: &Path, rel: &str) -> PathBuf {
 }
 
 fn copy(from: &Path, to: &Path) -> Result<(), String> {
+    // из дома агента — только его файлы (ссылку, подложенную после обхода, не читаем); в дом агента — от его имени
+    if !crate::iso::may_read(from) { return Err(format!("{}: ведёт вне дома агента — пропущен", from.display())); }
+    if crate::iso::owner_of(to).is_some() { return write(to, &fs::read(from).map_err(|e| e.to_string())?); }
     if let Some(d) = to.parent() { fs::create_dir_all(d).map_err(|e| e.to_string())?; }
     fs::copy(from, to).map(|_| ()).map_err(|e| format!("{}: {e}", to.display()))
 }
 
 fn write(to: &Path, data: &[u8]) -> Result<(), String> {
-    if let Some(d) = to.parent() { fs::create_dir_all(d).map_err(|e| e.to_string())?; }
-    fs::write(to, data).map_err(|e| format!("{}: {e}", to.display()))
+    if let Some(d) = to.parent() { crate::iso::mkdir(d).map_err(|e| e.to_string())?; }
+    crate::iso::write(to, data).map_err(|e| format!("{}: {e}", to.display()))
 }
 
 /// Настоящие места → клон. Возвращает изменения («+ путь», «~ путь», «- путь»); dry — только посчитать.
@@ -200,7 +203,7 @@ fn projects_json(p: &str, dir: &Path) -> Value {
     let base = crate::util::expand(&crate::profile::get(p).projects);
     for e in fs::read_dir(&base).into_iter().flatten().flatten() {
         let Ok(name) = e.file_name().into_string() else { continue };
-        let o = Command::new("git").arg("-C").arg(e.path()).args(["remote", "get-url", "origin"]).output();
+        let o = crate::iso::command(&e.path(), "git", &[]).arg("-C").arg(e.path()).args(["remote", "get-url", "origin"]).output();
         let Ok(o) = o else { continue };
         if !o.status.success() { continue; }
         let url = strip_userinfo(String::from_utf8_lossy(&o.stdout).trim());
@@ -294,7 +297,7 @@ fn restore_bot(p: &str, dir: &Path, name: &str) -> Vec<String> {
     }
     if !bdir.join(".git").exists() {
         for a in [&["init", "-q"][..], &["add", "-A"], &["commit", "-qm", "бот с другой машины (nest sync)"]] {
-            let _ = Command::new("git").arg("-C").arg(&bdir).args(["-c", "user.name=nest", "-c", "user.email=nest@localhost"]).args(a).output();
+            let _ = crate::iso::command(&bdir, "git", &[]).arg("-C").arg(&bdir).args(["-c", "user.name=nest", "-c", "user.email=nest@localhost"]).args(a).output();
         }
     }
     out.extend(crate::bots::sync_timers(name));

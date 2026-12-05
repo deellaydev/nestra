@@ -1,6 +1,5 @@
 // Ревью изменений пространства (`d` в экране): git diff прямо в nest, замечание к любой строке
 // (`c`), все замечания одним сообщением уходят агенту (`s`) — как «Annotate AI Diff» в Orca.
-use std::process::Command;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum K {
@@ -33,7 +32,7 @@ pub struct Review {
 }
 
 fn git(dir: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
+    let out = crate::iso::command(std::path::Path::new(dir), "git", &[]).arg("-C").arg(dir).args(args).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
@@ -49,7 +48,7 @@ pub fn load(ws: &str, dir: &str) -> Result<Review, String> {
     // новые файлы git diff не показывает — добавляем их как «целиком добавленные»
     let untracked = git(dir, &["ls-files", "--others", "--exclude-standard"]).unwrap_or_default();
     for f in untracked.lines().filter(|f| !f.is_empty()).take(30) {
-        if let Some(d) = Command::new("git").arg("-C").arg(dir)
+        if let Some(d) = crate::iso::command(std::path::Path::new(dir), "git", &[]).arg("-C").arg(dir)
             .args(["diff", "--no-color", "--no-index", "--", "/dev/null", f]).output().ok() {
             text.push_str(&String::from_utf8_lossy(&d.stdout));
         }

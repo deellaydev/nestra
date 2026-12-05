@@ -91,7 +91,9 @@ pub fn fetch(w: &Ws, branch: &str) {
 /// Команда в папке воркера с окружением его профиля; не дольше 20 с; без вопросов и проверки обновлений.
 fn cmd(w: &Ws, args: &[&str]) -> Option<Value> {
     let mut c = Command::new("timeout");
-    c.arg("20").args(args).current_dir(&w.dir).stdin(Stdio::null()).stderr(Stdio::null());
+    // папка агента — не рабочая папка glab/gh владельца (они читали бы его git-настройки); проект и так назван явно
+    let cwd = if crate::iso::under_agent(std::path::Path::new(&w.dir)) { "/" } else { w.dir.as_str() };
+    c.arg("20").args(args).current_dir(cwd).stdin(Stdio::null()).stderr(Stdio::null());
     c.envs(w.env());
     c.env("GH_PROMPT_DISABLED", "1").env("GH_NO_UPDATE_NOTIFIER", "1").env("NO_PROMPT", "1").env("GLAB_CHECK_UPDATE", "false");
     let out = c.output().ok().filter(|o| o.status.success())?;
@@ -99,7 +101,7 @@ fn cmd(w: &Ws, args: &[&str]) -> Option<Value> {
 }
 
 fn origin(w: &Ws) -> String {
-    Command::new("git").args(["-C", &w.dir, "remote", "get-url", "origin"]).stdin(Stdio::null()).stderr(Stdio::null())
+    crate::iso::command(std::path::Path::new(&w.dir), "git", &[]).args(["-C", &w.dir, "remote", "get-url", "origin"]).stdin(Stdio::null()).stderr(Stdio::null())
         .output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
 }
 

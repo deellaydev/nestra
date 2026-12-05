@@ -68,6 +68,7 @@ pub fn from_claude_status(v: &Value, account: &str) {
 
 /// Codex: последние rate_limits из файла его разговора (читаем с конца — нужен самый свежий).
 pub fn from_codex_transcript(path: &str, account: &str) {
+    if !crate::iso::may_read(std::path::Path::new(path)) { return; } // путь дал агент — только в его доме
     let Ok(text) = fs::read_to_string(path) else { return };
     let Some(v) = text.lines().rev().filter(|l| l.contains("\"rate_limits\""))
         .find_map(|l| serde_json::from_str::<Value>(l).ok()) else { return };
@@ -94,7 +95,8 @@ pub fn statusline(account: &str) {
     if let Some(w) = exhausted(acc) {
         // чьё окно: агент этой сессии (в пространстве nest — тогда можно предложить другой аккаунт)
         let sid = v["session_id"].as_str().unwrap_or("");
-        let ws = crate::state::load(sid).and_then(|a| a.ws);
+        // чужой агент (команда от службы с подложенным session_id) — без пространства
+        let ws = crate::state::load(sid).filter(|a| crate::iso::forced().is_none_or(|f| a.profile() == f)).and_then(|a| a.ws);
         alert(acc, ws.as_deref(), &format!("{} {:.0}%", w.name, w.used));
     }
     let mut parts = Vec::new();

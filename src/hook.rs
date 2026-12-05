@@ -98,7 +98,15 @@ pub fn run(kind_arg: &str, account: &str) {
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
     let Ok(v) = serde_json::from_str::<Value>(&input) else { return };
-    let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    // путевые поля от агента изолированного профиля (команда от службы) — только внутри его дома
+    // (служба их уже почистила; здесь — на случай обхода): по ним nest владельца читает файлы
+    let s = |k: &str| {
+        let x = v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        if k == "cwd" || k.ends_with("_path") { crate::iso::own_path(x) } else { x }
+    };
+    let project_env = || crate::iso::own_path(std::env::var("CLAUDE_PROJECT_DIR").unwrap_or_default());
+    let forced = crate::iso::forced();
+    let own_ws = |w: &str| forced.as_ref().is_none_or(|f| crate::reg::load(w).is_some_and(|r| &r.profile_name() == f));
     let session = s("session_id");
     if session.is_empty() {
         return;
@@ -129,6 +137,7 @@ pub fn run(kind_arg: &str, account: &str) {
             Some(a) => a.ws,
             None => crate::chain::owner(&transcript, &session),
         };
+        env_ws = env_ws.filter(|w| own_ws(w)); // по цепочке — только пространство своего профиля
         if env_ws.is_some() { skip = false; }
     }
     if skip {
@@ -149,6 +158,10 @@ pub fn run(kind_arg: &str, account: &str) {
     }
 
     let known = state::load(&session);
+    // чужой агент (сессия другого профиля) — не трогаем: служба такое не пропускает, это защита в глубину
+    if let (Some(f), Some(k)) = (&forced, &known) {
+        if &k.profile() != f { return; }
+    }
     // пространство только что усыпили/удалили (ws::sleep/forget убрали файл), а агент ещё успел
     // прислать событие — не возрождаем его: иначе висел бы в списке «обычным терминалом»
     // (фоновый воркер живёт и без tmux-сессии пространства — у него не проверяем)
@@ -161,7 +174,7 @@ pub fn run(kind_arg: &str, account: &str) {
         session: session.clone(),
         ws: env_ws.clone(),
         // корень проекта, где запущена сессия (cwd меняется, когда агент ходит по папкам)
-        cwd: std::env::var("CLAUDE_PROJECT_DIR").ok().filter(|d| !d.is_empty()).unwrap_or_else(|| s("cwd")),
+        cwd: Some(project_env()).filter(|d| !d.is_empty()).unwrap_or_else(|| s("cwd")),
         kind: kind.key(),
         pid: 0,
         state: St::Idle,
@@ -177,7 +190,7 @@ pub fn run(kind_arg: &str, account: &str) {
     // ~/.claude/projects/<путь, где всё кроме букв и цифр заменено на «-»>/<id>.jsonl
     // У Codex история лежит иначе (~/.codex/sessions), продолжение — по id из любой папки.
     if kind == crate::agents::Kind::Claude {
-        let start = std::env::var("CLAUDE_PROJECT_DIR").ok().filter(|d| !d.is_empty()).unwrap_or_else(|| s("cwd"));
+        let start = Some(project_env()).filter(|d| !d.is_empty()).unwrap_or_else(|| s("cwd"));
         a.cwd = project_dir(&s("transcript_path"), &start).unwrap_or(start);
     }
     if a.pid == 0 || !a.alive() {

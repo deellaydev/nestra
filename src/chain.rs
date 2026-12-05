@@ -28,6 +28,7 @@ fn file(proj: &Path, id: &str) -> PathBuf {
 
 /// Куда ушёл разговор из этого транскрипта: continued-in без сообщений после него.
 pub fn continued_in(path: &Path) -> Option<String> {
+    if !crate::iso::may_read(path) { return None; } // транскрипт в доме агента — только если и по ссылкам там
     let mut f = fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
     let start = len.saturating_sub(TAIL);
@@ -90,6 +91,7 @@ pub fn owner(transcript: &str, session: &str) -> Option<String> {
 
 /// Время изменения транскрипта (секунды) или None.
 pub fn mtime(path: &Path) -> Option<u64> {
+    if !crate::iso::may_read(path) { return None; }
     fs::metadata(path).ok()?.modified().ok()?
         .duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())
 }

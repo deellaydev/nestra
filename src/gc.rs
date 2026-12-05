@@ -67,6 +67,10 @@ fn worktree_of(dir: &str) -> Option<(String, String)> {
     let gitdir = git(dir, &["rev-parse", "--path-format=absolute", "--git-dir"], &[]).ok()?;
     if common == gitdir { return None; }
     let root = Path::new(&common).parent()?.to_string_lossy().into_owned();
+    // worktree в доме агента — и основная копия там же (иначе .git-файлом он отправил бы git владельца в чужой репозиторий)
+    if crate::iso::under_agent(Path::new(dir)) && crate::iso::owner_of(Path::new(&root)) != crate::iso::owner_of(Path::new(dir)) {
+        return None;
+    }
     Some((top, root))
 }
 

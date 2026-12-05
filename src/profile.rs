@@ -595,11 +595,15 @@ impl Account {
 /// агента сразу берёт его профиль и аккаунт).
 pub fn env(profile: &str, account: Option<&Account>) -> Vec<(String, String)> {
     let mut out = vec![("NEST_PROFILE".to_string(), profile.to_string())];
-    if let Some(a) = account {
+    // папка аккаунта в доме агента (после переноса) — правила, скиллы, MCP и настройки туда от владельца
+    // не пишем: ссылкой агент направил бы запись в чужой файл (этап 3 — раскладывать от имени агента)
+    if let Some(a) = account.filter(|a| !crate::iso::under_agent(&a.config_dir())) {
         let _ = crate::rules::sync(a, false); // правила поправили руками — агент получит свежие
         let _ = crate::skills::sync(a, false); // общие скиллы — ссылками (плагины — nest setup / nest plugins)
         let _ = crate::mcpsync::sync(a, false); // общие MCP (ничего не читает, если их нет и не было)
         crate::settings::sync_if_stale(a); // общие настройки Claude — только если фрагмент новее
+    }
+    if let Some(a) = account {
         out.extend(a.env());
         out.push(("NEST_ACCOUNT".into(), a.name.clone()));
     }
@@ -712,7 +716,7 @@ fn merge_into(src: &std::path::Path, dst: &std::path::Path, tag: &str) -> std::i
 pub fn share_history(acc: &Account) -> Result<Vec<String>, String> {
     use std::os::unix::fs::{symlink, PermissionsExt};
     let Some(dir) = &acc.dir else { return Ok(vec![]) };
-    if !dir.is_dir() { return Ok(vec![]); }
+    if !dir.is_dir() || crate::iso::under_agent(dir) { return Ok(vec![]); } // в доме агента — не от владельца (этап 3)
     let names: &[&str] = if acc.agent == "codex" { &CODEX_SHARED } else { &CLAUDE_SHARED };
     let base = history_base(&acc.profile, &acc.agent);
     let need: Vec<&str> = names.iter().copied().filter(|n| {

@@ -63,10 +63,65 @@ pub fn client_profile() -> Option<String> {
     members("nest-agents").contains(&name).then_some(p)
 }
 
-/// Профиль, чей изолированный агент владеет путём (путь в /home/ag-<профиль>, у профиля "isolated").
+/// Настоящий путь: ссылки раскрыты у самой длинной существующей части, остальное — как есть.
+pub fn real(path: &Path) -> PathBuf {
+    let (mut cur, mut tail) = (path.to_path_buf(), Vec::new());
+    loop {
+        if let Ok(mut r) = std::fs::canonicalize(&cur) {
+            r.extend(tail.iter().rev());
+            return r;
+        }
+        match (cur.file_name().map(|f| f.to_os_string()), cur.parent().map(Path::to_path_buf)) {
+            (Some(f), Some(par)) => { tail.push(f); cur = par; }
+            _ => return path.components().collect(),
+        }
+    }
+}
+
+/// Путь (по-настоящему, со ссылками) внутри home; относительный и с «..» — нет.
+fn within(path: &Path, home: &Path) -> bool {
+    let p = real(path);
+    path.is_absolute() && !p.components().any(|c| c == Component::ParentDir) && p.starts_with(home)
+}
+
+fn home_of(p: &str) -> Option<PathBuf> {
+    user(&format!("ag-{p}")).map(|u| std::fs::canonicalize(&u.home).unwrap_or(u.home))
+}
+
+/// Пользователь ag-*, в чьём доме лежит путь — по написанию или по-настоящему (ссылка из дома владельца туда).
+fn agent_of(path: &Path) -> Option<String> {
+    let of = |p: &Path| p.to_str()?.strip_prefix("/home/ag-")?.split('/').next().map(String::from);
+    of(path).or_else(|| of(&real(path)))
+}
+
+/// Путь лежит в доме какого-то агента ag-* (его файлы — его правда: ссылкой он покажет куда угодно).
+pub fn under_agent(path: &Path) -> bool {
+    agent_of(path).is_some()
+}
+
+/// Профиль, чей изолированный агент владеет путём (по-настоящему в /home/ag-<профиль>, профиль "isolated").
 pub fn owner_of(path: &Path) -> Option<String> {
-    let p = path.to_str()?.strip_prefix("/home/ag-")?.split('/').next()?;
-    crate::profile::isolated(p).then(|| p.to_string())
+    agent_of(path).filter(|p| crate::profile::isolated(p))
+}
+
+/// Команда от службы (агент изолированного профиля): профиль сокета.
+pub fn forced() -> Option<String> {
+    std::env::var("NEST_FORCE_PROFILE").ok().filter(|p| !p.is_empty())
+}
+
+/// Можно ли nest владельца читать файл (транскрипт, задачу бота…): в команде от службы — только внутри дома
+/// ag-<профиль>; путь в доме какого-то агента — только если и по ссылкам он там же; прочее — как раньше.
+pub fn may_read(path: &Path) -> bool {
+    let p = match forced() { Some(f) => Some(f), None => agent_of(path) };
+    match p {
+        Some(p) => home_of(&p).is_some_and(|h| within(path, &h)),
+        None => true,
+    }
+}
+
+/// Путь от агента (поле хука, CLAUDE_PROJECT_DIR) в команде от службы: вне его дома — пусто.
+pub fn own_path(s: String) -> String {
+    if forced().is_some() && !s.is_empty() && !may_read(Path::new(&s)) { String::new() } else { s }
 }
 
 /// Команда prog для пути at: в доме изолированного агента — от его имени, umask 007 (env передаётся через
@@ -103,6 +158,19 @@ pub fn mkdir(d: &Path) -> std::io::Result<()> {
     let mut c = command(d, "mkdir", &[]);
     c.arg("-p").arg(d);
     status(c)
+}
+
+/// Дописать в конец; в доме изолированного агента — от его имени (ссылкой на чужой файл не дописать).
+pub fn append(f: &Path, data: &str) -> std::io::Result<()> {
+    if owner_of(f).is_none() {
+        use std::io::Write;
+        return std::fs::OpenOptions::new().create(true).append(true).open(f)?.write_all(data.as_bytes());
+    }
+    let mut c = command(f, "sh", &[]);
+    let mut ch = c.args(["-c", "cat >> \"$1\"", "sh"]).arg(f).stdin(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    ch.stdin.take().unwrap().write_all(data.as_bytes())?;
+    let o = ch.wait_with_output()?;
+    if o.status.success() { Ok(()) } else { Err(std::io::Error::other(String::from_utf8_lossy(&o.stderr).trim().to_string())) }
 }
 
 /// fs::write; в доме изолированного агента — от его имени (файл его, группа ag-*, 660).
@@ -233,6 +301,7 @@ pub struct Ctx<'a> {
     pub projects: PathBuf, // папка проектов профиля (nest new без папки)
     pub ws: &'a dyn Fn(&str) -> Option<String>,
     pub acc: &'a dyn Fn(&str) -> Option<String>,
+    pub sess: &'a dyn Fn(&str) -> Option<String>, // профиль агента с этим session_id (файл состояния есть)
 }
 
 impl Ctx<'_> {
@@ -253,19 +322,55 @@ impl Ctx<'_> {
             Some(r) if r.is_empty() || r.starts_with('/') => self.home.join(r.trim_start_matches('/')),
             _ => self.cwd.join(d),
         };
-        let p = std::fs::canonicalize(&p).unwrap_or_else(|_| p.components().collect()); // нет папки — хотя бы без «.»
-        if p.components().any(|c| c == Component::ParentDir) || !p.starts_with(&self.home) {
+        if !within(&p, &self.home) {
             return Err(format!("папка {d} — вне {}", self.home.display()));
         }
-        Ok(p.to_string_lossy().into_owned())
+        Ok(real(&p).to_string_lossy().into_owned())
+    }
+    /// stdin хука и строки статуса: сессия — только своего профиля (иначе агент подделал бы статус и
+    /// ответ чужого агента); путевые поля (cwd, *_path, *_dir…) вне дома агента — выкинуть: nest владельца
+    /// читает по ним файлы (транскрипт — цепочка продолжений, лимиты Codex).
+    fn hook_stdin(&self, stdin: &str) -> Result<String, String> {
+        let Ok(mut v) = serde_json::from_str::<Value>(stdin) else { return Ok(String::new()) };
+        let sid = v["session_id"].as_str().unwrap_or("");
+        if !sid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err("session_id — только буквы, цифры и «-»".into());
+        }
+        if (self.sess)(sid).is_some_and(|p| p != self.prof) {
+            return Err(format!("сессия {sid} — не профиля «{}»", self.prof));
+        }
+        clean_paths(&mut v, &self.home);
+        Ok(v.to_string())
+    }
+}
+
+fn path_key(k: &str) -> bool {
+    k == "cwd" || k.ends_with("_path") || k.ends_with("_dir") || k.ends_with("_dirs")
+}
+
+/// Путевые поля вне home — долой (в массивах — такие строки). tool_input/tool_response не трогаем: это
+/// только текст для «разрешить …?», файлов по ним nest не читает.
+fn clean_paths(v: &mut Value, home: &Path) {
+    match v {
+        Value::Object(m) => {
+            let bad = |x: &Value| x.as_str().is_some_and(|s| !within(Path::new(s), home));
+            m.retain(|k, x| !(path_key(k) && bad(x)));
+            for (k, x) in m.iter_mut() {
+                if path_key(k) { if let Value::Array(a) = x { a.retain(|s| !bad(s)); } }
+                if k != "tool_input" && k != "tool_response" { clean_paths(x, home); }
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|x| clean_paths(x, home)),
+        _ => {}
     }
 }
 
 /// Разрешена ли команда агенту профиля c.prof. Ok — argv (папки — абсолютные, gc — с --profile) и
 /// окружение для nest владельца: проверенные переменные клиента + NEST_PROFILE/NEST_FORCE_PROFILE.
-pub fn check(c: &Ctx, argv: &[String], env: &[(String, String)]) -> Result<(Vec<String>, Vec<(String, String)>), String> {
+pub fn check(c: &Ctx, argv: &[String], env: &[(String, String)], stdin: &str) -> Result<Checked, String> {
     let a: Vec<&str> = argv.iter().map(String::as_str).collect();
     let mut out = argv.to_vec();
+    let input = if matches!(a.first(), Some(&("hook" | "statusline"))) { c.hook_stdin(stdin)? } else { String::new() };
     match a.as_slice() {
         [] => return Err("экран nest — только у владельца".into()),
         [x, ..] if INTERACTIVE.contains(x) => return Err(format!("«nest {x}» — окно или экран, только у владельца")),
@@ -319,7 +424,9 @@ pub fn check(c: &Ctx, argv: &[String], env: &[(String, String)]) -> Result<(Vec<
         let owner = match k.as_str() {
             "NEST_WS" => crate::ws::valid_name(v).then(|| (c.ws)(v)).flatten(),
             "NEST_ACCOUNT" => (c.acc)(v),
-            "CLAUDE_CODE_SESSION_KIND" | "CLAUDE_PROJECT_DIR" => { e.push((k.clone(), v.clone())); continue; }
+            "CLAUDE_CODE_SESSION_KIND" => { e.push((k.clone(), v.clone())); continue; }
+            // корень проекта агента — nest пишет его в состояние (а потом по нему ищет историю): только свой дом
+            "CLAUDE_PROJECT_DIR" => { if within(Path::new(v), &c.home) { e.push((k.clone(), v.clone())); } continue; }
             _ => continue, // NEST_PROFILE и прочее — не берём: профиль = профиль сокета
         };
         match owner {
@@ -330,8 +437,11 @@ pub fn check(c: &Ctx, argv: &[String], env: &[(String, String)]) -> Result<(Vec<
     }
     e.push(("NEST_PROFILE".into(), c.prof.into()));
     e.push(("NEST_FORCE_PROFILE".into(), c.prof.into()));
-    Ok((out, e))
+    Ok((out, e, input))
 }
+
+/// Проверенные argv, окружение и stdin для nest владельца.
+pub type Checked = (Vec<String>, Vec<(String, String)>, String);
 
 // ---------- служба ----------
 
@@ -422,18 +532,19 @@ fn handle(mut s: UnixStream, p: &str, uid: u32, exe: &Path) {
     if (&s).take(MAX_REQ).read_to_end(&mut b).is_err() { return; }
     let (code, out, err) = match parse(&b).and_then(|r| { let x = verdict(p, &r)?; Ok((r, x)) }) {
         Err(e) => (2, String::new(), format!("nest: {e}\n")),
-        Ok((r, (argv, env))) => exec(exe, &argv, &env, &r.stdin, parent_of(pid)),
+        Ok((_, (argv, env, stdin))) => exec(exe, &argv, &env, &stdin, parent_of(pid)),
     };
     reply(&mut s, code, &out, &err);
 }
 
-fn verdict(p: &str, r: &Req) -> Result<(Vec<String>, Vec<(String, String)>), String> {
+fn verdict(p: &str, r: &Req) -> Result<Checked, String> {
     let home = user(&format!("ag-{p}")).ok_or(format!("нет пользователя ag-{p}"))?.home;
     let ws = |n: &str| crate::reg::load(n).map(|w| w.profile_name());
     let acc = |n: &str| crate::profile::account(n).map(|a| a.profile);
+    let sess = |s: &str| crate::state::load(s).map(|a| a.profile());
     let c = Ctx { prof: p, home: std::fs::canonicalize(&home).unwrap_or(home), cwd: r.cwd.clone(),
-                  projects: crate::util::expand(&crate::profile::get(p).projects), ws: &ws, acc: &acc };
-    check(&c, &r.argv, &r.env)
+                  projects: crate::util::expand(&crate::profile::get(p).projects), ws: &ws, acc: &acc, sess: &sess };
+    check(&c, &r.argv, &r.env, &r.stdin)
 }
 
 /// nest владельца с проверенными argv и env. NEST_PEER_PPID — родитель клиента (hook ищет от него процесс агента).
@@ -458,13 +569,68 @@ mod tests {
 
     fn v(s: &[&str]) -> Vec<String> { s.iter().map(|x| x.to_string()).collect() }
 
-    fn run(argv: &[&str], env: &[(&str, &str)]) -> Result<(Vec<String>, Vec<(String, String)>), String> {
+    fn run_in(argv: &[&str], env: &[(&str, &str)], stdin: &str) -> Result<Checked, String> {
         let ws = |n: &str| match n { "mine" | "mybot" => Some("neorbia".into()), "his" | "hisbot" => Some("deellay".into()), _ => None };
         let acc = |n: &str| match n { "n-claude" => Some("neorbia".into()), "claude" | "codex" => Some("deellay".into()), _ => None };
+        let sess = |n: &str| match n { "s-mine" => Some("neorbia".into()), "s-his" => Some("deellay".into()), _ => None };
         let c = Ctx { prof: "neorbia", home: "/home/ag-neorbia".into(), cwd: "/home/ag-neorbia/projects/x".into(),
-                      projects: "/home/ag-neorbia/projects".into(), ws: &ws, acc: &acc };
+                      projects: "/home/ag-neorbia/projects".into(), ws: &ws, acc: &acc, sess: &sess };
         let env: Vec<(String, String)> = env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        check(&c, &v(argv), &env)
+        check(&c, &v(argv), &env, stdin)
+    }
+
+    fn run(argv: &[&str], env: &[(&str, &str)]) -> Result<(Vec<String>, Vec<(String, String)>), String> {
+        run_in(argv, env, "").map(|(a, e, _)| (a, e))
+    }
+
+    fn hook(stdin: &str) -> Result<Value, String> {
+        run_in(&["hook", "claude", "--account", "n-claude"], &[], stdin).map(|(_, _, i)| serde_json::from_str(&i).unwrap())
+    }
+
+    #[test]
+    fn hook_paths() {
+        // чужой транскрипт (владельца) и папки вне дома агента — выкинуты; свои — остаются
+        let v = hook(r#"{"session_id":"s-new","transcript_path":"/home/deellay/.claude/projects/-home-deellay/x.jsonl",
+            "cwd":"/home/deellay","agent_transcript_path":"/home/ag-neorbia/../deellay/y.jsonl",
+            "workspace":{"current_dir":"/etc","project_dir":"/home/ag-neorbia/p","added_dirs":["/home/ag-deellay","/home/ag-neorbia/q"]},
+            "tool_input":{"file_path":"/etc/passwd"}}"#).unwrap();
+        assert!(v.get("transcript_path").is_none() && v.get("cwd").is_none() && v.get("agent_transcript_path").is_none(), "{v}");
+        assert!(v["workspace"].get("current_dir").is_none());
+        assert_eq!(v["workspace"]["project_dir"], "/home/ag-neorbia/p");
+        assert_eq!(v["workspace"]["added_dirs"], serde_json::json!(["/home/ag-neorbia/q"]));
+        assert_eq!(v["tool_input"]["file_path"], "/etc/passwd"); // только текст для «разрешить …?»
+        let v = hook(r#"{"session_id":"s-mine","transcript_path":"/home/ag-neorbia/.claude/projects/p/s-mine.jsonl","cwd":"/home/ag-neorbia/p"}"#).unwrap();
+        assert_eq!(v["transcript_path"], "/home/ag-neorbia/.claude/projects/p/s-mine.jsonl");
+        assert_eq!(v["cwd"], "/home/ag-neorbia/p");
+        // чужая сессия (подделать статус и ответ агента владельца) и мусор в session_id — отказ
+        assert!(hook(r#"{"session_id":"s-his"}"#).is_err());
+        assert!(hook(r#"{"session_id":"../workspaces/his"}"#).is_err());
+        assert!(run_in(&["statusline", "--account", "n-claude"], &[], r#"{"session_id":"s-his"}"#).is_err());
+        // корень проекта из окружения — только свой дом
+        let (_, e, _) = run_in(&["ls"], &[("CLAUDE_PROJECT_DIR", "/home/deellay/projects")], "").unwrap();
+        assert!(!e.iter().any(|(k, _)| k == "CLAUDE_PROJECT_DIR"));
+        let (_, e, _) = run_in(&["ls"], &[("CLAUDE_PROJECT_DIR", "/home/ag-neorbia/p")], "").unwrap();
+        assert!(e.iter().any(|(k, _)| k == "CLAUDE_PROJECT_DIR"));
+    }
+
+    #[test]
+    fn calendar_no_newline() {
+        assert!(crate::bots::calendar("*-*-* 09:00\nExecStartPre=/bin/true").is_err());
+    }
+
+    #[test]
+    fn symlink_escape() {
+        let t = std::env::temp_dir().join(format!("iso-test-{}", std::process::id()));
+        let home = t.join("home");
+        std::fs::create_dir_all(home.join("d")).unwrap();
+        let _ = std::os::unix::fs::symlink("/etc", home.join("link"));
+        let home = std::fs::canonicalize(&home).unwrap();
+        assert!(within(&home.join("d/new.jsonl"), &home));
+        assert!(!within(&home.join("link/passwd"), &home));      // ссылка наружу
+        assert!(!within(&home.join("link/nope/x.jsonl"), &home)); // и через несуществующий хвост
+        assert!(!within(&home.join("d/../../x"), &home));
+        assert!(!within(Path::new("rel/x"), &home));
+        let _ = std::fs::remove_dir_all(&t);
     }
 
     #[test]

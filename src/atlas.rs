@@ -639,7 +639,7 @@ fn access_account(a: &Account) -> Vec<Item> {
 }
 
 fn git_remotes(dir: &str) -> Vec<String> {
-    let o = Command::new("git").args(["-C", dir, "remote", "-v"]).stdin(Stdio::null()).stderr(Stdio::null()).output();
+    let o = crate::iso::command(std::path::Path::new(dir), "git", &[]).args(["-C", dir, "remote", "-v"]).stdin(Stdio::null()).stderr(Stdio::null()).output();
     let text = o.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     let mut v: Vec<String> = text.lines().filter(|l| l.ends_with("(push)"))
         .map(|l| { let mut p = l.split_whitespace(); format!("{} {}", p.next().unwrap_or(""), show_url(p.next().unwrap_or(""))) }).collect();

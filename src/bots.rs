@@ -138,6 +138,9 @@ pub fn calendar(when: &str) -> Result<String, String> {
     } else {
         when.trim().to_string()
     };
+    // строка уходит в файлы юнитов (OnCalendar=, Description=): перевод строки дописал бы туда свою строку
+    // (ExecStartPre=… от владельца) — время задаёт и агент (nest bot every через службу)
+    if spec.chars().any(char::is_control) { return Err(format!("не понял время «{}»", spec.escape_debug())); }
     // проверяем systemd: так ошибка видна сразу, а не в молчащем таймере
     let ok = Command::new("systemd-analyze").args(["calendar", &spec]).output()
         .map(|o| o.status.success()).unwrap_or(false);
@@ -237,6 +240,7 @@ pub fn jobs(bot: &str) -> Vec<(u32, String, String)> {
             let p = e.path();
             let n: u32 = p.file_stem()?.to_str()?.parse().ok()?;
             (p.extension()?.to_str()? == "txt").then_some(())?;
+            crate::iso::may_read(&p).then_some(())?; // jobs/ в доме агента: ссылка на чужой файл — нет
             let t = fs::read_to_string(&p).ok()?;
             let (spec, task) = t.split_once('\n')?;
             Some((n, spec.to_string(), task.trim().to_string()))
@@ -272,7 +276,9 @@ pub fn run(bot: &str, job: &str) -> Result<(), String> {
 /// Итог последнего запуска задачи n: (когда, quiet|answer|fail|run, ответ).
 pub fn last(bot: &str, n: u32) -> Option<(u64, String, String)> {
     let w = reg::load(bot)?;
-    let v: Value = serde_json::from_str(&fs::read_to_string(PathBuf::from(&w.dir).join("jobs").join(format!("{n}.last"))).ok()?).ok()?;
+    let f = PathBuf::from(&w.dir).join("jobs").join(format!("{n}.last"));
+    crate::iso::may_read(&f).then_some(())?;
+    let v: Value = serde_json::from_str(&fs::read_to_string(f).ok()?).ok()?;
     let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     Some((v.get("ts").and_then(Value::as_u64).unwrap_or(0), s("status"), s("answer")))
 }
@@ -320,9 +326,8 @@ fn run_job(bot: &str, job: &str) -> Result<(&'static str, String), String> {
     // журнал
     let day = stamp.split(' ').next().unwrap_or("сегодня").to_string();
     let jf = PathBuf::from(&w.dir).join("journal").join(format!("{day}.md"));
-    let mut j = fs::read_to_string(&jf).unwrap_or_default();
-    j.push_str(&format!("\n## {stamp} — {task}\n\n{answer}\n"));
-    let _ = crate::iso::write(&jf, j);
+    // дописать (не читать и переписать): журнал в доме агента — от его имени, ссылкой чужое не прочесть
+    let _ = crate::iso::append(&jf, &format!("\n## {stamp} — {task}\n\n{answer}\n"));
     git(&PathBuf::from(&w.dir), &["add", "-A"]);
     git(&PathBuf::from(&w.dir), &["commit", "-qm", &format!("плановый запуск: {}", clip(&task, 50))]);
     // «Нужно тебе» — только если есть что сказать
