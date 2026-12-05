@@ -66,19 +66,45 @@ fn fixed(c: &mut Command) {
 /// под timeout, чтобы без сети не висеть. У изолированного сеть — только от имени агента (agent_run).
 fn net_cmd(p: &str, dir: &Path) -> Command {
     let mut c = Command::new("timeout");
-    c.args(["90", "git", "-C"]).arg(dir).args(["-c", "transfer.fsckObjects=true"]).env("GIT_TERMINAL_PROMPT", "0");
+    c.arg(net_timeout()).args(["git", "-C"]).arg(dir).args(["-c", "transfer.fsckObjects=true"]).env("GIT_TERMINAL_PROMPT", "0");
     fixed(&mut c);
     if let Some(g) = crate::profile::gitconfig(p) { c.env("GIT_CONFIG_GLOBAL", g); }
     c
 }
 
 fn git(p: &str, dir: &Path, args: &[&str]) -> Result<String, String> {
-    run(git_cmd(p, dir, false).args(args), args)
+    run(git_cmd(p, dir, false).args(args), args, None)
 }
 
 fn git_net(p: &str, dir: &Path, args: &[&str]) -> Result<String, String> {
     debug_assert!(mirror(p).is_none(), "сеть изолированного профиля — только от имени агента");
-    run(net_cmd(p, dir).args(args), args)
+    run(net_cmd(p, dir).args(args), args, Some(&remote_url(p, dir)))
+}
+
+/// Сколько ждать сеть, с. NEST_NET_TIMEOUT — короче для тестов.
+fn net_timeout() -> String {
+    std::env::var("NEST_NET_TIMEOUT").ok().filter(|t| t.parse::<u32>().is_ok_and(|n| n > 0)).unwrap_or_else(|| "90".into())
+}
+
+/// Текст ошибки git. Сетевой (url есть) убит timeout (124/137, stderr пуст) — кто не ответил и что проверить;
+/// пустой stderr — хотя бы код выхода (раньше было голое «git fetch: »).
+fn git_fail(what: &str, st: std::process::ExitStatus, err: &str, url: Option<&str>) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    if let (Some(url), Some(124 | 137)) = (url, st.code()) {
+        let host = host_path(url).map(|(h, _)| h);
+        let who = match host.as_deref() { Some("gitlab.com") => "GitLab".to_string(), Some(h) => h.to_string(), None => format!("remote {url}") };
+        let mut s = format!("{what}: {who} не ответил за {} с — сеть?", net_timeout());
+        // shortcut: подсказка только для ssh-адресов и с пользователем git@; https — только «сеть?»
+        if let Some(h) = host.filter(|_| !url.contains("://") || url.starts_with("ssh://")) {
+            s += &format!(" Проверь: ssh -T git@{h}; если ssh -4 быстрый, а -6 висит — сломан IPv6: в ~/.ssh/config `Host {h}` + `AddressFamily inet`");
+        }
+        return s;
+    }
+    match (err.is_empty(), st.code()) {
+        (false, _) => format!("{what}: {err}"),
+        (true, Some(c)) => format!("{what}: код выхода {c}, без сообщения"),
+        (true, None) => format!("{what}: убит сигналом {}", st.signal().unwrap_or(0)),
+    }
 }
 
 // ---------- транспорт изолированного профиля (аудит 2, В1) ----------
@@ -94,19 +120,20 @@ fn mirror(p: &str) -> Option<PathBuf> {
 
 const MAX_BUNDLE: u64 = 512 << 20;
 const FETCH_SH: &str = r#"set -e; [ -d "$1" ] || git init -q --bare "$1"
-timeout 90 git --git-dir="$1" fetch -q --prune "$2" '+refs/heads/*:refs/heads/*'
+timeout "$NEST_T" git --git-dir="$1" fetch -q --prune "$2" '+refs/heads/*:refs/heads/*'
 [ -z "$(git --git-dir="$1" for-each-ref --count=1 refs/heads)" ] || exec git --git-dir="$1" bundle create -q - --branches"#;
 const PUSH_SH: &str = r#"set -e; [ -d "$1" ] || git init -q --bare "$1"
 t=$(mktemp "$1/nest-out.XXXXXX"); trap 'rm -f "$t"' EXIT
 cat > "$t"; git --git-dir="$1" fetch -q "$t" '+HEAD:refs/nest/out'
-timeout 90 git --git-dir="$1" push -q "$2" "refs/nest/out:refs/heads/$3""#;
+timeout "$NEST_T" git --git-dir="$1" push -q "$2" "refs/nest/out:refs/heads/$3""#;
 
 /// sh-скрипт от имени агента профиля p (его HOME, его git профиля), stdin — файл владельца, stdout — в out
 /// (не больше MAX_BUNDLE). Err — stderr агента (обрезанный, без управляющих).
-fn agent_run(p: &str, script: &str, args: &[&str], input: Option<&Path>, out: &mut dyn std::io::Write) -> Result<(), String> {
+/// what — для текста ошибки («git fetch»), url — remote (кто не ответил).
+fn agent_run(p: &str, what: &str, url: &str, script: &str, args: &[&str], input: Option<&Path>, out: &mut dyn std::io::Write) -> Result<(), String> {
     use std::io::Read;
     use std::process::Stdio;
-    let mut env = vec![("GIT_TERMINAL_PROMPT".to_string(), "0".to_string())];
+    let mut env = vec![("GIT_TERMINAL_PROMPT".to_string(), "0".to_string()), ("NEST_T".to_string(), net_timeout())];
     if let Some(g) = crate::profile::gitconfig(p) { env.push(("GIT_CONFIG_GLOBAL".into(), g.to_string_lossy().into_owned())); }
     let mut c = crate::iso::command_of(p, "sh", &env);
     c.args(["-c", script, "sh"]).args(args).current_dir("/").stdout(Stdio::piped()).stderr(Stdio::piped())
@@ -118,7 +145,7 @@ fn agent_run(p: &str, script: &str, args: &[&str], input: Option<&Path>, out: &m
     let st = ch.wait().map_err(|e| e.to_string())?;
     let err = clean(String::from_utf8_lossy(&errt.join().unwrap_or_default()).trim());
     if n? > MAX_BUNDLE { return Err(format!("агент ag-{p} отдал больше {} МБ — не принимаю", MAX_BUNDLE >> 20)); }
-    if !st.success() { return Err(format!("git от имени ag-{p}: {}", if err.is_empty() { "ошибка" } else { &err })); }
+    if !st.success() { return Err(git_fail(&format!("{what} от имени ag-{p}"), st, &err, Some(url))); }
     Ok(())
 }
 
@@ -128,7 +155,8 @@ fn fetch(p: &str, dir: &Path) -> Result<(), String> {
     let f = dir.join(".git/nest-in.bundle");
     let r = (|| {
         let mut file = fs::File::create(&f).map_err(|e| e.to_string())?;
-        agent_run(p, FETCH_SH, &[&m.to_string_lossy(), &remote_url(p, dir)], None, &mut file)?;
+        let url = remote_url(p, dir);
+        agent_run(p, "git fetch", &url, FETCH_SH, &[&m.to_string_lossy(), &url], None, &mut file)?;
         let mut head = [0u8; 16];
         let n = std::io::Read::read(&mut fs::File::open(&f).map_err(|e| e.to_string())?, &mut head).map_err(|e| e.to_string())?;
         if n == 0 { return Ok(()); } // на remote ещё нет веток
@@ -145,7 +173,7 @@ fn push(p: &str, dir: &Path, b: &str) -> Result<(), String> {
     let f = dir.join(".git/nest-out.bundle");
     // shortcut: bundle — вся история HEAD (репозиторий синхронизации маленький); станет большим — `HEAD ^origin/<b>`
     let r = git(p, dir, &["bundle", "create", "-q", &f.to_string_lossy(), "HEAD"])
-        .and_then(|_| agent_run(p, PUSH_SH, &[&m.to_string_lossy(), &remote_url(p, dir), b], Some(&f), &mut std::io::sink()))
+        .and_then(|_| { let url = remote_url(p, dir); agent_run(p, "git push", &url, PUSH_SH, &[&m.to_string_lossy(), &url, b], Some(&f), &mut std::io::sink()) })
         .and_then(|_| git(p, dir, &["update-ref", &format!("refs/remotes/origin/{b}"), "HEAD"]).map(|_| ()));
     let _ = fs::remove_file(&f);
     r
@@ -155,14 +183,15 @@ fn push(p: &str, dir: &Path, b: &str) -> Result<(), String> {
 fn ls_heads(p: &str, dir: &Path) -> Result<String, String> {
     if mirror(p).is_none() { return git_net(p, dir, &["ls-remote", "--heads", "origin"]); }
     let mut out = vec![];
-    agent_run(p, r#"exec timeout 90 git ls-remote --heads "$1""#, &[&remote_url(p, dir)], None, &mut out)?;
+    let url = remote_url(p, dir);
+    agent_run(p, "git ls-remote", &url, r#"exec timeout "$NEST_T" git ls-remote --heads "$1""#, &[&url], None, &mut out)?;
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
-fn run(c: &mut Command, args: &[&str]) -> Result<String, String> {
+fn run(c: &mut Command, args: &[&str], url: Option<&str>) -> Result<String, String> {
     let o = c.output().map_err(|e| e.to_string())?;
     if o.status.success() { Ok(String::from_utf8_lossy(&o.stdout).into_owned()) }
-    else { Err(format!("git {}: {}", args.first().unwrap_or(&""), String::from_utf8_lossy(&o.stderr).trim())) }
+    else { Err(git_fail(&format!("git {}", args.first().unwrap_or(&"")), o.status, String::from_utf8_lossy(&o.stderr).trim(), url)) }
 }
 
 fn show(p: &str, dir: &Path, rev: &str, path: &str) -> Option<Vec<u8>> {
@@ -1088,6 +1117,16 @@ mod tests {
         assert_eq!(host_path("https://github.com/a/b"), Some(("github.com".into(), "a/b".into())));
         assert_eq!(host_path("/var/tmp/x.git"), None);
         assert_eq!(host_path("file:///var/tmp/x.git"), None);
+        use std::os::unix::process::ExitStatusExt;
+        let st = |c: i32| std::process::ExitStatus::from_raw(c << 8);
+        let t = git_fail("git fetch", st(124), "", Some("git@gitlab.com:a/b.git"));
+        assert!(t.contains("GitLab не ответил за") && t.contains("ssh -T git@gitlab.com") && t.contains("AddressFamily inet"), "{t}");
+        assert!(git_fail("git push", st(137), "", Some("https://example.org/a")).contains("example.org не ответил"));
+        assert!(!git_fail("git push", st(124), "", Some("https://example.org/a")).contains("ssh -T"));
+        assert!(git_fail("git fetch", st(124), "", Some("/var/tmp/r.git")).contains("remote /var/tmp/r.git не ответил"));
+        assert_eq!(git_fail("git fetch", st(128), "", Some("/x")), "git fetch: код выхода 128, без сообщения");
+        assert_eq!(git_fail("git fetch", st(128), "fatal: x", None), "git fetch: fatal: x");
+        assert_eq!(git_fail("git log", st(124), "", None), "git log: код выхода 124, без сообщения");
         assert_eq!(urlencode("deellaydev/nest-deellay"), "deellaydev%2Fnest-deellay");
         assert_eq!(b64_encode(b"nest"), "bmVzdA==");
         for n in 0..10 { let d: Vec<u8> = (0..n).map(|i| (i * 37 + 200) as u8).collect(); assert_eq!(b64_decode(&b64_encode(&d)), d); }
