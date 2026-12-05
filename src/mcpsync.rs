@@ -238,6 +238,8 @@ fn save_record(acc: &Account, rec: &Map<String, Value>) {
 
 /// Записать файл атомарно: временный рядом (с правами mode) → rename.
 pub fn write_atomic(path: &Path, text: &str, mode: u32) -> Result<(), String> {
+    // в доме изолированного агента — от его имени (права — по umask агента, 660; секретов в этих файлах нет)
+    if crate::iso::owner_of(path).is_some() { return crate::iso::write(path, text).map_err(|e| format!("{}: {e}", tilde(path))); }
     let tmp = path.with_extension("nest-tmp");
     fs::OpenOptions::new().write(true).create(true).truncate(true).mode(mode).open(&tmp)
         .and_then(|mut f| f.write_all(text.as_bytes()))
@@ -261,7 +263,7 @@ fn sync_claude(acc: &Account, remove: bool, notes: &mut Vec<String>) -> Result<(
     // Claude сам пишет этот файл, пока работает: если он поменялся между чтением и записью — ещё раз
     for _ in 0..3 {
         let before = mtime(&path);
-        let text = fs::read_to_string(&path).unwrap_or_else(|_| "{}".into());
+        let text = crate::iso::read(&path).unwrap_or_else(|_| "{}".into());
         let mut v: Value = serde_json::from_str(&text).map_err(|e| format!("{} не разобрать ({e}) — MCP не трогаю", tilde(&path)))?;
         if !v.is_object() { return Err(format!("{}: не объект — MCP не трогаю", tilde(&path))); }
         if !v["mcpServers"].is_object() { v["mcpServers"] = json!({}); }
@@ -388,7 +390,7 @@ fn sync_codex(acc: &Account, remove: bool, notes: &mut Vec<String>) -> Result<()
     let dir = acc.config_dir();
     if !dir.is_dir() { return Ok(()); }
     let path = dir.join("config.toml");
-    let text = fs::read_to_string(&path).unwrap_or_default();
+    let text = crate::iso::read(&path).unwrap_or_default();
     let want = if remove { BTreeMap::new() } else { wanted(&acc.profile) };
     let (pre, old, post) = split_block(&text);
     if old.is_none() && want.is_empty() { return Ok(()); }

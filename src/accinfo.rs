@@ -94,7 +94,8 @@ pub fn get(acc: &Account) -> Info {
     if acc.agent == "codex" {
         let p = dir.join("auth.json");
         i.written = mtime(&p);
-        let Some(v) = read(&p) else { return i };
+        // файл входа агента (600, его) владельцу не прочитать — есть файл, значит вход есть
+        let Some(v) = read(&p) else { i.logged = i.written.is_some() && crate::iso::under_agent(&p); return i };
         let t = &v["tokens"];
         if let Some(c) = t["id_token"].as_str().and_then(jwt_claims) {
             i.email = c["email"].as_str().map(str::to_string);
@@ -116,6 +117,7 @@ pub fn get(acc: &Account) -> Info {
         }
         let p = dir.join(".credentials.json");
         i.written = mtime(&p);
+        if read(&p).is_none() { i.logged = i.written.is_some() && crate::iso::under_agent(&p); }
         if let Some(v) = read(&p) {
             let o = &v["claudeAiOauth"];
             i.logged = o["accessToken"].as_str().map(|s| !s.is_empty()).unwrap_or(false);

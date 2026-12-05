@@ -199,7 +199,7 @@ fn sync_inner(acc: &Account, remove: bool, notes: &mut Vec<String>) -> Result<()
     let path = acc.config_dir().join("settings.json");
     for _ in 0..3 {
         let before = mtime(&path);
-        let text = fs::read_to_string(&path).unwrap_or_else(|_| "{}".into());
+        let text = crate::iso::read(&path).unwrap_or_else(|_| "{}".into());
         let mut v: Value = serde_json::from_str(&text).map_err(|e| format!("{} не разобрать ({e}) — не трогаю", tilde(&path)))?;
         let Some(cur) = v.as_object_mut() else { return Err(format!("{}: не объект — не трогаю", tilde(&path))) };
         let orig = cur.clone();

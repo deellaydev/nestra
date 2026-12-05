@@ -108,6 +108,7 @@ fn link(acc: &Account, remove: bool, dry: bool) -> Linked {
     }
     let sk = dir.join("skills");
     let want = if remove { BTreeMap::new() } else { wanted(&acc.profile) };
+    if crate::iso::owner_of(&sk).is_some() { return copy(&sk, &want, dry); }
     // наши ссылки, которых больше не должно быть (или ведут не туда)
     if let Ok(rd) = fs::read_dir(&sk) {
         for e in rd.flatten() {
@@ -139,6 +140,60 @@ fn link(acc: &Account, remove: bool, dry: bool) -> Linked {
     }
     r.own.retain(|n| !n.starts_with('.'));
     r
+}
+
+/// Аккаунт в доме изолированного агента: ссылкой в ~/.config/nest он не пройдёт (дом владельца закрыт) —
+/// там копии, от имени агента. Наша копия — папка с меткой `.nest-skill`: «источник\nсвежесть»; источник
+/// поменялся (новее метки) — копия заново.
+fn copy(sk: &Path, want: &BTreeMap<String, PathBuf>, dry: bool) -> Linked {
+    let mut r = Linked::default();
+    let mark = |p: &Path| fs::read_to_string(p.join(".nest-skill")).ok()
+        .and_then(|t| t.split_once('\n').map(|(a, b)| (PathBuf::from(a), b.trim().to_string())));
+    let fresh = |t: &Path| newest(t).to_string();
+    let rm = |p: &Path| crate::iso::sh(p, "exec rm -rf -- \"$1\"", &[p], None).is_ok();
+    if let Ok(rd) = fs::read_dir(sk) {
+        for e in rd.flatten() {
+            let (p, name) = (e.path(), e.file_name().to_string_lossy().into_owned());
+            match mark(&p) {
+                Some((t, f)) if want.get(&name) == Some(&t) && f == fresh(&t) => {}
+                Some(_) => { if dry || rm(&p) { r.changed.push(format!("−{name}")); } }
+                None => r.own.push(name),
+            }
+        }
+    }
+    for (name, target) in want {
+        let dst = sk.join(name);
+        match mark(&dst) {
+            Some(_) if dry => r.linked += 1,
+            Some(_) if dst.is_dir() => r.linked += 1, // свежая (несвежую убрали выше)
+            None if fs::symlink_metadata(&dst).is_ok() => r.conflicts.push(name.clone()),
+            _ if dry => r.changed.push(format!("+{name}")),
+            _ => {
+                let tar = Command::new("tar").args(["-C"]).arg(target).args(["-cf", "-", "--exclude=.git", "."]).output();
+                let Ok(tar) = tar.map_err(|e| e.to_string()).and_then(|o| if o.status.success() { Ok(o.stdout) } else { Err(String::new()) }) else { continue };
+                let stamp = format!("{}\n{}\n", target.display(), fresh(target));
+                let script = "mkdir -p -- \"$1\" && tar -C \"$1\" --no-same-owner -xf - && printf '%s' \"$2\" > \"$1/.nest-skill\"";
+                let st = PathBuf::from(&stamp);
+                if crate::iso::sh(&dst, script, &[&dst, &st], Some(&tar)).is_ok() {
+                    r.linked += 1;
+                    r.changed.push(format!("+{name}"));
+                }
+            }
+        }
+    }
+    r.own.retain(|n| !n.starts_with('.'));
+    r
+}
+
+/// Самое новое время изменения в папке скилла (секунды) — по нему копия у агента понимает, что устарела.
+fn newest(d: &Path) -> u64 {
+    let mut m = 0;
+    for e in fs::read_dir(d).into_iter().flatten().flatten() {
+        let Ok(md) = e.metadata() else { continue };
+        let t = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |t| t.as_secs());
+        m = m.max(if md.is_dir() && e.file_name() != ".git" { t.max(newest(&e.path())) } else { t });
+    }
+    m
 }
 
 /// Что сейчас у аккаунта, ничего не меняя (для `nest skills` и nest atlas).
@@ -748,7 +803,8 @@ fn set_recorded(acc: &Account, s: &BTreeSet<String>) {
 
 /// `claude plugin …` в папке аккаунта. Ok(вывод) / Err(последняя строка ошибки).
 fn claude(acc: &Account, args: &[&str]) -> Result<String, String> {
-    let o = Command::new("claude").arg("plugin").args(args).envs(acc.env())
+    // папка аккаунта в доме агента — Claude Code ставит плагин от его имени
+    let o = crate::iso::command(&acc.config_dir(), "claude", &acc.env()).arg("plugin").args(args)
         .stdin(Stdio::null()).output().map_err(|e| format!("claude: {e}"))?;
     let text = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
     let last = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();

@@ -197,8 +197,17 @@ pub fn trust(dir: &str, acc: &crate::profile::Account) {
     use serde_json::{json, Value};
     if acc.agent != "claude" { return; }
     let path = acc.claude_json();
-    // аккаунт в доме агента — его файл: писать от владельца нельзя (ссылкой агент направил бы запись куда угодно)
-    if crate::iso::under_agent(&path) { return; }
+    // аккаунт в доме агента — его файл: читаем и пишем от его имени (iso; ссылкой он не направит запись к владельцу)
+    if crate::iso::owner_of(&path).is_some() {
+        let Ok(text) = crate::iso::read(&path) else { return };
+        let Ok(mut v) = serde_json::from_str::<Value>(&text) else { return };
+        if v["projects"][dir]["hasTrustDialogAccepted"] == json!(true) { return; }
+        if !v["projects"].is_object() { v["projects"] = json!({}); }
+        if !v["projects"][dir].is_object() { v["projects"][dir] = json!({}); }
+        v["projects"][dir]["hasTrustDialogAccepted"] = json!(true);
+        let _ = crate::iso::write(&path, serde_json::to_string_pretty(&v).unwrap_or_default());
+        return;
+    }
     let Ok(text) = fs::read_to_string(&path) else { return };
     let Ok(mut v) = serde_json::from_str::<Value>(&text) else { return };
     if v["projects"][dir]["hasTrustDialogAccepted"] == json!(true) { return; }

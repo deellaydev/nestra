@@ -9,7 +9,7 @@
 //   ~/.local/share/nest/profiles/<имя>.gitconfig   GIT_CONFIG_GLOBAL агентов: общий ~/.gitconfig + .git.conf
 // АККАУНТ — отдельная папка конфигурации агента (логин, настройки, история, доверие папкам):
 //   Claude — CLAUDE_CONFIG_DIR, Codex — CODEX_HOME. Папка ~/.local/share/nest/accounts/<имя>/ (700),
-//   описание рядом — <имя>.json {name, agent, profile}.
+//   описание рядом — <имя>.json {name, agent, profile[, dir]}; dir — папка перенесена (`nest migrate`: дом агента).
 // Профиль «deellay» и аккаунты «claude» (~/.claude, ~/.claude.json) и «codex» (~/.codex) есть всегда
 // и без файлов — это прежнее устройство системы, ему ничего переносить не нужно.
 use crate::agents::Kind;
@@ -98,9 +98,18 @@ pub fn set_field(name: &str, key: &str, val: &str) -> Result<(), String> {
     fs::write(&path, serde_json::to_string_pretty(&v).unwrap() + "\n").map_err(|e| e.to_string())
 }
 
-/// Агенты профиля — пользователем ag-<имя> (iso.rs): в файле профиля "isolated": true (ставит перенос, этап 3).
+/// Агенты профиля — пользователем ag-<имя> (iso.rs): в файле профиля "isolated": true (ставит `nest migrate`).
 pub fn isolated(name: &str) -> bool {
     read_json(&profiles_dir().join(format!("{name}.json"))).and_then(|v| v.get("isolated")?.as_bool()).unwrap_or(false)
+}
+
+/// Дом данных изолированного профиля (поле agent_dir, его пишет `nest migrate`; нет — дом ag-<имя>).
+/// Там же `.nest/`: аккаунты, общая история, glab и gitconfig агентов. Не изолирован — None.
+pub fn agent_dir(name: &str) -> Option<PathBuf> {
+    if !isolated(name) { return None; }
+    let f = field(name, "agent_dir");
+    if !f.is_empty() { return Some(PathBuf::from(f)); }
+    crate::iso::user(&format!("ag-{name}")).map(|u| u.home)
 }
 
 pub fn exists(name: &str) -> bool {
@@ -265,7 +274,7 @@ pub fn remove(name: &str) -> Result<String, String> {
 }
 
 /// Убрать includeIf папки проектов из ~/.gitconfig (нет записи — ничего).
-fn unset_include(projects: &str) {
+pub fn unset_include(projects: &str) {
     let dir = expand(projects).to_string_lossy().trim_end_matches('/').to_string();
     let _ = std::process::Command::new("git")
         .args(["config", "--file"]).arg(home().join(".gitconfig"))
@@ -281,7 +290,10 @@ fn git_conf(name: &str) -> PathBuf {
 
 /// GIT_CONFIG_GLOBAL для агентов профиля (None — у профиля нет своего git, всё как обычно).
 pub fn gitconfig(name: &str) -> Option<PathBuf> {
-    let p = profiles_dir().join(format!("{name}.gitconfig"));
+    let p = match agent_dir(name) {
+        Some(a) => a.join(".nest/gitconfig"), // изолирован: агент дом владельца не читает
+        None => profiles_dir().join(format!("{name}.gitconfig")),
+    };
     p.is_file().then_some(p)
 }
 
@@ -302,6 +314,7 @@ fn write_git(p: &Profile) -> Result<(), String> {
         for f in [git_conf(&p.name), profiles_dir().join(format!("{}.gitconfig", p.name))] {
             if f.is_file() { let _ = fs::remove_file(f); }
         }
+        if let Some(a) = agent_dir(&p.name) { let _ = crate::iso::remove(&a.join(".nest/gitconfig")); }
         unset_include(&p.projects); // нет записи — git ничего не меняет
         return Ok(());
     }
@@ -327,7 +340,15 @@ fn write_git(p: &Profile) -> Result<(), String> {
             own.push_str(&format!("\tallowedRemote = {}\n", git_quote(r)));
         }
     }
-    fs::write(git_conf(&p.name), own).map_err(|e| e.to_string())?;
+    fs::write(git_conf(&p.name), &own).map_err(|e| e.to_string())?;
+    if let Some(a) = agent_dir(&p.name) {
+        // изолирован: GIT_CONFIG_GLOBAL агента — только своё (~/.gitconfig владельца ему не прочитать, а
+        // include недоступного файла git считает ошибкой); пишет сам агент
+        let f = a.join(".nest/gitconfig");
+        if crate::iso::read(&f).ok().as_deref() != Some(own.as_str()) {
+            crate::iso::mkdir(&a.join(".nest")).and_then(|_| crate::iso::write(&f, &own)).map_err(|e| format!("{}: {e}", f.display()))?;
+        }
+    }
     let global = format!("# nest: GIT_CONFIG_GLOBAL агентов профиля «{}»\n[include]\n\tpath = {}\n[include]\n\tpath = {}\n",
         p.name, git_quote(&home().join(".gitconfig").to_string_lossy()), git_quote(&git_conf(&p.name).to_string_lossy()));
     fs::write(profiles_dir().join(format!("{}.gitconfig", p.name)), global).map_err(|e| e.to_string())?;
@@ -342,6 +363,11 @@ fn write_git(p: &Profile) -> Result<(), String> {
         return Err(format!("~/.gitconfig: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
     Ok(())
+}
+
+/// Пересобрать git профиля по его файлу (сам файл профиля не переписывается) — после `nest migrate --undo`.
+pub fn sync_git(name: &str) -> Result<(), String> {
+    write_git(&get(name))
 }
 
 // ---------- ssh профиля ----------
@@ -395,7 +421,9 @@ const SSH_TOOLS: [&str; 3] = ["ssh", "scp", "sftp"];
 fn write_ssh_bin(p: &Profile) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     let bin = ssh_bin(&p.name);
-    let Some(cfg) = ssh_config(p) else {
+    // изолирован: обёртки в доме владельца агенту не видны — ssh агента читает свой ~/.ssh/config (туда и
+    // переносится .ssh профиля), git — sshCommand с -F
+    let Some(cfg) = ssh_config(p).filter(|_| !isolated(&p.name)) else {
         if bin.is_dir() {
             for t in SSH_TOOLS { let _ = fs::remove_file(bin.join(t)); }
             let _ = fs::remove_dir(&bin);
@@ -423,7 +451,7 @@ fn sync_ssh(p: &Profile) {
     let want = ssh_command(p);
     let conf = fs::read_to_string(git_conf(&p.name)).unwrap_or_default();
     let in_git = conf.lines().find_map(|l| l.trim().strip_prefix("sshCommand = ").map(str::to_string));
-    if cfg.is_some() != has_bin || in_git != want.as_deref().map(git_quote) {
+    if (cfg.is_some() && !isolated(&p.name)) != has_bin || in_git != want.as_deref().map(git_quote) {
         let _ = write_git(p);
     }
 }
@@ -436,7 +464,7 @@ fn agent_path(p: &Profile) -> Option<String> {
     let theirs = |d: &str| { let d = std::path::Path::new(d); d.starts_with(&base) && d.ends_with("bin") };
     let mut parts: Vec<String> = cur.split(':').filter(|d| !d.is_empty() && !theirs(d)).map(str::to_string).collect();
     let bin = ssh_bin(&p.name);
-    if bin.join("ssh").is_file() {
+    if bin.join("ssh").is_file() && !isolated(&p.name) {
         parts.insert(0, bin.to_string_lossy().into_owned());
     }
     let path = parts.join(":");
@@ -447,13 +475,20 @@ fn agent_path(p: &Profile) -> Option<String> {
 
 /// Папка конфигурации glab профиля (там его токен; сами не читаем). У deellay — обычная glab.
 pub fn glab_dir(name: &str) -> PathBuf {
-    profiles_dir().join(name).join("glab")
+    match agent_dir(name) {
+        Some(a) => a.join(".nest/glab"), // изолирован: токен — у агента (вход — тоже от его имени)
+        None => profiles_dir().join(name).join("glab"),
+    }
 }
 
 /// Создать папку glab профиля (700). У deellay ничего не создаёт.
 pub fn ensure_glab(name: &str) -> Result<PathBuf, String> {
     use std::os::unix::fs::PermissionsExt;
     let d = glab_dir(name);
+    if crate::iso::owner_of(&d).is_some() {
+        if !d.is_dir() { crate::iso::sh(&d, "mkdir -p -m 700 -- \"$1\"", &[&d], None).map_err(|e| format!("{}: {e}", d.display()))?; }
+        return Ok(d);
+    }
     fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
     fs::set_permissions(&d, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
     Ok(d)
@@ -462,7 +497,7 @@ pub fn ensure_glab(name: &str) -> Result<PathBuf, String> {
 /// GLAB_CONFIG_DIR агента: своя папка у профиля; у deellay — ничего, но если nest запущен из агента
 /// другого профиля (переменная унаследована) — обратно на обычную ~/.config/glab-cli.
 fn glab_env(p: &Profile) -> Option<String> {
-    if p.name != DEFAULT {
+    if p.name != DEFAULT || isolated(&p.name) {
         return ensure_glab(&p.name).ok().map(|d| d.to_string_lossy().into_owned());
     }
     let inherited = std::env::var("GLAB_CONFIG_DIR").ok()?;
@@ -518,7 +553,9 @@ pub fn accounts() -> Vec<Account> {
             let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
             let name = s("name");
             if name.is_empty() || out_builtin(&name) { return None; }
-            Some(Account { dir: Some(accounts_dir().join(&name)), agent: s("agent"), profile: s("profile"), name })
+            // "dir" — папка перенесена (`nest migrate`: дом агента), иначе рядом с описанием
+            let dir = Some(v.get("dir").and_then(Value::as_str).map(PathBuf::from).unwrap_or_else(|| accounts_dir().join(&name)));
+            Some(Account { dir, agent: s("agent"), profile: s("profile"), name })
         })
         .collect();
     more.sort_by(|a, b| a.name.cmp(&b.name));
@@ -595,9 +632,8 @@ impl Account {
 /// агента сразу берёт его профиль и аккаунт).
 pub fn env(profile: &str, account: Option<&Account>) -> Vec<(String, String)> {
     let mut out = vec![("NEST_PROFILE".to_string(), profile.to_string())];
-    // папка аккаунта в доме агента (после переноса) — правила, скиллы, MCP и настройки туда от владельца
-    // не пишем: ссылкой агент направил бы запись в чужой файл (этап 3 — раскладывать от имени агента)
-    if let Some(a) = account.filter(|a| !crate::iso::under_agent(&a.config_dir())) {
+    // папка аккаунта в доме агента (после переноса) — читают и пишут туда от его имени (iso::read/write)
+    if let Some(a) = account {
         let _ = crate::rules::sync(a, false); // правила поправили руками — агент получит свежие
         let _ = crate::skills::sync(a, false); // общие скиллы — ссылками (плагины — nest setup / nest plugins)
         let _ = crate::mcpsync::sync(a, false); // общие MCP (ничего не читает, если их нет и не было)
@@ -633,13 +669,24 @@ pub fn current() -> String {
 pub fn add_account(name: &str, kind: &Kind, profile: &str) -> Result<Account, String> {
     use std::os::unix::fs::PermissionsExt;
     check_account(name, kind, profile)?;
-    let dir = accounts_dir().join(name);
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    // в папке токены входа — только владельцу
-    for d in [accounts_dir(), dir.clone()] {
-        let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o700));
-    }
-    let v = json!({ "name": name, "agent": kind.key(), "profile": profile });
+    fs::create_dir_all(accounts_dir()).map_err(|e| e.to_string())?;
+    let _ = fs::set_permissions(accounts_dir(), fs::Permissions::from_mode(0o700));
+    let mut v = json!({ "name": name, "agent": kind.key(), "profile": profile });
+    let dir = match agent_dir(profile) {
+        // изолированный профиль: папка — у агента (вход — тоже от его имени, nest account login)
+        Some(a) => {
+            let d = a.join(".nest/accounts").join(name);
+            crate::iso::mkdir(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+            v["dir"] = json!(d.to_string_lossy());
+            d
+        }
+        None => {
+            let d = accounts_dir().join(name);
+            fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+            let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o700)); // в папке токены входа — только владельцу
+            d
+        }
+    };
     fs::write(accounts_dir().join(format!("{name}.json")), v.to_string() + "\n").map_err(|e| e.to_string())?;
     Ok(Account { name: name.into(), agent: kind.key(), profile: profile.into(), dir: Some(dir) })
 }
@@ -675,6 +722,15 @@ const CODEX_SHARED: [&str; 2] = ["sessions", "archived_sessions"];
 
 /// Общая папка истории профиля для агента.
 pub fn history_base(profile: &str, agent: &str) -> PathBuf {
+    if let Some(a) = agent_dir(profile) {
+        // изолирован: у агента (у deellay ~/.claude — ссылка в его дом: ссылки аккаунтов — на настоящий путь)
+        return match (profile == DEFAULT, agent == "codex") {
+            (true, true) => a.join(".codex"),
+            (true, false) => a.join(".claude"),
+            (false, true) => a.join(".nest/codex-history"),
+            (false, false) => a.join(".nest/claude-history"),
+        };
+    }
     match (profile == DEFAULT, agent == "codex") {
         (true, true) => home().join(".codex"),
         (true, false) => home().join(".claude"),
@@ -716,7 +772,8 @@ fn merge_into(src: &std::path::Path, dst: &std::path::Path, tag: &str) -> std::i
 pub fn share_history(acc: &Account) -> Result<Vec<String>, String> {
     use std::os::unix::fs::{symlink, PermissionsExt};
     let Some(dir) = &acc.dir else { return Ok(vec![]) };
-    if !dir.is_dir() || crate::iso::under_agent(dir) { return Ok(vec![]); } // в доме агента — не от владельца (этап 3)
+    if !dir.is_dir() { return Ok(vec![]); }
+    let agent = crate::iso::owner_of(dir).is_some(); // в доме агента — всё от его имени (iso)
     let names: &[&str] = if acc.agent == "codex" { &CODEX_SHARED } else { &CLAUDE_SHARED };
     let base = history_base(&acc.profile, &acc.agent);
     let need: Vec<&str> = names.iter().copied().filter(|n| {
@@ -726,6 +783,7 @@ pub fn share_history(acc: &Account) -> Result<Vec<String>, String> {
     if crate::state::all().iter().any(|a| a.account_name() == acc.name) {
         return Err(format!("{}: агент аккаунта сейчас запущен — общая история подключится, когда он закроется (nest setup)", acc.name));
     }
+    if agent { return share_as_agent(dir, &base, &need); }
     fs::create_dir_all(&base).map_err(|e| format!("{}: {e}", base.display()))?;
     if acc.profile != DEFAULT {
         let _ = fs::set_permissions(&base, fs::Permissions::from_mode(0o700)); // разговоры — только владельцу
@@ -753,5 +811,29 @@ pub fn share_history(acc: &Account) -> Result<Vec<String>, String> {
         symlink(&shared, &own).map_err(|e| format!("{}: {e}", own.display()))?;
     }
     if done.is_empty() { done.push(format!("{}: общая история профиля «{}» подключена", acc.name, acc.profile)); }
+    Ok(done)
+}
+
+/// share_history для папки аккаунта в доме агента: те же ссылки, но от его имени. Своя папка и общая есть
+/// обе — сливать от владельца нельзя (это файлы агента): просим слить руками.
+fn share_as_agent(dir: &std::path::Path, base: &std::path::Path, need: &[&str]) -> Result<Vec<String>, String> {
+    use crate::iso;
+    let mut done = Vec::new();
+    for n in need {
+        let (own, shared) = (dir.join(n), base.join(n));
+        let e = |e: std::io::Error| format!("{}: {e}", own.display());
+        match fs::symlink_metadata(&own) {
+            Ok(m) if m.file_type().is_symlink() => iso::remove(&own).map_err(e)?,
+            Ok(m) if m.is_dir() && fs::symlink_metadata(&shared).is_err() => {
+                iso::mkdir(base).map_err(e)?;
+                iso::sh(&own, "exec mv -- \"$1\" \"$2\"", &[&own, &shared], None).map_err(e)?;
+                done.push(format!("{n} перенесено в {}", shared.display()));
+            }
+            Ok(_) => return Err(format!("{} и {} — обе есть; слей руками (от имени агента), потом nest setup", own.display(), shared.display())),
+            Err(_) => {}
+        }
+        iso::mkdir(&shared).and_then(|_| iso::symlink(&shared, &own)).map_err(e)?;
+    }
+    if done.is_empty() { done.push(format!("{}: общая история подключена", dir.display())); }
     Ok(done)
 }
