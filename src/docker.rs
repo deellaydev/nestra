@@ -267,6 +267,12 @@ fn slice_dropin(p: &str) -> PathBuf {
     home_of(p).join(".config/systemd/user/docker.service.d/nest-slice.conf")
 }
 
+/// Содержимое drop-in slice (`slice_dropin`); по нему же migrate узнаёт «свой» файл в доме агента.
+pub fn slice_dropin_text(p: &str) -> String {
+    let s = slice(p);
+    format!("# nest: dockerd и контейнеры профиля «{p}» — в {s}\n[Service]\nSlice={s}\nEnvironment=DOCKER_SLICE={s}\n")
+}
+
 /// Демон профиля: подсети, лимит, `enable --now` сокета (сам dockerd поднимется при первом обращении).
 /// Повторный вызов ничего не меняет. Ok — что сделано (пусто — всё уже так).
 pub fn enable(p: &str) -> Result<Vec<String>, String> {
@@ -283,11 +289,9 @@ pub fn enable(p: &str) -> Result<Vec<String>, String> {
         if put(p, &daemon_json(p), Some(&text), true)? {
             done.push(format!("Docker «{p}» ({u}): подсети bridge — {}", daemon_json(p).display()));
         }
-        let s = slice(p);
-        if put(p, &slice_dropin(p), Some(&format!("# nest: dockerd и контейнеры профиля «{p}» — в {s}\n\
-                                                    [Service]\nSlice={s}\nEnvironment=DOCKER_SLICE={s}\n")), false)? {
+        if put(p, &slice_dropin(p), Some(&slice_dropin_text(p)), false)? {
             let _ = systemctl(p, &["daemon-reload"]);
-            done.push(format!("Docker «{p}» ({u}): slice {s}"));
+            done.push(format!("Docker «{p}» ({u}): slice {}", slice(p)));
         }
     }
     if apply_mem(p)? {

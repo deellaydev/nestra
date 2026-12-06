@@ -768,14 +768,33 @@ fn revert(p: &str, man: &Value) -> Result<(), String> {
 /// crontab, свои юниты systemd --user и автозапуск, ключи ssh, правленые .bashrc/.profile, живые процессы (кроме
 /// systemd и служб из /usr, /etc — pipewire и т.п. — и Docker). Файлы смотрим от имени агента (по его ссылкам
 /// владелец не ходит); не прочиталось — тоже находка. home — его дом (в проверках — NEST_MIGRATE_ROOT).
+/// Маски, которые ставит `delyos-agent-user add` (ссылки на /dev/null в ~ag/.config/systemd/user).
+/// Синхронно с AG_MASK в files/bin/delyos-agent-user (сверяет тест ag_mask_in_sync).
+const AG_MASK: &[&str] = &["pipewire.service", "pipewire.socket", "pipewire-pulse.service", "pipewire-pulse.socket",
+    "wireplumber.service", "filter-chain.service", "mpris-proxy.service", "gvfs-daemon.service", "gvfs-metadata.service",
+    "gvfs-udisks2-volume-monitor.service", "dconf.service", "battery-guard.timer", "nightlight.timer", "updates.timer"];
+
 fn persistence(p: &str, home: &Path) -> Vec<String> {
     let user = format!("ag-{p}");
     let Some(u) = crate::iso::user(&user) else { return vec![] }; // нет пользователя — это blocker плана
-    const SCRIPT: &str = r#"h=$1; cd / || exit 1
+    // $1 — дом, $2 — текст нашего drop-in slice Docker, дальше — маски AG_MASK: ровно они (ссылка на /dev/null,
+    // обычный файл побайтно как у docker.rs) — не находка
+    const SCRIPT: &str = r#"h=$1 slice=$2; shift 2; cd / || exit 1
+ours() {
+  case $1 in
+    .config/systemd/user/docker.service.d/nest-slice.conf)
+      [ -f "$h/$1" ] && [ ! -L "$h/$1" ] && printf '%s' "$slice" | cmp -s - "$h/$1" ;;
+    .config/systemd/user/*/*) return 1 ;;
+    .config/systemd/user/*)
+      [ -L "$h/$1" ] && [ "$(readlink "$h/$1")" = /dev/null ] || return 1
+      for m in "$@"; do [ "$1" = ".config/systemd/user/$m" ] && return 0; done; return 1 ;;
+    *) return 1 ;;
+  esac
+}
 if l=$(crontab -l 2>/dev/null) && printf '%s\n' "$l" | grep -qv '^[[:space:]]*\(#\|$\)'; then echo "crontab: есть задачи (crontab -l)"; fi
 for d in .config/systemd/user .local/share/systemd/user .config/autostart .config/environment.d; do
   [ -e "$h/$d" ] || [ -L "$h/$d" ] || continue
-  find "$h/$d" -mindepth 1 ! -type d 2>&1 | sed "s|^$h/||" | head -20
+  find "$h/$d" -mindepth 1 ! -type d 2>&1 | sed "s|^$h/||" | while IFS= read -r r; do ours "$r" "$@" || printf '%s\n' "$r"; done | head -20
 done
 for f in .ssh/authorized_keys .ssh/authorized_keys2 .ssh/rc .ssh/environment .pam_environment .xprofile .xsessionrc .forward; do
   if [ -e "$h/$f" ] || [ -L "$h/$f" ]; then echo "$f"; fi
@@ -788,7 +807,7 @@ XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user show '*' -p Id -p FragmentPa
 "#;
     let rt = format!("XDG_RUNTIME_DIR=/run/user/{}", u.uid);
     let o = Command::new("sudo").args(["-n", "-u", &user, "-H", "--", "env", &rt, "sh", "-c", SCRIPT, "sh"]).arg(home)
-        .stdin(Stdio::null()).output();
+        .arg(crate::docker::slice_dropin_text(p)).args(AG_MASK).stdin(Stdio::null()).output();
     let Ok(o) = o else { return vec![format!("не проверить от имени {user} (sudo -n)")] };
     if !o.status.success() { return vec![format!("не проверить от имени {user}: {}", String::from_utf8_lossy(&o.stderr).trim())]; }
     let text = String::from_utf8_lossy(&o.stdout).into_owned();
@@ -937,6 +956,13 @@ fn quarantine(p: &str, moves: &[Move]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ag_mask_in_sync() {
+        let src = include_str!("../../../files/bin/delyos-agent-user");
+        let a = src.split_once("AG_MASK=(").unwrap().1.split_once(')').unwrap().0;
+        assert_eq!(a.split_whitespace().collect::<Vec<_>>(), AG_MASK, "AG_MASK ≠ files/bin/delyos-agent-user");
+    }
 
     #[test]
     fn map_paths() {
