@@ -756,7 +756,15 @@ fn profile_glab(name: &str, rest: &[&str]) -> i32 {
         return 2;
     };
     let env = profile::env(name, None);
-    println!("вход glab профиля «{name}» на {host}: {}", util::expand(&profile::glab_dir(name).to_string_lossy()).display());
+    let gd = util::expand(&profile::glab_dir(name).to_string_lossy());
+    println!("вход glab профиля «{name}» на {host}: {}", gd.display());
+    // glab требует 600 у каждого своего файла и права существующих не чинит (adopt до исправления давал 660) —
+    // от имени хозяина папки
+    if gd.is_dir() {
+        if let Err(e) = iso::sh(&gd, "find \"$1\" -type f ! -perm 600 -exec chmod 600 {} +", &[&gd], None) {
+            eprintln!("nest: права {}: {e}", util::tilde(&gd));
+        }
+    }
     // изолирован — токен у агента: вход от его имени
     match iso::command_of(name, "glab", &env).args(["auth", "login", "--hostname", &host]).status() {
         Ok(s) if s.success() => 0,
