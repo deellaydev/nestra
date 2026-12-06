@@ -23,7 +23,7 @@ fn load() -> Map<String, Value> {
         .and_then(|v| v.as_object().cloned()).unwrap_or_default()
 }
 
-fn valid_name(s: &str) -> bool {
+pub fn valid_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= 32 && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
@@ -33,12 +33,18 @@ fn valid_addr(s: &str) -> bool {
         && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
 }
 
-/// Имена этой машины: hostname и (один раз за процесс) имя и адреса в tailnet. NEST_HOSTNAME — подмена для проверок.
+/// Имя этой машины (hostname). NEST_HOSTNAME — подмена для проверок.
+pub fn hostname() -> String {
+    std::env::var("NEST_HOSTNAME").unwrap_or_else(|_| std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default())
+        .trim().to_lowercase()
+}
+
+/// Имена этой машины: hostname и (один раз за процесс) имя и адреса в tailnet.
 fn me() -> &'static [String] {
     static ME: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     ME.get_or_init(|| {
-        if let Ok(h) = std::env::var("NEST_HOSTNAME") { return vec![h.to_lowercase()]; }
-        let mut v = vec![std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_lowercase()];
+        if std::env::var_os("NEST_HOSTNAME").is_some() { return vec![hostname()]; }
+        let mut v = vec![hostname()];
         let ts = Command::new("timeout").args(["2", "tailscale", "status", "--self", "--peers=false", "--json"])
             .stdin(Stdio::null()).stderr(Stdio::null()).output().ok()
             .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok());
@@ -97,8 +103,16 @@ fn ssh_argv(addr: &str, tty: bool, args: &[&str]) -> Vec<String> {
     let mut v = vec![prog, "-o".into(), "ConnectTimeout=5".into()];
     if tty { v.push("-t".into()); } else { v.extend(["-n".into(), "-o".into(), "BatchMode=yes".into()]); }
     v.push(format!("{}@{addr}", user()));
-    v.push(nest_cmd(args));
+    v.push(nest_cmd(&marked(crate::iso::forced().as_deref(), args)));
     v
+}
+
+/// Команда от агента изолированного профиля (служба nest → этот nest с NEST_FORCE_PROFILE): пометка в начало —
+/// там её проверят как его (iso::from_remote). Ставит её только этот nest, агенту ssh недоступен.
+fn marked<'a>(forced: Option<&'a str>, args: &[&'a str]) -> Vec<&'a str> {
+    let mut a: Vec<&str> = forced.map(|p| vec!["--as-agent", p]).unwrap_or_default();
+    a.extend_from_slice(args);
+    a
 }
 
 pub struct Out { pub code: i32, pub out: String, pub err: String }
@@ -325,6 +339,13 @@ mod tests {
         assert!(valid_addr("desktop-o2t1sk4") && valid_addr("pc.tail1234.ts.net") && valid_addr("100.89.53.60"));
         assert!(!valid_addr("-oProxyCommand=x") && !valid_addr("a b") && !valid_addr("u@h") && !valid_addr(""));
         assert!(valid_name("pc") && !valid_name("PC") && !valid_name("a@b"));
+    }
+
+    #[test]
+    fn agent_mark() {
+        // команда от службы (агент профиля) — с пометкой, которую ставит этот nest; без службы — как была
+        assert_eq!(nest_cmd(&marked(None, &["ls"])), "nest 'ls'");
+        assert_eq!(nest_cmd(&marked(Some("neorbia"), &["send", "w", "x"])), "nest '--as-agent' 'neorbia' 'send' 'w' 'x'");
     }
 
     #[test]

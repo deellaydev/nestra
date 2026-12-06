@@ -70,6 +70,8 @@ fn main() {
     }
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     let code = match a.as_slice() {
+        // команда агента профиля с другой машины (ssh её nest'а владельца) — первой, до всего остального
+        ["--as-agent", p, rest @ ..] => iso::from_remote(p, &rest.iter().map(|s| s.to_string()).collect::<Vec<_>>()),
         [] => match tui::run() {
             Ok(()) => 0,
             Err(e) => { eprintln!("nest: {e}"); 1 }
@@ -82,10 +84,12 @@ fn main() {
         ["dash"] => { dash(); 0 }
         ["ls"] => { ls(); 0 }
         ["ls", "--json"] => { ls_json(); 0 }
+        ["ls", "--on", h] => remote::cli(h, &["ls"], 15),
+        ["ls", "--json", "--on", h] => remote::cli(h, &["ls", "--json"], 15),
         ["host", rest @ ..] | ["hosts", rest @ ..] => remote::host_cli(rest),
         // окно агента (и с другой машины: ssh -t … nest attach <имя>): спящее — поднять, потом tmux attach
         ["attach", name] => attach(name),
-        [cmd @ ("send" | "wait" | "last" | "open"), name, rest @ ..] if remote::split(name).is_some() => {
+        [cmd @ ("send" | "wait" | "last" | "open" | "kill" | "sleep" | "wake"), name, rest @ ..] if remote::split(name).is_some() => {
             let (n, h) = remote::split(name).unwrap();
             if *cmd == "open" {
                 match remote::open(h, n) { Ok(()) => 0, Err(e) => { eprintln!("nest: {e}"); 1 } }
@@ -244,7 +248,7 @@ fn help() {
   nest gc [--profile П] [--dry-run] [--only <имя>]
                                     убрать отработавшие worktree: агент не занят, всё закоммичено и
                                     отправлено, ветка влита (или её MR слит); остальное — «осталось: причина»
-  nest ls [--json]                  список и статусы (--json — для других машин)
+  nest ls [--json] [--on машина]    список и статусы (--json — для других машин; --on — той машины)
   nest daemon                       служба владельца для изолированных профилей (агенты — ag-<профиль>)
   nest setup [--remove]             подключить/убрать хуки статуса (у каждого аккаунта Claude и Codex)
 
@@ -312,7 +316,7 @@ fn help() {
   nest wait <имя> [--timeout сек]   дождаться, пока он закончит ход, и вывести его ответ;
                                     код 0 — готово, 2 — ждёт разрешения/ответа, 1 — таймаут
   nest last <имя>                   последний ответ агента
-  (имя@машина — агент другой машины: send/wait/last/open идут туда через ssh)
+  (имя@машина — агент другой машины: send/wait/last/open/kill/sleep/wake идут туда через ssh)
 
 другие машины (Tailscale SSH: на той машине `sudo tailscale up --ssh`; openssh-server не нужен):
   nest host add <имя> [<имя в tailnet или 100.x>]   машина в ~/.config/nest/hosts.json (переносит nest sync)

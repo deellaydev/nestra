@@ -430,16 +430,29 @@ pub struct Ctx<'a> {
     pub ws: &'a dyn Fn(&str) -> Option<String>,
     pub acc: &'a dyn Fn(&str) -> Option<String>,
     pub sess: &'a dyn Fn(&str) -> Option<String>, // профиль агента с этим session_id (файл состояния есть)
+    pub hop: bool, // можно на другие машины (служба); false — запрос сам пришёл с другой машины: без цепочек
 }
 
 impl Ctx<'_> {
     fn own_ws(&self, n: &str) -> Result<(), String> {
-        if n.contains('@') { return Err("другие машины — только у владельца".into()); }
+        if n.contains('@') { return Err(format!("«{n}»: имя@машина — только send, wait, last, kill, sleep, wake")); }
         // существование чужого не выдаём: «нет» — и для чужого профиля
         match crate::ws::valid_name(n).then(|| (self.ws)(n)).flatten() {
             Some(p) if p == self.prof => Ok(()),
             _ => Err(format!("нет пространства «{n}» в профиле «{}»", self.prof)),
         }
+    }
+    /// Своё пространство здесь или «имя@машина»: там его проверит nest той машины (from_remote) — как здесь.
+    fn own_ws_or_there(&self, n: &str) -> Result<(), String> {
+        match n.rsplit_once('@') {
+            Some((w, h)) => { self.there(h)?; if crate::ws::valid_name(w) { Ok(()) } else { Err(format!("плохое имя «{w}»")) } }
+            None => self.own_ws(n),
+        }
+    }
+    /// Другая машина: только из службы (не дальше с той машины) и только имя машины (адрес — из hosts.json владельца).
+    fn there(&self, h: &str) -> Result<(), String> {
+        if !self.hop { return Err("запрос уже пришёл с другой машины — дальше на машины не ходит".into()); }
+        if crate::remote::valid_name(h) { Ok(()) } else { Err(format!("плохое имя машины «{h}»")) }
     }
     fn own_acc(&self, a: &str) -> Result<(), String> {
         if (self.acc)(a).as_deref() == Some(self.prof) { Ok(()) } else { Err(format!("аккаунт «{a}» — не профиля «{}»", self.prof)) }
@@ -506,34 +519,37 @@ pub fn check(c: &Ctx, argv: &[String], env: &[(String, String)], stdin: &str) ->
         ["hook", k @ ("claude" | "codex")] => c.own_acc(k)?,
         ["hook", "claude" | "codex", "--account", acc] | ["statusline", "--account", acc] => c.own_acc(acc)?,
         ["ls"] | ["ls", "--json"] | ["bot", "list"] | ["bots"] => {}
+        ["ls", "--on", h] | ["ls", "--json", "--on", h] => c.there(h)?,
         ["send", n, _, ..] | ["wait", n] | ["wait", n, "--timeout", _] | ["last", n]
-        | ["kill" | "sleep" | "wake", n] => c.own_ws(n)?,
+        | ["kill" | "sleep" | "wake", n] => c.own_ws_or_there(n)?,
         ["bot", "every", b, _, _, ..] | ["bot", "jobs", b] | ["bot", "off" | "last", b, _] => c.own_ws(b)?,
         ["new", name, rest @ ..] => {
-            if (c.ws)(name).is_some() { return Err(format!("имя «{name}» занято")); }
+            // --on: папку, аккаунт и имя проверит nest той машины (from_remote) — по её дому ag-<профиль>
+            let on = rest.iter().take_while(|x| **x != "--").any(|x| *x == "--on");
+            if !on && (c.ws)(name).is_some() { return Err(format!("имя «{name}» занято")); }
             out = vec!["new".into(), name.to_string()];
             let (mut i, mut dir) = (0, false);
             while i < rest.len() {
                 let val = || rest.get(i + 1).copied().ok_or_else(|| format!("{} — без значения", rest[i]));
                 match rest[i] {
                     "--wt" | "--worktree" => out.push(rest[i].into()),
-                    "--on" => return Err("другие машины — только у владельца".into()),
+                    "--on" => c.there(val()?)?,
                     "--profile" if val()? != c.prof => return Err(format!("профиль — только «{}»", c.prof)),
-                    "--account" => c.own_acc(val()?)?,
+                    "--account" if !on => c.own_acc(val()?)?,
                     // своя команда (Kind::Cmd) — сырая строка в панели мимо ccs/cxs: агентам — только Claude и Codex
                     "--agent" if !matches!(crate::agents::Kind::parse(val()?), crate::agents::Kind::Claude | crate::agents::Kind::Codex) =>
                         return Err("агент — только claude или codex".into()),
-                    "--agent" | "--profile" => {}
+                    "--agent" | "--profile" | "--account" => {}
                     "--" => { out.extend(rest[i..].iter().map(|s| s.to_string())); break; }
-                    d => { out.push(c.inside(d)?); dir = true; i += 1; continue; }
+                    d => { out.push(if on { d.to_string() } else { c.inside(d)? }); dir = true; i += 1; continue; }
                 }
-                if matches!(rest[i], "--agent" | "--profile" | "--account") {
+                if matches!(rest[i], "--agent" | "--profile" | "--account" | "--on") {
                     out.extend([rest[i].to_string(), val()?.to_string()]);
                     i += 1;
                 }
                 i += 1;
             }
-            if !dir { c.inside(&c.projects.to_string_lossy())?; }
+            if !dir && !on { c.inside(&c.projects.to_string_lossy())?; }
         }
         ["gc", rest @ ..] => {
             let mut it = rest.iter();
@@ -692,7 +708,7 @@ fn handle(mut s: UnixStream, p: &str, uid: u32, exe: &Path) {
         return;
     }
     let Some(b) = read_req(&s) else { return };
-    let (code, out, err) = match parse(&b).and_then(|r| { let x = verdict(p, &r)?; Ok((r, x)) }) {
+    let (code, out, err) = match parse(&b).and_then(|r| { let x = verdict(p, &r, true)?; Ok((r, x)) }) {
         Err(e) => (2, String::new(), format!("nest: {e}\n")),
         Ok((_, (argv, env, stdin))) => exec(exe, &argv, &env, &stdin, parent_of(pid), run_for(&argv), &|| gone(&s)),
     };
@@ -700,14 +716,48 @@ fn handle(mut s: UnixStream, p: &str, uid: u32, exe: &Path) {
     reply(&mut s, code, &out, &err);
 }
 
-fn verdict(p: &str, r: &Req) -> Result<Checked, String> {
+/// hop — запрос от клиента этой машины (можно дальше на машины); false — пришёл с другой (from_remote):
+/// папки относительно дома агента, его cwd там ничего не значит.
+fn verdict(p: &str, r: &Req, hop: bool) -> Result<Checked, String> {
     let home = user(&format!("ag-{p}")).ok_or(format!("нет пользователя ag-{p}"))?.home;
+    let home = std::fs::canonicalize(&home).unwrap_or(home);
     let ws = |n: &str| crate::reg::load(n).map(|w| w.profile_name());
     let acc = |n: &str| crate::profile::account(n).map(|a| a.profile);
     let sess = |s: &str| crate::state::load(s).map(|a| a.profile());
-    let c = Ctx { prof: p, home: std::fs::canonicalize(&home).unwrap_or(home), cwd: r.cwd.clone(),
-                  projects: crate::util::expand(&crate::profile::get(p).projects), ws: &ws, acc: &acc, sess: &sess };
+    let c = Ctx { prof: p, cwd: if hop { r.cwd.clone() } else { home.clone() }, home,
+                  projects: crate::util::expand(&crate::profile::get(p).projects), ws: &ws, acc: &acc, sess: &sess, hop };
     check(&c, &r.argv, &r.env, &r.stdin)
+}
+
+/// Подкоманды, которые nest отсюда шлёт на другие машины (main: new --on, ls --on, имя@машина).
+const REMOTE_CMDS: [&str; 8] = ["ls", "new", "send", "wait", "last", "kill", "sleep", "wake"];
+
+/// Пускать ли сюда запрос агента профиля p с другой машины (до проверки самой команды).
+fn remote_gate(host: &str, p: &str, exists: bool, isolated: bool, argv: &[String]) -> Result<(), String> {
+    if !exists { return Err(format!("на «{host}» нет профиля «{p}»")); }
+    // не изолирован — его агенты здесь работают от владельца: «только своё» держать нечем
+    if !isolated { return Err(format!("на «{host}» профиль «{p}» ещё не перенесён к ag-{p} (nest migrate {p})")); }
+    match argv.first() {
+        Some(x) if REMOTE_CMDS.contains(&x.as_str()) => Ok(()),
+        _ => Err(format!("с другой машины агенту профиля «{p}» — только: {}", REMOTE_CMDS.join(", "))),
+    }
+}
+
+/// `nest --as-agent <п> …` — команда агента профиля п с другой машины. Пометку ставит nest владельца той машины
+/// сам (remote::ssh_argv, команда от службы — iso::forced), агент её argv'ом не передаст (check: «--as-agent»
+/// нет в белом списке). Здесь — та же проверка, что у службы для клиента ag-<п> этой машины (свои пространства,
+/// папки в доме ag-<п> здесь, агент claude|codex), без машин дальше, и тот же запуск (сроки, предел вывода).
+pub fn from_remote(p: &str, argv: &[String]) -> i32 {
+    let req = Req { argv: argv.to_vec(), cwd: PathBuf::new(), env: vec![], stdin: String::new() };
+    let r = remote_gate(&crate::remote::hostname(), p, crate::profile::exists(p), crate::profile::isolated(p), argv)
+        .and_then(|_| verdict(p, &req, false));
+    let (code, out, err) = match r {
+        Err(e) => (2, String::new(), format!("nest: {e}\n")),
+        Ok((argv, env, _)) => exec(&PathBuf::from(crate::util::nest_bin()), &argv, &env, "", std::process::id(), run_for(&argv), &|| false),
+    };
+    print!("{out}");
+    eprint!("{err}");
+    code
 }
 
 /// nest владельца с проверенными argv и env. NEST_PEER_PPID — родитель клиента (hook ищет от него процесс агента).
@@ -802,11 +852,16 @@ mod tests {
     }
 
     fn run_in(argv: &[&str], env: &[(&str, &str)], stdin: &str) -> Result<Checked, String> {
+        run_hop(argv, env, stdin, true)
+    }
+
+    /// hop=false — так проверяет nest другой машины запрос, пришедший оттуда (from_remote)
+    fn run_hop(argv: &[&str], env: &[(&str, &str)], stdin: &str, hop: bool) -> Result<Checked, String> {
         let ws = |n: &str| match n { "mine" | "mybot" => Some("neorbia".into()), "his" | "hisbot" => Some("deellay".into()), _ => None };
         let acc = |n: &str| match n { "n-claude" => Some("neorbia".into()), "claude" | "codex" => Some("deellay".into()), _ => None };
         let sess = |n: &str| match n { "s-mine" => Some("neorbia".into()), "s-his" => Some("deellay".into()), _ => None };
         let c = Ctx { prof: "neorbia", home: "/home/ag-neorbia".into(), cwd: "/home/ag-neorbia/projects/x".into(),
-                      projects: "/home/ag-neorbia/projects".into(), ws: &ws, acc: &acc, sess: &sess };
+                      projects: "/home/ag-neorbia/projects".into(), ws: &ws, acc: &acc, sess: &sess, hop };
         let env: Vec<(String, String)> = env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         check(&c, &v(argv), &env, stdin)
     }
@@ -881,10 +936,13 @@ mod tests {
 
     #[test]
     fn foreign() {
-        for bad in [&["send", "his", "x"][..], &["last", "his"], &["kill", "nope"], &["wait", "mine@pc"], &["bot", "jobs", "hisbot"],
+        for bad in [&["send", "his", "x"][..], &["last", "his"], &["kill", "nope"], &["bot", "jobs", "hisbot"],
                     &["hook"], &["hook", "claude"], &["hook", "codex"], &["hook", "claude", "--account", "claude"],
                     &["statusline"], &["new", "his"], &["new", "w", "--profile", "deellay"], &["new", "w", "--account", "claude"],
-                    &["new", "w", "/home/deellay/projects"], &["new", "w", "../../../deellay"], &["new", "w", "--on", "pc"],
+                    &["new", "w", "/home/deellay/projects"], &["new", "w", "../../../deellay"], &["new", "w", "--on", "-oX"],
+                    &["new", "w", "--on"], &["send", "../x@pc", "y"], &["send", "w@PC;id", "y"], &["bot", "jobs", "b@pc"],
+                    &["gc", "--only", "w@pc"], &["ls", "--on", "a b"], &["--as-agent", "neorbia", "ls"],
+                    &["--as-agent", "deellay", "send", "his", "x"],
                     &["new", "w", "/home/ag-neorbia-x"], &["gc", "--profile", "deellay"], &["gc", "--only", "his"], &["last", "../x"],
                     &["new", "w", "--agent", "sh -c 'nmcli'"], &["new", "w", "--agent", "cmd:bash"], &["new", "w", "--agent"]] {
             let r = run(bad, &[]);
@@ -894,6 +952,37 @@ mod tests {
         assert_eq!(run(&["last", "his"], &[]).unwrap_err(), run(&["last", "nope"], &[]).unwrap_err().replace("nope", "his"));
         assert!(run(&["ls"], &[("NEST_WS", "his")]).is_err());
         assert!(run(&["ls"], &[("NEST_ACCOUNT", "claude")]).is_err());
+    }
+
+    #[test]
+    fn other_machines() {
+        // из службы: имя@машина и --on — пропускаются как есть (папку, имя и аккаунт проверит та машина)
+        for ok in [&["send", "w@pc", "x"][..], &["wait", "w@pc", "--timeout", "5"], &["last", "w@pc"], &["kill", "w@pc"],
+                   &["ls", "--on", "pc"], &["ls", "--json", "--on", "pc"]] {
+            assert_eq!(run(ok, &[]).unwrap().0, v(ok), "{ok:?}");
+        }
+        let a = ["new", "his", "/home/deellay/x", "--on", "pc", "--account", "claude", "--", "задача", "--on", "zz"];
+        let (out, e) = run(&a, &[]).unwrap();
+        assert_eq!(out, v(&a));
+        assert!(e.contains(&("NEST_FORCE_PROFILE".into(), "neorbia".into()))); // по нему remote.rs ставит пометку
+        // и там — те же ограничения профиля
+        assert!(run(&["new", "w", "--on", "pc", "--profile", "deellay"], &[]).is_err());
+        assert!(run(&["new", "w", "--on", "pc", "--agent", "cmd:bash"], &[]).is_err());
+        // на той машине (hop=false): дальше — никуда; остальное — как у клиента этой машины
+        for bad in [&["new", "w", "--on", "pc2"][..], &["send", "w@pc2", "x"], &["wait", "w@pc2"], &["ls", "--on", "pc2"],
+                    &["new", "w", "/home/deellay/p"], &["new", "w", "../x"], &["new", "w", "--agent", "cmd:sh"], &["send", "his", "x"],
+                    &["new", "mine"], &["new", "w", "--account", "claude"]] {
+            assert!(run_hop(bad, &[], "", false).is_err(), "{bad:?}");
+        }
+        // папки — от дома агента той машины (его cwd здесь ничего не значит; в тесте cwd = …/projects/x)
+        assert_eq!(run_hop(&["new", "w", "~/p"], &[], "", false).unwrap().0, v(&["new", "w", "/home/ag-neorbia/p"]));
+        assert!(run_hop(&["send", "mine", "x"], &[], "", false).is_ok());
+        // ворота той машины: профиль есть и изолирован, подкоманда — из тех, что nest шлёт на машины
+        let g = |exists, iso, a: &[&str]| remote_gate("pc", "neorbia", exists, iso, &v(a));
+        assert!(g(false, false, &["ls"]).unwrap_err().contains("нет профиля «neorbia»"));
+        assert!(g(true, false, &["ls"]).unwrap_err().contains("ещё не перенесён к ag-neorbia"));
+        assert!(g(true, true, &["hook", "claude"]).is_err() && g(true, true, &["gc"]).is_err() && g(true, true, &[]).is_err());
+        assert!(g(true, true, &["new", "w"]).is_ok());
     }
 
     #[test]
