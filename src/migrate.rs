@@ -376,11 +376,24 @@ fn tops(base: &Path, m: &[Move], extra: &[PathBuf]) -> Vec<PathBuf> {
     v
 }
 
-fn helper(verb: &str, p: &str, paths: &[PathBuf]) -> Result<(), String> {
+/// Где секреты (adopt ставит 600 только там, не по именам во всём дереве): папки аккаунтов — `--account`
+/// (их верхние файлы входа), .ssh, glab, ~/.claude.json deellay — `--secret` (все файлы).
+fn secret_args(base: &Path, m: &[Move]) -> Vec<String> {
+    let mut v: Vec<(&str, PathBuf)> = m.iter().filter(|x| x.secret).map(|x| {
+        if x.to.starts_with(base.join(".ssh")) { ("--secret", base.join(".ssh")) }
+        else if x.what.starts_with("аккаунт") && !x.to.ends_with(".claude.json") { ("--account", x.to.clone()) }
+        else { ("--secret", x.to.clone()) }
+    }).collect();
+    v.sort();
+    v.dedup();
+    v.into_iter().flat_map(|(f, p)| [f.to_string(), p.to_string_lossy().into_owned()]).collect()
+}
+
+fn helper(verb: &str, p: &str, paths: &[PathBuf], extra: &[String]) -> Result<(), String> {
     let pre = std::env::var("NEST_ADOPT").unwrap_or_else(|_| "sudo delyos-agent-user".into());
     let mut it = pre.split_whitespace();
     let mut c = Command::new(it.next().unwrap_or("sudo"));
-    c.args(it).args([verb, p]).args(paths);
+    c.args(it).args([verb, p]).args(paths).args(extra);
     println!("{}: {} {verb} {p} … ({} шт.)", if verb == "adopt" { "владелец файлов → агент" } else { "владелец файлов → ты" }, pre, paths.len());
     match c.status() {
         Ok(s) if s.success() => Ok(()),
@@ -478,7 +491,7 @@ fn migrate(p: &str, dry: bool, yes: bool, checked: bool) -> Result<(), String> {
         man["hist"] = json!(hist.iter().map(|(d, a, b)| json!([d, a, b])).collect::<Vec<_>>());
         save_man(p, &man)?;
         // 2. владелец файлов — агент (root, один пароль)
-        helper("adopt", p, &tops(&b, &pl.moves, &pl.mkdirs))
+        helper("adopt", p, &tops(&b, &pl.moves, &pl.mkdirs), &secret_args(&b, &pl.moves))
     });
     if let Err(e) = r {
         eprintln!("nest: {e} — возвращаю всё назад");
@@ -633,7 +646,7 @@ fn undo_quarantine(p: &str, man: &Value, run: &[String]) -> Result<PathBuf, Stri
     let q = qroot.join(format!("{p}-{}", crate::util::now()));
     fs::DirBuilder::new().recursive(true).mode(0o700).create(&qroot).map_err(|e| format!("{}: {e}", qroot.display()))?;
     fs::DirBuilder::new().mode(0o700).create(&q).map_err(|e| format!("{}: {e}", q.display()))?;
-    if !present.is_empty() { helper("return", p, &present)?; }
+    if !present.is_empty() { helper("return", p, &present, &[])?; }
     let mut left = Vec::new();
     for t in &present {
         if let Err(e) = fs::rename(t, q.join(t.file_name().unwrap_or_default())) { left.push(format!("{} → карантин: {e}", t.display())); }
@@ -982,5 +995,16 @@ mod tests {
         let m = vec![Move { from: "/a".into(), to: b.join(".nest/accounts/n"), what: String::new(), secret: true },
                      Move { from: "/b".into(), to: b.join("projects"), what: String::new(), secret: false }];
         assert_eq!(tops(b, &m, &[b.join(".nest")]), vec![b.join(".nest"), b.join("projects")]);
+    }
+
+    #[test]
+    fn secret_args_only_secret_places() {
+        let b = Path::new("/home/ag-x");
+        let mv = |to: &str, what: &str, secret| Move { from: "/a".into(), to: b.join(to), what: what.into(), secret };
+        let m = vec![mv(".nest/accounts/n", "аккаунт n", true), mv(".claude", "аккаунт claude", true),
+                     mv(".claude.json", "аккаунт claude", true), mv(".ssh/config", "ssh config", true),
+                     mv(".ssh/id_t", "ssh-ключ", true), mv(".nest/glab", "glab", true), mv("projects", "проекты", false)];
+        assert_eq!(secret_args(b, &m), ["--account", "/home/ag-x/.claude", "--account", "/home/ag-x/.nest/accounts/n",
+            "--secret", "/home/ag-x/.claude.json", "--secret", "/home/ag-x/.nest/glab", "--secret", "/home/ag-x/.ssh"]);
     }
 }
