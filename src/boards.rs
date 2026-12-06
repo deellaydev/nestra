@@ -1,7 +1,7 @@
 // Доски профиля: Excalidraw локально, по требованию.
 //
-//   nest board [имя] [--profile П]   открыть доски профиля (окно Chrome --app; уже открыто — перейти к нему
-//                                    и переключить на доску «имя»)
+//   nest board [бот/]имя [--profile П]  открыть доски профиля (окно Chrome --app; уже открыто — перейти к нему
+//                                    и переключить на доску «имя»); «бот/» — доски бота (<папка бота>/boards)
 //   nest board list|new|mv|dir …     то же из терминала
 //   nest board serve                 сервер (его запускает systemd по сокету nest-boards.socket)
 //
@@ -20,7 +20,8 @@
 // выдан вход (и «→ агенту» — только его пространствам). Все остальные запросы — только с cookie; API — ещё и с
 // заголовком X-Nest (простой запрос с чужой страницы его не пошлёт), запись — только с Origin = наш адрес.
 // CORS-заголовков нет. Имя доски — без «/», «\», управляющих символов и ведущей точки; файлы-ссылки не
-// читаем и не пишем: всё — только внутри папки досок профиля.
+// читаем и не пишем: всё — только внутри папки досок профиля или бота. Доски бота в доме изолированного агента
+// (ag-*) сервер читает и пишет от имени агента (iso::read_untrusted/write — как прочие файлы бота).
 use crate::{profile, reg, state, tmux, util};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -50,15 +51,61 @@ pub fn dir_spec(prof: &str) -> String {
     else { format!("~/profiles/{prof}/boards") }
 }
 
-pub fn dir(prof: &str) -> PathBuf {
-    util::expand(&dir_spec(prof))
+/// Где доски: общие профиля (bot пусто) или бота — <папка бота>/boards (папка бота — git, её переносит nest sync).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place { pub prof: String, pub bot: String }
+
+impl Place {
+    pub fn new(prof: &str, bot: &str) -> Place { Place { prof: prof.into(), bot: bot.into() } }
+    /// «бот/имя» или «имя».
+    pub fn label(&self, name: &str) -> String {
+        if self.bot.is_empty() { name.to_string() } else { format!("{}/{name}", self.bot) }
+    }
 }
 
-fn ensure_dir(prof: &str) -> Result<PathBuf, String> {
-    let d = dir(prof);
+/// «бот/имя» → (бот, имя); без «/» — (пусто, имя): в имени доски «/» не бывает.
+pub fn split(t: &str) -> (&str, &str) {
+    t.split_once('/').unwrap_or(("", t))
+}
+
+/// Бот профиля: папка <боты профиля>/<бот>. У изолированного профиля — и по-настоящему в доме агента: папку
+/// бота (или его boards) агент мог заменить ссылкой в дом владельца — туда сервер от владельца не пишет.
+fn bot_ok(prof: &str, bot: &str) -> bool {
+    crate::ws::valid_name(bot) && crate::bots::bots_dir(prof).join(bot).is_dir()
+        && (!profile::isolated(prof) || agent_side(&dir(&Place::new(prof, bot)).join("x")))
+}
+
+pub fn dir(pl: &Place) -> PathBuf {
+    if pl.bot.is_empty() { util::expand(&dir_spec(&pl.prof)) }
+    else { crate::bots::bots_dir(&pl.prof).join(&pl.bot).join("boards") }
+}
+
+/// Файл в доме изолированного агента (папка бота после переезда): читаем и пишем от его имени (iso — как
+/// остальные файлы бота): файлы его, группа ag-*, 660 — бот правит их сам; ссылкой он покажет только своё.
+fn agent_side(p: &Path) -> bool {
+    crate::iso::owner_of(p).is_some()
+}
+
+/// .gitignore досок бота: PNG — картинка для глаз, меняется на каждый штрих (раздул бы git и nest sync);
+/// в истории и между машинами — только JSON (и .mmd), PNG страница пересоздаст.
+const BOT_GITIGNORE: &str = "*.png\n.*.tmp-*\n*.nest-tmp\n";
+
+fn ensure_dir(pl: &Place) -> Result<PathBuf, String> {
+    if !pl.bot.is_empty() && !bot_ok(&pl.prof, &pl.bot) {
+        return Err(format!("нет бота «{}» в профиле {}", pl.bot, pl.prof));
+    }
+    let d = dir(pl);
     if !d.is_dir() {
-        fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
-        let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o700));
+        if pl.bot.is_empty() {
+            fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+            let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o700));
+        } else {
+            crate::iso::mkdir(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+        }
+    }
+    if !pl.bot.is_empty() {
+        let gi = d.join(".gitignore");
+        if fs::symlink_metadata(&gi).is_err() { put(&gi, BOT_GITIGNORE.as_bytes())?; }
     }
     Ok(d)
 }
@@ -72,11 +119,11 @@ pub fn valid_name(n: &str) -> bool {
 }
 
 /// Путь файла доски (ext: excalidraw | png | mmd | mmd.done); файл-ссылка — отказ.
-fn file(prof: &str, name: &str, ext: &str) -> Result<PathBuf, String> {
+fn file(pl: &Place, name: &str, ext: &str) -> Result<PathBuf, String> {
     if !valid_name(name) {
         return Err(format!("имя доски «{name}»: без / \\, ведущей точки и «..», до 80 символов"));
     }
-    let p = dir(prof).join(format!("{name}.{ext}"));
+    let p = dir(pl).join(format!("{name}.{ext}"));
     if fs::symlink_metadata(&p).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
         return Err(format!("{} — ссылка, не трогаю", p.display()));
     }
@@ -89,11 +136,12 @@ fn mtime(p: &Path) -> String {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos().to_string()).unwrap_or_default()
 }
 
-/// Записать атомарно: временный файл рядом (600) и rename.
+/// Записать атомарно: временный файл рядом (600, только новый — подложенную ссылку не открываем) и rename.
 fn write_atomic(p: &Path, data: &[u8]) -> Result<(), String> {
-    let tmp = p.with_file_name(format!(".{}.tmp-{}", p.file_name().and_then(|s| s.to_str()).unwrap_or("x"), std::process::id()));
+    let tmp = p.with_file_name(format!(".{}.tmp-{}-{}", p.file_name().and_then(|s| s.to_str()).unwrap_or("x"),
+                                       std::process::id(), random_hex().unwrap_or_default().get(..8).unwrap_or("0")));
     let r = (|| {
-        let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
         f.write_all(data)?;
         f.sync_data()?;
         fs::rename(&tmp, p)
@@ -102,10 +150,29 @@ fn write_atomic(p: &Path, data: &[u8]) -> Result<(), String> {
     r.map_err(|e| format!("{}: {e}", p.display()))
 }
 
+/// Записать файл доски: в доме агента — от его имени, иначе атомарно от владельца.
+fn put(p: &Path, data: &[u8]) -> Result<(), String> {
+    if agent_side(p) { crate::iso::write(p, data).map_err(|e| format!("{}: {e}", p.display())) } else { write_atomic(p, data) }
+}
+
+/// Прочитать файл доски: в доме агента — от его имени (только обычный файл), иначе как обычно.
+fn get(p: &Path) -> Result<Vec<u8>, String> {
+    if agent_side(p) { crate::iso::read_untrusted(p, MAX_BODY as u64).map_err(|e| e.to_string()) }
+    else { fs::read(p).map_err(|e| e.to_string()) }
+}
+
+/// Переименовать, не затирая: в доме агента — от его имени.
+fn mv(a: &Path, b: &Path) -> Result<(), String> {
+    if fs::symlink_metadata(b).is_ok() { return Err(format!("{} уже есть", b.display())); }
+    if agent_side(a) {
+        crate::iso::sh(a, "exec mv -n -- \"$1\" \"$2\"", &[a, b], None).map(|_| ()).map_err(|e| e.to_string())
+    } else { fs::rename(a, b).map_err(|e| e.to_string()) }
+}
+
 pub struct Board { pub name: String, pub mtime: String, pub png: bool, pub size: u64 }
 
-pub fn list(prof: &str) -> Vec<Board> {
-    let d = dir(prof);
+pub fn list(pl: &Place) -> Vec<Board> {
+    let d = dir(pl);
     let mut v: Vec<Board> = fs::read_dir(&d).into_iter().flatten().flatten().filter_map(|e| {
         let fname = e.file_name().into_string().ok()?;
         let name = fname.strip_suffix(&format!(".{EXT}"))?.to_string();
@@ -114,6 +181,20 @@ pub fn list(prof: &str) -> Vec<Board> {
         Some(Board { mtime: mtime(&e.path()), png: d.join(format!("{name}.png")).is_file(), size: m.len(), name })
     }).collect();
     v.sort_by(|a, b| b.mtime.cmp(&a.mtime).then(a.name.cmp(&b.name)));
+    v
+}
+
+/// Все доски профиля группами: сначала общие, потом боты (только те, у кого доски есть), по имени.
+pub fn groups(prof: &str) -> Vec<(Place, Vec<Board>)> {
+    let mut v = vec![(Place::new(prof, ""), list(&Place::new(prof, "")))];
+    let mut bots: Vec<String> = fs::read_dir(crate::bots::bots_dir(prof)).into_iter().flatten().flatten()
+        .filter_map(|e| e.file_name().into_string().ok()).filter(|b| bot_ok(prof, b)).collect();
+    bots.sort();
+    for b in bots {
+        let pl = Place::new(prof, &b);
+        let l = list(&pl);
+        if !l.is_empty() { v.push((pl, l)); }
+    }
     v
 }
 
@@ -127,10 +208,14 @@ const EMPTY: &str = r##"{
 }
 "##;
 
-pub fn create(prof: &str, name: &str) -> Result<PathBuf, String> {
-    ensure_dir(prof)?;
-    let p = file(prof, name, EXT)?;
-    if p.exists() { return Err(format!("доска «{name}» уже есть")); }
+pub fn create(pl: &Place, name: &str) -> Result<PathBuf, String> {
+    ensure_dir(pl)?;
+    let p = file(pl, name, EXT)?;
+    if fs::symlink_metadata(&p).is_ok() { return Err(format!("доска «{}» уже есть", pl.label(name))); }
+    if agent_side(&p) {
+        crate::iso::write(&p, EMPTY).map_err(|e| format!("{}: {e}", p.display()))?;
+        return Ok(p);
+    }
     let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&p)
         .map_err(|e| format!("{}: {e}", p.display()))?;
     f.write_all(EMPTY.as_bytes()).map_err(|e| e.to_string())?;
@@ -138,15 +223,15 @@ pub fn create(prof: &str, name: &str) -> Result<PathBuf, String> {
 }
 
 /// Переименовать доску вместе с PNG и Mermaid рядом.
-pub fn rename(prof: &str, from: &str, to: &str) -> Result<(), String> {
-    let src = file(prof, from, EXT)?;
-    let dst = file(prof, to, EXT)?;
-    if !src.is_file() { return Err(format!("нет доски «{from}»")); }
-    if dst.exists() { return Err(format!("доска «{to}» уже есть")); }
-    fs::rename(&src, &dst).map_err(|e| e.to_string())?;
+pub fn rename(pl: &Place, from: &str, to: &str) -> Result<(), String> {
+    let src = file(pl, from, EXT)?;
+    let dst = file(pl, to, EXT)?;
+    if !src.is_file() { return Err(format!("нет доски «{}»", pl.label(from))); }
+    if fs::symlink_metadata(&dst).is_ok() { return Err(format!("доска «{}» уже есть", pl.label(to))); }
+    mv(&src, &dst)?;
     for ext in ["png", "mmd", "mmd.done"] {
-        if let (Ok(a), Ok(b)) = (file(prof, from, ext), file(prof, to, ext)) {
-            if a.is_file() && !b.exists() { let _ = fs::rename(a, b); }
+        if let (Ok(a), Ok(b)) = (file(pl, from, ext), file(pl, to, ext)) {
+            if a.is_file() { let _ = mv(&a, &b); }
         }
     }
     Ok(())
@@ -311,21 +396,28 @@ fn ensure_server() -> Result<(), String> {
     Err(format!("сервер досок не поднялся на 127.0.0.1:{}", port()))
 }
 
-/// Открыть доски профиля. Окно уже есть — перейти к нему (и переключить доску через /api/poll).
-pub fn open(prof: &str, name: &str) -> Result<(), String> {
+/// Открыть доски профиля; target — «имя», «бот/имя» или «бот/» (последняя доска бота, нет — «доска»).
+/// Окно уже есть — перейти к нему (и переключить доску через /api/poll).
+pub fn open(prof: &str, target: &str) -> Result<(), String> {
     if !profile::exists(prof) { return Err(format!("нет профиля «{prof}»")); }
+    let (bot, name) = split(target);
+    let pl = Place::new(prof, bot);
+    if !bot.is_empty() && !bot_ok(prof, bot) { return Err(format!("нет бота «{bot}» в профиле {prof}")); }
     if !name.is_empty() && !valid_name(name) { return Err(format!("имя доски «{name}» не годится")); }
-    ensure_dir(prof)?;
-    if !name.is_empty() && !file(prof, name, EXT)?.exists() { create(prof, name)?; }
+    ensure_dir(&pl)?;
+    let name = if !name.is_empty() || bot.is_empty() { name.to_string() }
+               else { list(&pl).first().map(|b| b.name.clone()).unwrap_or_else(|| "доска".into()) };
+    if !name.is_empty() && !file(&pl, &name, EXT)?.exists() { create(&pl, &name)?; }
     ensure_server()?;
     if let Some(id) = find_window(&instance(prof)) {
-        if !name.is_empty() { let _ = fs::write(runtime().join(format!("goto-{prof}")), name); }
+        if !name.is_empty() { let _ = fs::write(runtime().join(format!("goto-{prof}")), pl.label(&name)); }
         let _ = std::process::Command::new("i3-msg").args(["-q", &format!("[con_id={id}] focus")]).status();
         return Ok(());
     }
     grant(prof)?;
     let mut url = format!("http://127.0.0.1:{}/o/{prof}", port());
-    if !name.is_empty() { url.push_str(&format!("?b={}", enc(name))); }
+    if !name.is_empty() { url.push_str(&format!("?b={}", enc(&name))); }
+    if !bot.is_empty() { url.push_str(&format!("&bot={}", enc(bot))); }
     let browser = std::env::var("NEST_BOARDS_BROWSER").unwrap_or_else(|_| "google-chrome-stable".into());
     // в адресе секретов нет (argv виден всем в /proc): код входа — файлом, его заберёт сервер
     std::process::Command::new("setsid").arg("-f").arg(&browser).arg(format!("--app={url}"))
@@ -353,17 +445,70 @@ fn agents(prof: &str) -> Vec<Value> {
     v.into_iter().map(|x| x.2).collect()
 }
 
-/// Текст агенту про доску (одной строкой: перевод строки в поле ввода агента = «отправить»).
-fn message(prof: &str, name: &str, note: &str) -> Result<String, String> {
-    let j = file(prof, name, EXT)?;
-    let png = file(prof, name, "png")?;
-    let mut s = format!("Владелец прислал доску «{name}»: {} (JSON: элементы, текст, связи стрелок)", j.display());
-    if png.is_file() { s.push_str(&format!(" и {} (картинка)", png.display())); }
+/// Путь для текста агенту: в доме агента — настоящий (бот видит свою папку, а не ссылку из дома владельца).
+fn shown(p: &Path) -> String {
+    if agent_side(p) { crate::iso::real(p).display().to_string() } else { p.display().to_string() }
+}
+
+/// Элементы сцены: id → (version, текст) — для «что изменилось с прошлой отправки».
+type Snap = std::collections::BTreeMap<String, (i64, String)>;
+
+fn snapshot(v: &Value) -> Snap {
+    v["elements"].as_array().into_iter().flatten()
+        .filter(|e| !e["isDeleted"].as_bool().unwrap_or(false))
+        .filter_map(|e| Some((e["id"].as_str()?.to_string(),
+                              (e["version"].as_i64().unwrap_or(0), e["text"].as_str().unwrap_or("").to_string()))))
+        .collect()
+}
+
+/// «С прошлой отправки: +3, −1, изменено 2; новые надписи: «…»» (prev — снимок при прошлой отправке).
+fn changes(prev: &Snap, now: &Snap) -> String {
+    let added: Vec<&String> = now.keys().filter(|k| !prev.contains_key(*k)).collect();
+    let removed = prev.keys().filter(|k| !now.contains_key(*k)).count();
+    let changed: Vec<&String> = now.iter().filter(|(k, v)| prev.get(*k).is_some_and(|p| p.0 != v.0)).map(|x| x.0).collect();
+    if added.is_empty() && removed == 0 && changed.is_empty() { return "С прошлой отправки доска не менялась.".into(); }
+    let mut parts = vec![];
+    if !added.is_empty() { parts.push(format!("добавлено {}", added.len())); }
+    if removed > 0 { parts.push(format!("удалено {removed}")); }
+    if !changed.is_empty() { parts.push(format!("изменено {}", changed.len())); }
+    let mut s = format!("С прошлой отправки: {} элементов", parts.join(", "));
+    // новые и переписанные надписи — самое ценное агенту
+    let texts: Vec<String> = added.iter().chain(changed.iter())
+        .filter_map(|k| { let t = &now[*k].1; (!t.trim().is_empty() && prev.get(*k).map(|p| &p.1) != Some(t)).then_some(t) })
+        .map(|t| format!("«{}»", util::clip(&t.split_whitespace().collect::<Vec<_>>().join(" "), 60))).take(5).collect();
+    if !texts.is_empty() { s.push_str(&format!("; новые надписи: {}", texts.join(", "))); }
+    s.push('.');
+    s
+}
+
+/// Снимок прошлой отправки: в состоянии владельца (не в папке бота — её переносит sync).
+fn sent_file(pl: &Place, name: &str) -> PathBuf {
+    util::state_dir().join("boards-sent").join(enc(&pl.prof)).join(format!("{}.json", enc(&pl.label(name))))
+}
+
+/// Текст агенту про доску (одной строкой: перевод строки в поле ввода агента = «отправить») и снимок сцены.
+fn message(pl: &Place, name: &str, note: &str) -> Result<(String, Snap), String> {
+    let j = file(pl, name, EXT)?;
+    let png = file(pl, name, "png")?;
+    let who = if pl.bot.is_empty() { String::new() } else { format!(" (твоя доска, бот {})", pl.bot) };
+    let mut s = format!("Владелец прислал доску «{name}»{who}: {} (JSON: элементы, текст, связи стрелок)", shown(&j));
+    if png.is_file() { s.push_str(&format!(" и {} (картинка)", shown(&png))); }
     s.push_str(" — посмотри и учти. Ответить можно на самой доске: правь этот .excalidraw (или положи рядом ");
     s.push_str(&format!("{name}.mmd с Mermaid) — страница подхватит."));
+    let now = get(&j).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).map(|v| snapshot(&v)).unwrap_or_default();
+    if let Some(prev) = fs::read(sent_file(pl, name)).ok().and_then(|b| serde_json::from_slice::<Snap>(&b).ok()) {
+        s.push(' ');
+        s.push_str(&changes(&prev, &now));
+    }
     let note: String = note.split_whitespace().collect::<Vec<_>>().join(" ");
     if !note.is_empty() { s.push_str(&format!(" Комментарий владельца: {}", note.chars().take(2000).collect::<String>())); }
-    Ok(s)
+    Ok((s, now))
+}
+
+fn remember_sent(pl: &Place, name: &str, snap: &Snap) {
+    let f = sent_file(pl, name);
+    if let Some(d) = f.parent() { let _ = fs::create_dir_all(d); }
+    let _ = write_atomic(&f, serde_json::to_string(snap).unwrap_or_default().as_bytes());
 }
 
 /// Отправить агенту (спит — поднять, дождаться и отправить; в отдельном процессе — сервер не ждёт).
@@ -554,6 +699,7 @@ fn handle(r: &Req, host_ok: &[String]) -> (Resp, bool) {
         let sess = match session(prof) { Ok(t) => t, Err(e) => return (err(500, e), true) };
         let mut loc = format!("/board/?p={}", enc(prof));
         if !r.q("b").is_empty() { loc.push_str(&format!("&b={}", enc(r.q("b")))); }
+        if !r.q("bot").is_empty() { loc.push_str(&format!("&bot={}", enc(r.q("bot")))); }
         let mut x = resp(302, "text/plain; charset=utf-8", "");
         x.headers.push(("Location".into(), loc));
         x.headers.push(("Set-Cookie".into(), format!("{}={sess}; Path=/; HttpOnly; SameSite=Strict", cookie_name(prof))));
@@ -593,73 +739,89 @@ fn handle(r: &Req, host_ok: &[String]) -> (Resp, bool) {
 fn api_call(api: &str, r: &Req) -> Resp {
     let prof = if r.q("p").is_empty() { profile::DEFAULT.to_string() } else { r.q("p").to_string() };
     if !profile::exists(&prof) { return err(404, format!("нет профиля «{prof}»")); }
+    // доски бота: только бота этого профиля (папка <боты профиля>/<бот>)
+    let pl = Place::new(&prof, r.q("bot"));
+    if !pl.bot.is_empty() && !bot_ok(&prof, &pl.bot) { return err(404, format!("нет бота «{}» в профиле {prof}", pl.bot)); }
     let name = r.q("b");
     let post = r.method == "POST";
     match (api, post) {
         ("state", false) => {
             let profs: Vec<Value> = profile::all().iter().map(|p| json!({ "name": p.name, "color": p.color })).collect();
-            let boards: Vec<Value> = list(&prof).iter()
-                .map(|b| json!({ "name": b.name, "mtime": b.mtime, "png": b.png, "size": b.size })).collect();
-            jresp(200, json!({ "profile": prof, "profiles": profs, "boards": boards, "dir": dir(&prof).display().to_string() }))
+            let bl = |l: &[Board]| -> Vec<Value> { l.iter().map(|b| json!({ "name": b.name, "mtime": b.mtime, "png": b.png, "size": b.size })).collect() };
+            let mut groups: Vec<Value> = groups(&prof).iter().map(|(g, l)| json!({ "bot": g.bot, "boards": bl(l) })).collect();
+            // доски бота, открытого сейчас, — даже пустой группой
+            if !pl.bot.is_empty() && !groups.iter().any(|g| g["bot"] == pl.bot.as_str()) {
+                groups.push(json!({ "bot": pl.bot, "boards": [] }));
+            }
+            jresp(200, json!({ "profile": prof, "bot": pl.bot, "profiles": profs, "boards": bl(&list(&pl)), "groups": groups,
+                               "dir": dir(&pl).display().to_string() }))
         }
-        ("board", false) => match file(&prof, name, EXT) {
-            Ok(p) => match fs::read(&p) {
+        ("board", false) => match file(&pl, name, EXT) {
+            Ok(p) => match get(&p) {
                 Ok(b) => { let mut x = resp(200, "application/json; charset=utf-8", b); x.headers.push(("X-Mtime".into(), mtime(&p))); x }
                 Err(_) => err(404, format!("нет доски «{name}»")),
             },
             Err(e) => err(400, e),
         },
         ("board", true) => {
-            let p = match file(&prof, name, EXT) { Ok(p) => p, Err(e) => return err(400, e) };
+            let p = match file(&pl, name, EXT) { Ok(p) => p, Err(e) => return err(400, e) };
             match serde_json::from_slice::<Value>(&r.body) {
                 Ok(v) if v.get("type").and_then(Value::as_str) == Some("excalidraw") => {}
                 _ => return err(400, "это не сцена Excalidraw"),
             }
-            if let Err(e) = ensure_dir(&prof) { return err(500, e); }
+            if let Err(e) = ensure_dir(&pl) { return err(500, e); }
             let cur = mtime(&p);
             // файл поменял кто-то другой (агент) после того, как страница его прочитала: страница сольёт и повторит
             if !cur.is_empty() && cur != r.q("base") { return jresp(409, json!({ "error": "файл изменился", "mtime": cur })); }
-            match write_atomic(&p, &r.body) { Ok(()) => jresp(200, json!({ "mtime": mtime(&p) })), Err(e) => err(500, e) }
+            match put(&p, &r.body) { Ok(()) => jresp(200, json!({ "mtime": mtime(&p) })), Err(e) => err(500, e) }
         }
         ("png", true) => {
-            let p = match file(&prof, name, "png") { Ok(p) => p, Err(e) => return err(400, e) };
+            let p = match file(&pl, name, "png") { Ok(p) => p, Err(e) => return err(400, e) };
             if !r.body.starts_with(b"\x89PNG\r\n\x1a\n") { return err(400, "это не PNG"); }
-            if !file(&prof, name, EXT).map(|j| j.is_file()).unwrap_or(false) { return err(404, format!("нет доски «{name}»")); }
-            match write_atomic(&p, &r.body) { Ok(()) => jresp(200, json!({ "ok": true })), Err(e) => err(500, e) }
+            if !file(&pl, name, EXT).map(|j| j.is_file()).unwrap_or(false) { return err(404, format!("нет доски «{name}»")); }
+            match put(&p, &r.body) { Ok(()) => jresp(200, json!({ "ok": true })), Err(e) => err(500, e) }
         }
         ("poll", false) => {
-            let (j, m) = (file(&prof, name, EXT), file(&prof, name, "mmd"));
+            let (j, m) = (file(&pl, name, EXT), file(&pl, name, "mmd"));
             let goto_f = runtime().join(format!("goto-{prof}"));
-            let goto = fs::read_to_string(&goto_f).ok().map(|s| s.trim().to_string()).filter(|s| valid_name(s));
+            // «бот/имя» или «имя»
+            let goto = fs::read_to_string(&goto_f).ok().map(|s| s.trim().to_string()).filter(|s| {
+                let (b, n) = split(s);
+                valid_name(n) && (b.is_empty() || bot_ok(&prof, b))
+            });
             if goto.is_some() { let _ = fs::remove_file(&goto_f); }
             jresp(200, json!({
                 "mtime": j.map(|p| mtime(&p)).unwrap_or_default(),
                 "mmd": m.map(|p| mtime(&p)).unwrap_or_default(),
-                "dir": mtime(&dir(&prof)),
+                "dir": mtime(&dir(&pl)),
                 "goto": goto,
             }))
         }
-        ("new", true) => match create(&prof, name) {
+        ("new", true) => match create(&pl, name) {
             Ok(_) => jresp(200, json!({ "ok": true })),
             Err(e) => err(409, e),
         },
-        ("rename", true) => match rename(&prof, name, r.q("to")) {
+        ("rename", true) => match rename(&pl, name, r.q("to")) {
             Ok(()) => jresp(200, json!({ "ok": true })),
             Err(e) => err(409, e),
         },
-        ("mmd", false) => match file(&prof, name, "mmd").and_then(|p| fs::read_to_string(&p).map_err(|e| e.to_string())) {
+        ("mmd", false) => match file(&pl, name, "mmd").and_then(|p| get(&p)) {
             Ok(t) => resp(200, "text/plain; charset=utf-8", t),
             Err(e) => err(404, e),
         },
-        ("mmd-done", true) => match (file(&prof, name, "mmd"), file(&prof, name, "mmd.done")) {
-            (Ok(a), Ok(b)) => { let _ = fs::rename(a, b); jresp(200, json!({ "ok": true })) }
+        ("mmd-done", true) => match (file(&pl, name, "mmd"), file(&pl, name, "mmd.done")) {
+            (Ok(a), Ok(b)) => {
+                if fs::symlink_metadata(&b).is_ok() { let _ = if agent_side(&b) { crate::iso::remove(&b).map_err(|e| e.to_string()) } else { fs::remove_file(&b).map_err(|e| e.to_string()) }; }
+                let _ = mv(&a, &b);
+                jresp(200, json!({ "ok": true }))
+            }
             (Err(e), _) | (_, Err(e)) => err(400, e),
         },
         ("agents", false) => jresp(200, json!({ "agents": agents(&prof) })),
         ("send", true) => {
             let note = String::from_utf8_lossy(&r.body).to_string();
-            match message(&prof, name, &note).and_then(|m| send_to(&prof, r.q("to"), &m)) {
-                Ok(m) => jresp(200, json!({ "ok": true, "msg": m })),
+            match message(&pl, name, &note).and_then(|(m, snap)| send_to(&prof, r.q("to"), &m).map(|x| (x, snap))) {
+                Ok((m, snap)) => { remember_sent(&pl, name, &snap); jresp(200, json!({ "ok": true, "msg": m })) }
                 Err(e) => err(400, e),
             }
         }
@@ -748,19 +910,34 @@ pub fn cli(rest: &[&str]) -> i32 {
         ["deliver", ws, text] => deliver(ws, text),
         ["list"] | ["ls"] => {
             if !profile::exists(&prof) { eprintln!("nest: нет профиля «{prof}»"); return 1; }
-            println!("доски профиля {prof}: {}", util::tilde(&dir(&prof)));
-            for b in list(&prof) {
-                let secs = b.mtime.get(..b.mtime.len().saturating_sub(9)).and_then(|s| s.parse().ok()).unwrap_or(0);
-                println!("  {:<32} {:>5}  {:>7} КБ{}", b.name, util::age(secs), b.size / 1024, if b.png { "  +png" } else { "" });
+            for (g, l) in groups(&prof) {
+                if g.bot.is_empty() { println!("доски профиля {prof}: {}", util::tilde(&dir(&g))); }
+                else { println!("\nбот {}: {}", g.bot, util::tilde(&dir(&g))); }
+                for b in l {
+                    let secs = b.mtime.get(..b.mtime.len().saturating_sub(9)).and_then(|s| s.parse().ok()).unwrap_or(0);
+                    println!("  {:<32} {:>5}  {:>7} КБ{}", g.label(&b.name), util::age(secs), b.size / 1024, if b.png { "  +png" } else { "" });
+                }
             }
             0
         }
-        ["dir"] => { println!("{}", dir(&prof).display()); 0 }
-        ["new", name] => done(create(&prof, name).map(|p| format!("доска: {}", p.display()))),
-        ["mv", from, to] => done(rename(&prof, from, to).map(|_| format!("«{from}» → «{to}»"))),
+        ["dir"] => { println!("{}", dir(&Place::new(&prof, "")).display()); 0 }
+        ["dir", bot] => {
+            if !bot_ok(&prof, bot) { eprintln!("nest: нет бота «{bot}» в профиле {prof}"); return 1; }
+            println!("{}", dir(&Place::new(&prof, bot)).display()); 0
+        }
+        ["new", t] => {
+            let (bot, name) = split(t);
+            done(create(&Place::new(&prof, bot), name).map(|p| format!("доска: {}", p.display())))
+        }
+        ["mv", from, to] => {
+            let (bot, a) = split(from);
+            let (bot2, b) = split(to);
+            if !bot2.is_empty() && bot2 != bot { eprintln!("nest: доска переименовывается в той же папке (бот «{bot}»)"); return 1; }
+            done(rename(&Place::new(&prof, bot), a, b).map(|_| format!("«{from}» → «{to}»")))
+        }
         ["help"] | ["-h"] | ["--help"] => { help(); 0 }
         [] => opened(open(&prof, "")),
-        [name] if !name.starts_with('-') => opened(open(&prof, name)),
+        [t] if !t.starts_with('-') => opened(open(&prof, t)),
         _ => { help(); 2 }
     }
 }
@@ -779,17 +956,20 @@ fn opened(r: Result<(), String>) -> i32 {
 
 fn help() {
     println!("nest board — доски профиля (Excalidraw локально)
-  nest board [имя] [--profile П]   открыть (окно Chrome; нет доски — создать)
-  nest board list [--profile П]    доски профиля
-  nest board new <имя> · mv <старое> <новое> · dir
+  nest board [бот/]имя [--profile П]  открыть (окно Chrome; нет доски — создать); «бот/» — последняя доска бота
+  nest board list [--profile П]    доски профиля: общие и по ботам
+  nest board new [бот/]<имя> · mv [бот/]<старое> <новое> · dir [бот]
+Доски бота — в <папка бота>/boards (git бота и nest sync — только JSON, PNG в .gitignore).
   nest board serve [--idle с]      сервер на 127.0.0.1:{PORT} (его запускает systemd по сокету)
 Папка досок — поле профиля boards (nest profile set П --boards ~/папка).");
 }
 
-/// Открыть из TUI/панели: свой процесс в фоне (окно nest может сразу закрыться).
-pub fn open_bg(prof: &str) {
+/// Открыть из TUI/панели: свой процесс в фоне (окно nest может сразу закрыться). target — как у open.
+pub fn open_bg(prof: &str, target: &str) {
     let exe = crate::util::nest_bin();
-    util::fire("setsid", &["-f", &exe, "board", "--profile", prof]);
+    let mut a = vec!["-f", &exe, "board", "--profile", prof];
+    if !target.is_empty() { a.push(target); }
+    util::fire("setsid", &a);
 }
 
 #[cfg(test)]
@@ -811,6 +991,19 @@ mod tests {
         let _c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let (s, _) = l.accept().unwrap();
         assert_eq!(peer_uid(&s), Some(unsafe { getuid() }));
+    }
+
+    #[test]
+    fn diff_since_sent() {
+        let v = |els: Value| snapshot(&json!({ "elements": els }));
+        let prev = v(json!([{"id":"a","version":1,"text":"старое"}, {"id":"b","version":3}, {"id":"c","version":1}]));
+        let now = v(json!([{"id":"a","version":2,"text":"новое\nслово"}, {"id":"b","version":3},
+                           {"id":"c","version":5,"isDeleted":true}, {"id":"d","version":1,"text":"план"}, {"id":"e","version":1}]));
+        assert_eq!(changes(&prev, &now), "С прошлой отправки: добавлено 2, удалено 1, изменено 1 элементов; новые надписи: «план», «новое слово».");
+        assert_eq!(changes(&now, &now), "С прошлой отправки доска не менялась.");
+        assert_eq!(split("бот/доска"), ("бот", "доска"));
+        assert_eq!(split("доска"), ("", "доска"));
+        assert_eq!(Place::new("p", "b").label("x"), "b/x");
     }
 
     #[test]

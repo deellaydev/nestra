@@ -673,7 +673,7 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                 // доски профиля (Excalidraw в окне Chrome): вид профиля, иначе профиль выбранной строки
                 let prof = app.view.clone().or_else(|| app.current().map(|r| r.profile.clone()))
                     .unwrap_or_else(|| crate::profile::DEFAULT.into());
-                crate::boards::open_bg(&prof);
+                crate::boards::open_bg(&prof, "");
                 return true;
             }
             KeyCode::Char('c') => {
@@ -1920,7 +1920,7 @@ fn draw_help(f: &mut Frame, app: &App, title: Style) {
         ("", "r правила профиля, g общие правила (всем агентам),"),
         ("", "m MCP профиля: аккаунты, боты, проекты (только имена)"),
         ("A", "nest atlas: карта настроек агентов на весь экран"),
-        ("W", "доски профиля (Excalidraw): нарисовать и → агенту"),
+        ("W", "доски профиля (Excalidraw): общие и ботов; нарисовать и → агенту"),
         ("S", "синхронизировать профиль между машинами (nest sync, окно с выводом)"),
         ("?", "эта подсказка"),
         ("", ""),

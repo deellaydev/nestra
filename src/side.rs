@@ -281,6 +281,7 @@ struct Job {
 struct Data {
     items: Vec<Item>,
     jobs: Vec<Job>,
+    projects: Vec<(crate::bots::Project, bool)>, // projects.md бота; есть ли папка
     account: String,
     login: (String, &'static str),
     limits: Vec<crate::limits::Seen>,
@@ -313,7 +314,13 @@ fn load(bot: &str) -> Data {
         unread: inbox.iter().any(|i| i.bot == bot && i.task == task),
         n, spec,
     }).collect();
-    let mut d = Data { items, jobs, ..Default::default() };
+    let projects_dir = crate::util::expand(&crate::profile::get(&w.profile_name()).projects);
+    let projects = crate::bots::projects(Path::new(&w.dir)).into_iter().map(|p| {
+        let at = if p.path.is_empty() { projects_dir.join(&p.name) } else { crate::util::expand(&p.path) };
+        let ok = at.is_dir();
+        (p, ok)
+    }).collect();
+    let mut d = Data { items, jobs, projects, ..Default::default() };
     if let Some(acc) = w.account() {
         let i = crate::accinfo::get(&acc);
         d.account = acc.name.clone();
@@ -336,7 +343,7 @@ fn files_of(bot: &str) -> Vec<PathBuf> {
                      crate::util::state_dir().join("events"), crate::util::state_dir().join("limits")];
     if let Some(w) = reg::load(bot) {
         let d = Path::new(&w.dir);
-        v.extend([d.join("jobs"), d.join(".mcp.json"), d.join(".claude/settings.local.json"), d.join(".codex/config.toml")]);
+        v.extend([d.join("jobs"), d.join(".mcp.json"), d.join(".claude/settings.local.json"), d.join(".codex/config.toml"), d.join("projects.md")]);
         v.push(crate::docker::pidfile(&w.profile_name())); // dockerd профиля поднялся / ушёл
         if let Some(a) = w.account() {
             v.push(a.claude_json());
@@ -701,6 +708,23 @@ fn draw(f: &mut Frame, app: &mut App) {
             Span::styled(format!("{} ", j.n), bg.patch(muted)),
             Span::styled(human_spec(&j.spec), bg.add_modifier(Modifier::BOLD)),
         ], vec![Span::styled(next, bg.patch(muted))], w, bg), Some(i)));
+    }
+
+    // проекты (projects.md) — только показать
+    body.push((Line::raw(""), None));
+    body.push((Line::raw(""), None));
+    body.push((style::section(c, "проекты", vec![Span::styled(d.projects.len().to_string(), muted)], w), None));
+    body.push((Line::raw(""), None));
+    if d.projects.is_empty() {
+        body.push((Line::styled(" нет — опиши боту проект, он", muted), None));
+        body.push((Line::styled(" склонирует и впишет в projects.md", muted), None));
+    }
+    for (p, ok) in &d.projects {
+        let mark = if *ok { Span::styled("", muted) } else { Span::styled("нет папки ", style::fg(c, "yellow")) };
+        body.push((style::spread(vec![Span::raw("   "), Span::styled(p.name.clone(), Style::new().add_modifier(Modifier::BOLD))],
+                                 vec![mark], w, Style::new()), None));
+        let sub = if !p.note.is_empty() { &p.note } else { &p.remote };
+        if !sub.is_empty() { body.push((Line::styled(format!("   {}", style::cut(sub, w.saturating_sub(4))), muted), None)); }
     }
 
     // прокрутка: выбранный пункт — на экране

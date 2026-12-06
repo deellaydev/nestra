@@ -10,7 +10,7 @@
 //   nest autosleep [--dry-run]   — усыпить простаивающих (autosleep.rs; таймер раз в 5 мин)
 //   nest config sleep-after 30m  — порог автосна (0 — выключен)
 //   nest docker [--profile П]    — Docker профилей: демон, контейнеры, память (docker.rs)
-//   nest board [имя]             — доски профиля: Excalidraw в окне Chrome (boards.rs)
+//   nest board [бот/]имя         — доски профиля и ботов: Excalidraw в окне Chrome (boards.rs)
 //   nest sync [status|setup|clone] — профиль между машинами через приватный git (sync.rs)
 //   nest host add|rm|list        — другие машины (Tailscale): их агенты видны здесь как имя@машина (remote.rs)
 //   nest bar                     — строка для polybar
@@ -275,8 +275,8 @@ fn help() {
   nest git [аргументы git]                git в текущей папке: в репозитории изолированного агента — от его имени
   nest docker [--profile П]               Docker профилей: работает/спит, контейнеры (состояние, код выхода,
                                           время, порты, compose-проект, память, CPU), всего против лимита
-  nest board [имя] [--profile П]          доски профиля (Excalidraw локально, окно Chrome; W в nest):
-                                          list · new <имя> · mv <старое> <новое> · dir (nest board help)
+  nest board [бот/]имя [--profile П]     доски профиля и ботов (Excalidraw локально, окно Chrome; W в nest,
+                                          w в панели бота): list · new · mv · dir [бот] (nest board help)
   nest sync [--profile П]                 профиль между машинами (приватный git): собрать → слить → разложить → push
   nest sync setup <url>                   первая машина (пустой репозиторий), напр. git@gitlab.com:deellaydev/nest-deellay.git
   nest sync clone <url>                   новая машина: клон и раскладка;  nest sync status [--short] [--no-fetch]

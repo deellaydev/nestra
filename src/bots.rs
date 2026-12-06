@@ -23,7 +23,7 @@ pub fn bots_dir(profile: &str) -> PathBuf {
 
 const STARTER_SOUL: &str = "Опиши здесь, для чего этот бот, как он работает и чего ему нельзя.";
 
-fn rules(name: &str) -> String {
+fn rules(name: &str, projects: &str) -> String {
     format!(r#"# Ты — бот «{name}» в DelyOS (nest)
 
 Эта папка — твой дом. Ты работаешь на владельца.
@@ -47,6 +47,24 @@ fn rules(name: &str) -> String {
   пишет тебе строкой «[nest] воркер <имя>: готово / ждёт тебя / закрылся / упал» — ответ смотри
   `nest last <имя>`, а ждущего разрешения не разрешай сам: скажи владельцу.
 
+## Проекты
+- `projects.md` — проекты, с которыми ты работаешь (nest показывает их в панели твоего окна). На проект:
+  `## <имя>`, ниже строки `- путь: {projects}/<имя>`, `- remote: <адрес git>`, `- что делаю: <коротко>`.
+- Владелец описал проект — если папки ещё нет, склонируй его в папку проектов профиля
+  (`git clone <remote> {projects}/<имя>`; там git профиля), потом допиши в `projects.md`.
+- Сам код проекта не правь — воркер в отдельной копии: `nest new <имя>-<задача> {projects}/<имя> --wt -- <задача>`.
+
+## Доски
+- Твои доски — `boards/` в этой папке: `<имя>.excalidraw` (JSON Excalidraw: `elements` — фигуры и текст,
+  стрелки связаны через `startBinding`/`endBinding`) и `<имя>.png` (картинка — смотри её, если по JSON
+  непонятно; в git её нет). Владелец рисует их в nest (w в левой панели твоего окна) и присылает строкой
+  «Владелец прислал доску…» с путями и тем, что изменилось с прошлого раза.
+- Нарисовать схему, график, блок-схему, план — Mermaid в `boards/<имя>.mmd` (flowchart, sequenceDiagram,
+  gantt, pie, xychart-beta…): открытая доска вставит его справа от рисунка, файл станет `.mmd.done`.
+  Новая доска — файл `boards/<имя>.excalidraw` с `{{"type":"excalidraw","version":2,"source":"nest","elements":[],"appState":{{}},"files":{{}}}}`.
+- Ответить на доске: добавь элементы в .excalidraw (новые уникальные `id`; у изменённых подними `version`;
+  чужое без просьбы не удаляй) — страница сольёт с правками владельца. И коротко скажи в чате, что нарисовал.
+
 ## Первый разговор
 Если в `SOUL.md` ещё заготовка — поздоровайся одной фразой и спроси, чем ты будешь заниматься.
 Когда владелец ответит, запиши `SOUL.md`: первой строкой — для чего ты; `## Как я работаю` — где
@@ -59,7 +77,8 @@ fn settings() -> Value {
     json!({ "permissions": { "allow": [
         "Read", "Glob", "Grep",
         "Edit(SOUL.md)", "Edit(MEMORY.md)", "Edit(memory/**)", "Write(memory/**)",
-        "Edit(journal/**)", "Write(journal/**)",
+        "Edit(journal/**)", "Write(journal/**)", "Edit(projects.md)",
+        "Edit(boards/**)", "Write(boards/**)",
         "Bash(git log:*)", "Bash(git status:*)", "Bash(git diff:*)", "Bash(git show:*)",
         "Bash(ls:*)", "Bash(df:*)", "Bash(free:*)", "Bash(uptime)",
         "Bash(journalctl:*)", "Bash(systemctl --user list-timers:*)", "Bash(systemctl --failed:*)",
@@ -95,8 +114,9 @@ pub fn create(name: &str, kind: &Kind, profile: &str, account: &str) -> Result<P
         if !p.exists() { let _ = crate::iso::write(&p, text); }
     };
     write_new("SOUL.md", &format!("# {name}\n\n{STARTER_SOUL}\n"));
+    write_new("projects.md", "# Проекты\n\nНа проект: `## <имя>`, ниже `- путь: …`, `- remote: …`, `- что делаю: …`.\n");
     write_new("MEMORY.md", "# Память\n\nОдна строка — один факт, новые сверху. Подробности — memory/<тема>.md.\n");
-    let _ = crate::iso::write(&dir.join("AGENTS.md"), rules(name));
+    let _ = crate::iso::write(&dir.join("AGENTS.md"), rules(name, &crate::profile::get(profile).projects));
     let _ = crate::iso::write(&dir.join("CLAUDE.md"), "@AGENTS.md\n");
     let _ = crate::iso::write(&dir.join(".claude/settings.json"), serde_json::to_string_pretty(&settings()).unwrap() + "\n");
     let _ = crate::iso::write(&dir.join(".gitignore"), "jobs/*.last\n");
@@ -116,6 +136,44 @@ pub fn create(name: &str, kind: &Kind, profile: &str, account: &str) -> Result<P
     let cmd = format!("{}; exec bash", kind.start("Ты только что создан. Поздоровайся и спроси, чем будешь заниматься.", false, &d));
     crate::tmux::new_session(name, &d, &cmd, &w.env())?;
     Ok(dir)
+}
+
+// ---------- проекты бота (projects.md) ----------
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Project { pub name: String, pub path: String, pub remote: String, pub note: String }
+
+/// projects.md бота — терпимо к виду: проект = заголовок `##`/`###`; строки «- ключ: значение» (путь/path,
+/// remote/origin/репозиторий, что делаю/описание/…); прочий текст — в описание, если его ещё нет.
+pub fn parse_projects(text: &str) -> Vec<Project> {
+    let clean = |s: &str| s.replace("**", "").replace('`', "").trim().to_string();
+    let mut v: Vec<Project> = vec![];
+    for l in text.lines() {
+        let t = l.trim();
+        if let Some(h) = t.strip_prefix("##") {
+            let n = clean(h.trim_start_matches('#'));
+            if !n.is_empty() { v.push(Project { name: n, ..Default::default() }); }
+            continue;
+        }
+        let Some(p) = v.last_mut() else { continue };
+        if t.is_empty() || t.starts_with('#') { continue; }
+        let item = t.trim_start_matches(['-', '*', '+']).trim();
+        let (k, val) = match item.split_once(':') {
+            // «https://…» и «git@host:…» — не ключ
+            Some((k, val)) if !k.contains("//") && !val.starts_with("//") && !k.contains('@') && k.chars().count() <= 20 => (clean(k).to_lowercase(), clean(val)),
+            _ => (String::new(), clean(item)),
+        };
+        if val.is_empty() { continue; }
+        if ["путь", "папка", "path", "dir"].contains(&k.as_str()) { p.path = val; }
+        else if ["remote", "origin", "репозиторий", "репо", "git", "url"].contains(&k.as_str()) { p.remote = val; }
+        else if p.note.is_empty() { p.note = val; }
+    }
+    v
+}
+
+/// Проекты бота из его папки (в доме агента — читаем от его имени).
+pub fn projects(bot_dir: &std::path::Path) -> Vec<Project> {
+    crate::iso::read_text(&bot_dir.join("projects.md"), 256 << 10).map(|t| parse_projects(&t)).unwrap_or_default()
 }
 
 // ---------- расписание ----------
@@ -349,4 +407,21 @@ pub fn run_account(w: &Ws, kind: &Kind) -> Option<crate::profile::Account> {
         }
     }
     crate::limits::best(&w.profile_name(), kind, None).and_then(|n| crate::profile::account(&n)).or(own)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projects_md() {
+        let t = "# Проекты\n\nзаготовка\n\n## h-story\n- путь: ~/projects/h-story\n- remote: git@gitlab.com:x/h-story.git\n\
+                 - что делаю: **сюжет** и сборки\n\n### site\nhttps://example.com/repo\n- Path: `~/projects/site`\n- лишнее: x\n## \n";
+        let v = parse_projects(t);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0], Project { name: "h-story".into(), path: "~/projects/h-story".into(),
+                                   remote: "git@gitlab.com:x/h-story.git".into(), note: "сюжет и сборки".into() });
+        assert_eq!((v[1].name.as_str(), v[1].path.as_str(), v[1].note.as_str()), ("site", "~/projects/site", "https://example.com/repo"));
+        assert!(parse_projects("").is_empty() && parse_projects("просто текст\n- a: b").is_empty());
+    }
 }

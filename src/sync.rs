@@ -3,7 +3,7 @@
 // git'ом: файлы копируются между ними и клоном (зеркало без .git).
 //   config/…   — ~/.config/nest: общие rules.md, skills/, plugins, mcp/, settings.json, actions, config, hosts.json
 //                и файлы этого профиля (rules/<П>.md, skills-<П>/, plugins-<П>, mcp-<П>/, settings-<П>.json)
-//   bots/<бот>/ — папки ботов профиля (без .git и jobs/*.last); bots.json — имя → агент (реестр nest на новой машине)
+//   bots/<бот>/ — папки ботов профиля (без .git, jobs/*.last и PNG досок boards/); bots.json — имя → агент (реестр nest на новой машине)
 //   profile.json — цвет, git-имя/почта, remotes (без машинных путей: ключ ssh, ssh config — свои у машины)
 //   projects.json — проекты профиля: имя → origin (сами проекты не копируем; объединение по машинам)
 // Не синхронизируется: аккаунты (вход, история), ключи, секреты (mcp secret — в ~/.local/share, туда не смотрим;
@@ -12,7 +12,7 @@
 // что поменялось в merge) → проверка приватности + gitleaks по неотправленным → push.
 // Конфликт: локальная версия остаётся на месте, пришедшая — рядом «<файл>.conflict-<машина>», запись в «Нужно тебе».
 // Пришедшее ЗАПУСКАЕМОЕ (runnable: правила, хуки settings, MCP, плагины, скиллы, поручения, машины, профиль; у ботов —
-// всё, кроме памяти) молча не раскладываем: список и коротко diff, применяем после «да» в терминале. Без терминала
+// всё, кроме памяти и досок) молча не раскладываем: список и коротко diff, применяем после «да» в терминале. Без терминала
 // (кнопка дашборда) — только неисполняемое; запускаемое ждёт: метка <профиль>.confirm = коммит, до которого оно
 // разложено, статус «нужно подтверждение: nest sync». Пока ждёт, своё запускаемое отсюда не собираем (иначе
 // старая локальная версия ушла бы обратно поверх пришедшей).
@@ -362,7 +362,9 @@ fn roots(p: &str) -> Vec<(String, PathBuf)> {
 
 /// Не берём: .git, итоги запусков джобов, локальные настройки и всё, что по имени похоже на секрет или ключ.
 fn skip(rel: &str) -> bool {
-    rel.split('/').any(|c| {
+    // PNG досок бота — картинка к JSON, меняется на каждый штрих; страница пересоздаст её на другой машине
+    let board_png = (rel.starts_with("boards/") || rel.contains("/boards/")) && rel.to_lowercase().ends_with(".png");
+    board_png || rel.split('/').any(|c| {
         let l = c.to_lowercase();
         c == ".git" || c == "node_modules" || l.ends_with(".last") || l == "settings.local.json"
             || l == ".env" || l.starts_with(".env.") || l.ends_with(".pem") || l.ends_with(".key") || l.ends_with(".p12")
@@ -391,13 +393,13 @@ fn walk(base: &Path) -> BTreeSet<String> {
     out
 }
 
-/// Запускаемое (см. начало файла). Память ботов — MEMORY.md, memory/, journal/ — нет; остальное в папке бота —
+/// Запускаемое (см. начало файла). Память ботов — MEMORY.md, memory/, journal/ — и их доски (boards/, данные) — нет; остальное в папке бота —
 /// да: AGENTS.md/SOUL.md/CLAUDE.md — инструкции, .claude/ и .mcp.json — хуки, разрешения и MCP, jobs/ — таймеры,
 /// скрипты. profile.json — да: remotes решают, куда агентам можно пушить. config/config (sleep-after) — нет.
 fn runnable(path: &str) -> bool {
     if let Some(rest) = path.strip_prefix("bots/") {
         let sub = rest.split_once('/').map(|x| x.1).unwrap_or("");
-        return !(sub == "MEMORY.md" || sub.starts_with("memory/") || sub.starts_with("journal/"));
+        return !(sub == "MEMORY.md" || sub.starts_with("memory/") || sub.starts_with("journal/") || sub.starts_with("boards/"));
     }
     path == "profile.json" || (path.starts_with("config/") && path != "config/config")
 }
@@ -1132,13 +1134,14 @@ mod tests {
         for n in 0..10 { let d: Vec<u8> = (0..n).map(|i| (i * 37 + 200) as u8).collect(); assert_eq!(b64_decode(&b64_encode(&d)), d); }
         assert_eq!(strip_userinfo("https://u:tok@gitlab.com/a/b.git"), "https://gitlab.com/a/b.git");
         assert!(skip(".nest-oauth-token") && skip("DelyOS/memory/api-token.md") && skip("x/.git/config") && skip("x/jobs/1.last") && !skip("DelyOS/MEMORY.md"));
+        assert!(skip("DelyOS/boards/план.png") && !skip("DelyOS/boards/план.excalidraw") && !skip("DelyOS/boards/план.mmd") && !skip("DelyOS/logo.png"));
         // запускаемое — ждёт подтверждения; память ботов и config/config — нет
         for r in ["config/rules.md", "config/rules/deellay.md", "config/mcp/x.json", "config/mcp-deellay/x.json", "config/settings.json",
                   "config/plugins", "config/skills/a/SKILL.md", "config/actions", "config/hosts.json", "profile.json",
                   "bots/B/AGENTS.md", "bots/B/.claude/settings.json", "bots/B/.mcp.json", "bots/B/jobs/1.txt", "bots/B/run.sh"] {
             assert!(runnable(r), "{r}");
         }
-        for d in ["bots/B/MEMORY.md", "bots/B/memory/x.md", "bots/B/journal/2026-12-05.md", "config/config", "bots.json", "projects.json"] {
+        for d in ["bots/B/MEMORY.md", "bots/B/memory/x.md", "bots/B/journal/2026-12-05.md", "bots/B/boards/план.excalidraw", "config/config", "bots.json", "projects.json"] {
             assert!(!runnable(d), "{d}");
         }
     }

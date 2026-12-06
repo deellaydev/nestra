@@ -53,10 +53,10 @@ const DRAFT_COMMON: &str = "\
   (Claude — `--permission-mode auto`, Codex — `--sandbox workspace-write --ask-for-approval on-request
   -c approvals_reviewer=auto_review`: выход из песочницы одобряет проверяющий Codex, не человек). Это не
   пропуск разрешений: опасное auto mode всё равно остановит — тогда не разрешай сам, скажи владельцу.
-- Доски профиля — в папке boards (`nest board dir`): `<имя>.excalidraw` (JSON Excalidraw: elements —
-  фигуры и текст, стрелки связаны через startBinding/endBinding) и `<имя>.png` рядом. Прислали доску —
-  читай JSON. Можно рисовать в ответ: правь .excalidraw (новые элементы с новыми id) или положи рядом
-  `<имя>.mmd` с Mermaid — открытая доска подхватит сама.
+- Доски: общие профиля — в его папке boards, у бота — `boards/` в папке бота. `<имя>.excalidraw` (JSON
+  Excalidraw: elements — фигуры и текст, стрелки связаны через startBinding/endBinding) и `<имя>.png` рядом.
+  Прислали доску — читай JSON (и PNG, если по JSON непонятно). Можно рисовать в ответ: правь .excalidraw
+  (новые элементы с новыми id) или положи рядом `<имя>.mmd` с Mermaid — открытая доска подхватит сама.
 ";
 
 /// Черновик правил профиля — по его настройкам (ssh config, куда пушить) и подсказка про MCP.
