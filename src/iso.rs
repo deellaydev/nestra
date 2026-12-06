@@ -793,6 +793,8 @@ mod tests {
         while !sock.exists() { std::thread::sleep(Duration::from_millis(20)); }
         assert!(matches!(request(&sock, "{}", Duration::ZERO), Err((true, _))));
         assert!(matches!(request(&d.join("nope.sock"), "{}", Duration::ZERO), Err((false, _))));
+        // сначала старый сокет должен пропасть (служба «перезапускается»), иначе попадём в закрытый
+        while sock.exists() { std::thread::sleep(Duration::from_millis(20)); }
         while !sock.exists() { std::thread::sleep(Duration::from_millis(20)); }
         request(&sock, "{}", Duration::ZERO).unwrap();
         t.join().unwrap();
