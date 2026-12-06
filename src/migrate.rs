@@ -796,7 +796,9 @@ for d in .config/systemd/user .local/share/systemd/user .config/autostart .confi
   [ -e "$h/$d" ] || [ -L "$h/$d" ] || continue
   find "$h/$d" -mindepth 1 ! -type d 2>&1 | sed "s|^$h/||" | while IFS= read -r r; do ours "$r" "$@" || printf '%s\n' "$r"; done | head -20
 done
-for f in .ssh/authorized_keys .ssh/authorized_keys2 .ssh/rc .ssh/environment .pam_environment .xprofile .xsessionrc .forward; do
+# хуки, строка статуса, MCP и notify агентов Claude/Codex запускают команды; до переноса nest туда ничего не кладёт
+for f in .ssh/authorized_keys .ssh/authorized_keys2 .ssh/rc .ssh/environment .pam_environment .xprofile .xsessionrc .forward \
+         .claude/settings.json .claude/settings.local.json .claude.json .codex/hooks.json .codex/config.toml; do
   if [ -e "$h/$f" ] || [ -L "$h/$f" ]; then echo "$f"; fi
 done
 for f in .bashrc .profile .bash_profile .bash_login .bash_logout; do
