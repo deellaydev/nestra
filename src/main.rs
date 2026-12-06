@@ -64,10 +64,6 @@ const HOOK_EVENTS: [&str; 8] =
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // agent-bin/xclip агентов изолированных профилей: только картинка из буфера владельца (clip.rs)
-    if args.first().map(String::as_str) == Some("xclip") {
-        std::process::exit(clip::wrapper(iso::client_profile(), &args[1..]));
-    }
     // пользователь агентов ag-<профиль>: всё — через службу nest владельца (iso.rs)
     if let Some(p) = iso::client_profile() {
         std::process::exit(iso::client(&p, &args));
@@ -115,6 +111,8 @@ fn main() {
         ["board", rest @ ..] | ["boards", rest @ ..] => boards::cli(rest),
         ["plugins", rest @ ..] => skills::plugins_cli(rest),
         ["side", rest @ ..] => side::cli(rest),
+        // Ctrl+V в панели агента (привязка tmux.conf): картинка из буфера владельца — путём к файлу, иначе обычный Ctrl+V
+        ["paste-image", pane, session, client] => clip::paste_image(pane, session, client),
         ["sync", rest @ ..] => sync::cli(rest),
         ["setup"] => setup(false),
         ["setup", "--remove"] => setup(true),

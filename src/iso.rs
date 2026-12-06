@@ -37,9 +37,6 @@ const PASS_ENV: [&str; 5] = ["NEST_WS", "NEST_ACCOUNT", "NEST_PROFILE", "CLAUDE_
 const INTERACTIVE: [&str; 8] = ["open", "attach", "toggle", "atlas", "side", "board", "boards", "rules"];
 const ALLOWED: &str = "hook, statusline, ls, new, send, wait, last, kill, sleep, wake, gc, bot every|jobs|off|last|list";
 
-/// Обёртки для агентов изолированных профилей (install.sh: files/agent-bin, root, 755) — первыми в PATH панели.
-pub const AGENT_BIN: &str = "/usr/local/lib/nest/agent-bin";
-
 /// Папка сокетов службы: /run/nest (tmpfiles.d из install.sh), NEST_RUN — подмена для проверок.
 pub fn run_dir() -> PathBuf {
     std::env::var_os("NEST_RUN").filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(|| "/run/nest".into())
@@ -303,10 +300,8 @@ pub fn wrap(name: &str, dir: &str, cmd: &str, env: &[(String, String)]) -> Resul
     let u = user(&format!("ag-{p}")).ok_or_else(|| format!("профиль «{p}» изолирован, а пользователя ag-{p} нет: {}", crate::profile::agent_user_cmd(p)))?;
     let rt = format!("/run/user/{}", u.uid);
     let mut vars = vec![format!("XDG_RUNTIME_DIR={rt}"), format!("DBUS_SESSION_BUS_ADDRESS=unix:path={rt}/bus"), format!("NEST_WS={name}")];
-    // первым — обёртки агентов (agent-bin/xclip: вставка картинки через службу, clip.rs)
-    let path = env.iter().find(|(k, _)| k == "PATH").map_or("/usr/local/bin:/usr/bin:/bin", |(_, v)| v.as_str());
-    vars.push(format!("PATH={AGENT_BIN}:{path}"));
-    vars.extend(env.iter().filter(|(k, _)| k != "PATH").map(|(k, v)| format!("{k}={v}")));
+    if !env.iter().any(|(k, _)| k == "PATH") { vars.push("PATH=/usr/local/bin:/usr/bin:/bin".into()); }
+    vars.extend(env.iter().map(|(k, v)| format!("{k}={v}")));
     let vars: Vec<String> = vars.iter().map(|v| sh_quote(v)).collect();
     let inner = format!("umask 007; cd {} || exit 1; {cmd}", sh_quote(dir));
     // экран владельца агенту не нужен (DISPLAY/XAUTHORITY sudo-rs пропускает)
@@ -575,7 +570,7 @@ fn peer(s: &UnixStream) -> Option<(u32, u32)> {
     (r == 0 && c.pid > 0).then_some((c.pid as u32, c.uid))
 }
 
-pub(crate) fn parent_of(pid: u32) -> u32 {
+fn parent_of(pid: u32) -> u32 {
     std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()
         .and_then(|s| s.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()).unwrap_or(0)
 }
@@ -678,13 +673,6 @@ fn handle(mut s: UnixStream, p: &str, uid: u32, exe: &Path) {
         return;
     }
     let Some(b) = read_req(&s) else { return };
-    // картинка из буфера владельца (clip.rs): ответ — сырые байты PNG или пусто, не JSON
-    if parse(&b).is_ok_and(|r| r.argv == [crate::clip::REQ]) {
-        let png = crate::clip::give(p, pid).unwrap_or_default();
-        let _ = s.set_write_timeout(Some(WRITE_FOR));
-        let _ = s.write_all(&png);
-        return;
-    }
     let (code, out, err) = match parse(&b).and_then(|r| { let x = verdict(p, &r)?; Ok((r, x)) }) {
         Err(e) => (2, String::new(), format!("nest: {e}\n")),
         Ok((_, (argv, env, stdin))) => exec(exe, &argv, &env, &stdin, parent_of(pid), run_for(&argv), &|| gone(&s)),

@@ -1,135 +1,73 @@
 // Буфер обмена агентов изолированных профилей (docs/agent-users.md, «Буфер обмена»). У ag-* нет X (ни DISPLAY,
 // ни куки) — так и остаётся. Копирование агент → владелец — OSC 52 через tmux (set-clipboard on, tmux.conf).
-// Вставка — ТОЛЬКО картинки: Claude Code на Ctrl+V зовёт `xclip -selection clipboard -o -t TARGETS`, потом
-// `… -t image/png` (2.1.332; DISPLAY перед этим не проверяет). Агентам первым в PATH стоит
-// /usr/local/lib/nest/agent-bin/xclip (= `nest xclip "$@"`): на TARGETS отвечает «image/png» сам, за картинкой
-// идёт в службу nest владельца (сокет профиля). Служба отдаёт PNG, только если в буфере владельца есть image/png,
-// в фокусе i3 — окно nest ИМЕННО этого пространства (пространство — по дереву процессов клиента до панели tmux)
-// и не чаще раза в секунду; каждую выдачу — уведомлением. Текст не отдаётся никогда (обёртка его не просит,
-// служба читает только image/png). Codex читает буфер сам (arboard/x11rb) — у изолированных не работает.
-use std::io::{Read, Write};
+// Вставка картинки — Ctrl+V в окне агента: tmux nest (он у владельца) привязкой `bind -n C-v` зовёт
+// `nest paste-image <панель> <сессия> <клиент>` (только в панели агента, @nest_agent). Пространство изолированного
+// профиля и в буфере владельца есть image/png → PNG (≤20 МБ, сигнатура) пишется ОТ ИМЕНИ АГЕНТА в
+// <agent_dir>/.nest/paste/<мс>.png (папка 700; старше суток и сверх 20 — удаляются), а в панель вставляется ПУТЬ —
+// bracketed paste (paste-buffer -p): Claude Code и Codex делают из вставленного пути к картинке вложение.
+// Иначе (не изолирован, картинки нет, клиент без X — ssh, любая ошибка) — в панель уходит обычный Ctrl+V.
+// Текст из буфера этим путём не передаётся никогда: читаются только TARGETS и image/png. Агент ничего не запрашивает.
+use std::io::Read;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
 
-pub const MAX: usize = 20 << 20;
+const MAX: usize = 20 << 20;
 const SIG: &[u8] = b"\x89PNG\r\n\x1a\n";
-/// Запрос к службе (argv) — его перехватывает iso::handle, в nest как команда не уходит.
-pub const REQ: &str = "clip-png";
+/// От имени агента: папка 700, старые картинки убрать, новую записать через временный файл, оставить 20 свежих.
+const SAVE: &str = r#"umask 077; d="$1"; f="$2"
+mkdir -p -- "$d" && chmod 700 -- "$d" || exit 1
+find "$d" -maxdepth 1 -type f -name '*.png' -mmin +1440 -delete
+cat > "$f.tmp" && mv -f -- "$f.tmp" "$f" || { rm -f -- "$f.tmp"; exit 1; }
+ls -1t -- "$d" | grep '\.png$' | tail -n +21 | while IFS= read -r n; do rm -f -- "$d/$n"; done
+exit 0"#;
 
-#[derive(Debug, PartialEq)]
-pub enum Want { Targets, Png }
-
-/// Ровно те вызовы, которыми Claude Code читает картинку: выделение clipboard (явно), -o, -t TARGETS|image/png.
-pub fn want(args: &[&str]) -> Option<Want> {
-    let (mut sel, mut out, mut t) = (false, false, None);
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        match *a {
-            "-selection" | "-sel" => sel = *it.next()? == "clipboard",
-            "-o" | "-out" => out = true,
-            "-t" | "-target" => t = Some(*it.next()?),
-            _ => return None,
-        }
+/// Привязка Ctrl+V (tmux.conf). Код всегда 0: вывод run-shell tmux показал бы поверх окна.
+pub fn paste_image(pane: &str, session: &str, client: &str) -> i32 {
+    if image(pane, session, client).is_err() {
+        let _ = crate::tmux::run(&["send-keys", "-t", pane, "C-v"]);
     }
-    match (sel && out, t) {
-        (true, Some("TARGETS")) => Some(Want::Targets),
-        (true, Some("image/png")) => Some(Want::Png),
-        _ => None,
-    }
+    0
 }
 
-/// `nest xclip …` (обёртка agent-bin/xclip). p — профиль клиента (None — не ag-*: ничего). Не тот вызов — код 1.
-pub fn wrapper(p: Option<String>, args: &[String]) -> i32 {
-    let a: Vec<&str> = args.iter().map(String::as_str).collect();
-    match want(&a) {
-        Some(Want::Targets) => { println!("TARGETS\nimage/png"); 0 }
-        Some(Want::Png) => match p.and_then(|p| ask(&p)) {
-            Some(b) => { let mut o = std::io::stdout(); if o.write_all(&b).and_then(|_| o.flush()).is_ok() { 0 } else { 1 } }
-            None => 1, // «картинки нет» — Claude напишет «no image in clipboard»
-        },
-        None => { eprintln!("xclip (nest): у агентов изолированного профиля — только вставка картинки"); 1 }
-    }
+fn image(pane: &str, session: &str, client: &str) -> Result<(), ()> {
+    let p = crate::reg::load(session).ok_or(())?.profile_name();
+    let dir = crate::profile::agent_dir(&p).ok_or(())?.join(".nest/paste");
+    // писать — только от имени агента этого профиля (папка в его доме)
+    if crate::iso::owner_of(&dir).as_deref() != Some(p.as_str()) { return Err(()); }
+    // экран — того клиента tmux, где нажали (окно alacritty от i3); по ssh DISPLAY нет — картинки нет
+    let x = x_env(&std::fs::read(format!("/proc/{}/environ", client.parse::<u32>().map_err(|_| ())?)).map_err(|_| ())?);
+    if x.is_empty() { return Err(()); }
+    let xclip = |t: &str, secs: &str, max: usize| run(Command::new("timeout")
+        .args([secs, "xclip", "-selection", "clipboard", "-o", "-t", t])
+        .env_remove("DISPLAY").env_remove("XAUTHORITY").envs(x.iter().cloned()), max);
+    if !has_png(&xclip("TARGETS", "2", 1 << 16).ok_or(())?) { return Err(()); }
+    let b = xclip("image/png", "5", MAX).filter(|b| png_ok(b)).ok_or(())?;
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_| ())?.as_millis();
+    let f = dir.join(format!("{ms}.png"));
+    let fs = f.to_str().filter(|s| plain(s)).ok_or(())?;
+    crate::iso::sh(&dir, SAVE, &[&dir, &f], Some(&b)).map_err(|_| ())?;
+    let buf = format!("nest-paste-{}", std::process::id());
+    crate::tmux::run(&["set-buffer", "-b", &buf, "--", fs]).ok_or(())?;
+    crate::tmux::run(&["paste-buffer", "-p", "-d", "-b", &buf, "-t", pane]).map(|_| ()).ok_or(())
 }
 
-fn ask(p: &str) -> Option<Vec<u8>> {
-    let mut s = std::os::unix::net::UnixStream::connect(crate::iso::run_dir().join(format!("{p}.sock"))).ok()?;
-    s.set_read_timeout(Some(Duration::from_secs(30))).ok()?;
-    s.write_all(serde_json::json!({"argv": [REQ]}).to_string().as_bytes()).ok()?;
-    s.shutdown(std::net::Shutdown::Write).ok()?;
-    let mut b = Vec::new();
-    s.take(MAX as u64 + 1).read_to_end(&mut b).ok()?;
-    png_ok(&b).then_some(b)
+/// DISPLAY и XAUTHORITY из окружения процесса (/proc/<pid>/environ).
+fn x_env(environ: &[u8]) -> Vec<(String, String)> {
+    environ.split(|b| *b == 0).filter_map(|v| std::str::from_utf8(v).ok()?.split_once('='))
+        .filter(|(k, v)| matches!(*k, "DISPLAY" | "XAUTHORITY") && !v.is_empty())
+        .map(|(k, v)| (k.into(), v.into())).collect()
 }
 
-pub fn png_ok(b: &[u8]) -> bool {
+fn has_png(targets: &[u8]) -> bool {
+    String::from_utf8_lossy(targets).lines().any(|l| l.trim() == "image/png")
+}
+
+fn png_ok(b: &[u8]) -> bool {
     b.len() <= MAX && b.starts_with(SIG)
 }
 
-// ---------- служба (от владельца) ----------
-
-/// Картинка для клиента pid профиля p или None («картинки нет» — без объяснений агенту).
-pub fn give(p: &str, pid: u32) -> Option<Vec<u8>> {
-    if !rate_ok(p, Instant::now()) { return None; }
-    let panes = crate::tmux::run(&["list-panes", "-a", "-F", "#{pane_pid}\t#{session_name}"]).unwrap_or_default();
-    let name = space_of(pid, &panes, crate::iso::parent_of)?;
-    if crate::reg::load(&name)?.profile_name() != p { return None; }
-    let x = xenv();
-    let tree = run(Command::new("i3-msg").args(["-t", "get_tree"]).envs(x.clone()), 1 << 24)?;
-    if !focused_is(&serde_json::from_slice(&tree).ok()?, &name) { return None; }
-    let t = run(Command::new("timeout").args(["3", "xclip", "-selection", "clipboard", "-o", "-t", "TARGETS"]).envs(x.clone()), 1 << 16)?;
-    if !String::from_utf8_lossy(&t).lines().any(|l| l.trim() == "image/png") { return None; }
-    let b = run(Command::new("timeout").args(["10", "xclip", "-selection", "clipboard", "-o", "-t", "image/png"]).envs(x), MAX)?;
-    if !png_ok(&b) { return None; }
-    // уведомления nest ограничены частотой (util::notify_ok): не уведомили — не отдаём
-    let mut n = crate::util::notify_cmd(&["-a", "nest", "-i", "edit-paste", "nest",
-                                          &format!("{name}: картинка из буфера ({} КБ)", b.len().div_ceil(1024))])?;
-    n.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok()?;
-    Some(b)
-}
-
-/// Не чаще раза в секунду на профиль.
-fn rate_ok(p: &str, now: Instant) -> bool {
-    static LAST: std::sync::Mutex<Vec<(String, Instant)>> = std::sync::Mutex::new(Vec::new());
-    let mut l = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    match l.iter_mut().find(|(x, _)| x == p) {
-        Some((_, t)) if now.duration_since(*t) < Duration::from_secs(1) => false,
-        Some((_, t)) => { *t = now; true }
-        None => { l.push((p.into(), now)); true }
-    }
-}
-
-/// Пространство клиента: первый предок pid, который — панель tmux nest («pid\tсессия» на строку).
-fn space_of(pid: u32, panes: &str, parent: impl Fn(u32) -> u32) -> Option<String> {
-    let mut cur = pid;
-    for _ in 0..64 {
-        if cur <= 1 { return None; }
-        if let Some((_, s)) = panes.lines().filter_map(|l| l.split_once('\t')).find(|(p, _)| p.parse() == Ok(cur)) {
-            return Some(s.to_string());
-        }
-        cur = parent(cur);
-    }
-    None
-}
-
-/// В фокусе i3 — окно nest этого пространства (ws::open: класс nest-ws, заголовок «nest: <имя>»).
-fn focused_is(tree: &serde_json::Value, name: &str) -> bool {
-    fn find(n: &serde_json::Value) -> Option<&serde_json::Value> {
-        if n["focused"].as_bool() == Some(true) { return Some(n); }
-        ["nodes", "floating_nodes"].iter().flat_map(|k| n[k].as_array().into_iter().flatten()).find_map(find)
-    }
-    find(tree).is_some_and(|n| n["window_properties"]["class"] == "nest-ws" && n["name"] == format!("nest: {name}").as_str())
-}
-
-/// DISPLAY и XAUTHORITY: служба стартует до входа в X — тогда берём из окружения systemd --user
-/// (его наполняет Xsession: 95dbus_update-activation-env).
-fn xenv() -> Vec<(String, String)> {
-    if let Ok(d) = std::env::var("DISPLAY") {
-        return [("DISPLAY".to_string(), d)].into_iter().chain(std::env::var("XAUTHORITY").ok().map(|a| ("XAUTHORITY".into(), a))).collect();
-    }
-    let o = Command::new("systemctl").args(["--user", "show-environment"]).stderr(Stdio::null()).output().ok();
-    String::from_utf8_lossy(&o.map(|o| o.stdout).unwrap_or_default()).lines()
-        .filter_map(|l| l.split_once('=')).filter(|(k, _)| matches!(*k, "DISPLAY" | "XAUTHORITY"))
-        .map(|(k, v)| (k.into(), v.into())).collect()
+/// Путь без пробелов и кавычек: Claude Code и Codex узнают его как путь целиком, без экранирования.
+fn plain(s: &str) -> bool {
+    s.starts_with('/') && s.ends_with(".png") && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"/._-".contains(&c))
 }
 
 /// stdout команды (успех, не больше max байт — больше: None).
@@ -144,61 +82,61 @@ fn run(c: &mut Command, max: usize) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
-    fn args() {
-        let w = |s: &str| want(&s.split(' ').collect::<Vec<_>>());
-        assert_eq!(w("-selection clipboard -o -t TARGETS"), Some(Want::Targets));
-        assert_eq!(w("-selection clipboard -o -t image/png"), Some(Want::Png));
-        assert_eq!(w("-t image/png -o -sel clipboard"), Some(Want::Png));
-        for bad in ["-selection clipboard -o",                  // текст (запасной путь Claude)
-                    "-selection clipboard -o -t UTF8_STRING", "-selection clipboard -o -t text/plain",
-                    "-selection clipboard -o -t image/jpeg", "-selection primary -o -t image/png",
-                    "-o -t image/png",                           // по умолчанию primary
-                    "-selection clipboard -t image/png",         // без -o — запись (-i)
-                    "-selection clipboard -i -t image/png", "-selection clipboard", "-selection clipboard -o -t",
-                    "-selection clipboard -o -t image/png /etc/passwd", "-selection clipboard -o -t image/png -d :0"] {
-            assert_eq!(w(bad), None, "{bad}");
-        }
-    }
-
-    #[test]
-    fn png_only() {
+    fn decide() {
+        assert!(has_png(b"TARGETS\nimage/png\ntext/plain\n"));
+        assert!(!has_png(b"TARGETS\nUTF8_STRING\ntext/plain\n")); // текст — не наш случай: обычный Ctrl+V
+        assert!(!has_png(b"image/jpeg\nimage/png-x\n"));
         assert!(png_ok(b"\x89PNG\r\n\x1a\nxxxx"));
         assert!(!png_ok(b"hello"));
-        assert!(!png_ok(b""));
         let mut big = SIG.to_vec();
         big.resize(MAX + 1, 0);
         assert!(!png_ok(&big));
     }
 
     #[test]
-    fn space_by_tree() {
-        let panes = "100\tmine\n200\tother\n";
-        let parent = |p: u32| match p { 500 => 400, 400 => 100, 600 => 1, 700 => 700, _ => 0 };
-        assert_eq!(space_of(500, panes, parent).as_deref(), Some("mine"));
-        assert_eq!(space_of(600, panes, parent), None); // не под панелью (systemd-run --user …)
-        assert_eq!(space_of(700, panes, parent), None); // петля — не виснет
+    fn env() {
+        let e = b"PATH=/bin\0DISPLAY=:0\0XAUTHORITY=/home/u/.Xauthority\0DISPLAYX=1\0";
+        assert_eq!(x_env(e), [("DISPLAY".into(), ":0".into()), ("XAUTHORITY".into(), "/home/u/.Xauthority".into())]);
+        assert!(x_env(b"SSH_CONNECTION=1 2 3 4\0TERM=xterm\0DISPLAY=\0").is_empty()); // ssh: экрана нет
     }
 
     #[test]
-    fn focus() {
-        let win = |class: &str, title: &str, f: bool| json!({"focused": f, "name": title, "window_properties": {"class": class}});
-        let tree = |w| json!({"focused": false, "nodes": [{"nodes": [win("Alacritty", "nest: mine", false)], "floating_nodes": [w]}]});
-        assert!(focused_is(&tree(win("nest-ws", "nest: mine", true)), "mine"));
-        assert!(!focused_is(&tree(win("nest-ws", "nest: mine", false)), "mine"));    // не в фокусе
-        assert!(!focused_is(&tree(win("nest-ws", "nest: other", true)), "mine"));    // окно другого пространства
-        assert!(!focused_is(&tree(win("nest-ws", "nest: mine@pc", true)), "mine"));  // другая машина
-        assert!(!focused_is(&tree(win("Alacritty", "nest: mine", true)), "mine"));   // чужой класс
+    fn names() {
+        assert!(plain("/home/ag-neorbia/.nest/paste/1765020000123.png"));
+        for bad in ["home/x.png", "/home/a b/x.png", "/home/x'y.png", "/home/x.txt", "/home/x\n.png", "/home/ж.png"] {
+            assert!(!plain(bad), "{bad}");
+        }
     }
 
     #[test]
-    fn rate() {
-        let t = Instant::now();
-        assert!(rate_ok("rt-a", t));
-        assert!(!rate_ok("rt-a", t + Duration::from_millis(500)));
-        assert!(rate_ok("rt-b", t + Duration::from_millis(500)));
-        assert!(rate_ok("rt-a", t + Duration::from_millis(1100)));
+    fn cleanup() {
+        let t = std::env::temp_dir().join(format!("nest-paste-test-{}", std::process::id()));
+        let d = t.join("paste");
+        std::fs::create_dir_all(&d).unwrap();
+        // 25 свежих (разное время), одна позавчерашняя и чужой файл — он остаётся
+        for i in 0..25 {
+            let f = d.join(format!("{i:02}.png"));
+            std::fs::write(&f, b"x").unwrap();
+            Command::new("touch").args(["-d", &format!("-{} min", 30 - i)]).arg(&f).status().unwrap();
+        }
+        std::fs::write(d.join("old.png"), b"x").unwrap();
+        Command::new("touch").args(["-d", "-2 days"]).arg(d.join("old.png")).status().unwrap();
+        std::fs::write(d.join("note.txt"), b"x").unwrap();
+        let f = d.join("new.png");
+        let mut c = Command::new("sh").args(["-c", SAVE, "sh"]).arg(&d).arg(&f).stdin(Stdio::piped()).spawn().unwrap();
+        std::io::Write::write_all(&mut c.stdin.take().unwrap(), b"\x89PNG\r\n\x1a\n").unwrap();
+        assert!(c.wait().unwrap().success());
+        let mut left: Vec<String> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        let mut want: Vec<String> = (6..25).map(|i| format!("{i:02}.png")).chain(["new.png".into(), "note.txt".into()]).collect();
+        want.sort();
+        assert_eq!(left, want);
+        assert_eq!(std::fs::read(&f).unwrap(), b"\x89PNG\r\n\x1a\n");
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(&t).unwrap();
     }
 }
