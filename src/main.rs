@@ -21,6 +21,7 @@ mod autosleep;
 mod boards;
 mod bots;
 mod chain;
+mod clip;
 mod docker;
 mod gc;
 mod inbox;
@@ -63,6 +64,10 @@ const HOOK_EVENTS: [&str; 8] =
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // agent-bin/xclip агентов изолированных профилей: только картинка из буфера владельца (clip.rs)
+    if args.first().map(String::as_str) == Some("xclip") {
+        std::process::exit(clip::wrapper(iso::client_profile(), &args[1..]));
+    }
     // пользователь агентов ag-<профиль>: всё — через службу nest владельца (iso.rs)
     if let Some(p) = iso::client_profile() {
         std::process::exit(iso::client(&p, &args));
