@@ -821,7 +821,7 @@ done
 XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user show '*' -p Id -p FragmentPath -p Transient -p ActiveState 2>/dev/null | sed 's/^/unit /'
 "#;
     let rt = format!("XDG_RUNTIME_DIR=/run/user/{}", u.uid);
-    let o = Command::new("sudo").args(["-n", "-u", &user, "-H", "--", "env", &rt, "sh", "-c", SCRIPT, "sh"]).arg(home)
+    let o = Command::new("sudo").current_dir("/").args(["-n", "-u", &user, "-H", "--", "env", &rt, "sh", "-c", SCRIPT, "sh"]).arg(home)
         .arg(crate::docker::slice_dropin_text(p)).args(AG_MASK).stdin(Stdio::null()).output();
     let Ok(o) = o else { return vec![format!("не проверить от имени {user} (sudo -n)")] };
     if !o.status.success() { return vec![format!("не проверить от имени {user}: {}", String::from_utf8_lossy(&o.stderr).trim())]; }

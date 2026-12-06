@@ -168,6 +168,8 @@ fn as_agent(p: Option<String>, prog: &str, env: &[(String, String)]) -> Command 
         return c;
     };
     let mut c = Command::new("sudo");
+    // папка владельца агенту закрыта: find и др. ругаются «Failed to restore initial working directory»
+    c.current_dir("/");
     c.args(["-n", "-u", &format!("ag-{p}"), "-H", "--", "env"]).args(env.iter().map(|(k, v)| format!("{k}={v}")))
         .args(["sh", "-c", "umask 007; exec \"$@\"", "sh", prog]);
     c
@@ -344,7 +346,7 @@ pub fn hangup(list: &[(String, u32)]) {
         let pids: Vec<String> = list.iter().filter(|(x, p)| x == u && std::path::Path::new(&format!("/proc/{p}")).exists())
             .map(|(_, p)| p.to_string()).collect();
         if pids.is_empty() { continue; }
-        let _ = Command::new("sudo").args(["-n", "-u", u, "--", "kill", "-HUP"]).args(&pids)
+        let _ = Command::new("sudo").current_dir("/").args(["-n", "-u", u, "--", "kill", "-HUP"]).args(&pids)
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
     }
 }
@@ -365,26 +367,43 @@ pub fn client(p: &str, argv: &[String]) -> i32 {
     let env: Map<String, Value> = PASS_ENV.iter().filter_map(|k| Some((k.to_string(), json!(std::env::var(k).ok()?)))).collect();
     let cwd = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
     let req = json!({"argv": argv, "cwd": cwd, "env": env, "stdin": stdin}).to_string();
-    let r = (|| -> std::io::Result<Vec<u8>> {
-        let mut s = UnixStream::connect(&sock)?;
-        s.write_all(req.as_bytes())?;
-        s.shutdown(std::net::Shutdown::Write)?;
-        let mut b = Vec::new();
-        s.read_to_end(&mut b)?;
-        Ok(b)
-    })();
-    let v = match r {
+    let retry = matches!(argv.first().map(String::as_str), Some("wait" | "last" | "ls"));
+    let v = match request(&sock, &req, if retry { RETRY } else { Duration::ZERO }) {
         Ok(b) => serde_json::from_slice::<Value>(&b).unwrap_or(Value::Null),
-        Err(e) => {
+        Err((false, e)) => {
             eprintln!("nest: нет связи со службой nest владельца ({}): {e} — агенты профиля «{p}» работают через неё \
                        (у владельца: systemctl --user status nest-daemon)", sock.display());
             return 1;
         }
+        Err((true, _)) => { eprintln!("nest: служба nest перезапустилась — повтори команду"); return 1; }
     };
     print!("{}", v["out"].as_str().unwrap_or(""));
     eprint!("{}", v["err"].as_str().unwrap_or(if v.is_null() { "nest: служба nest ответила непонятно\n" } else { "" }));
     let _ = std::io::stdout().flush();
     v["code"].as_i64().unwrap_or(1) as i32
+}
+
+/// Сколько ждать службу (перезапуск — sudo delyos-install) для команд, которые можно повторить без вреда.
+const RETRY: Duration = Duration::from_secs(60);
+
+/// Запрос службе: ответ или (успели ли соединиться, ошибка). Соединение оборвалось без ответа или служба не
+/// принимает — до retry повторяем раз в 0.5 с (Duration::ZERO — не повторять: send дважды отправил бы дважды).
+fn request(sock: &Path, req: &str, retry: Duration) -> Result<Vec<u8>, (bool, std::io::Error)> {
+    let until = Instant::now() + retry;
+    let mut said = false;
+    loop {
+        let r = (|| {
+            let mut s = UnixStream::connect(sock).map_err(|e| (false, e))?;
+            let mut b = Vec::new();
+            s.write_all(req.as_bytes()).and_then(|_| s.shutdown(std::net::Shutdown::Write))
+                .and_then(|_| s.read_to_end(&mut b)).map_err(|e| (true, e))?;
+            if b.is_empty() { return Err((true, std::io::ErrorKind::UnexpectedEof.into())); }
+            Ok(b)
+        })();
+        if r.is_ok() || Instant::now() >= until { return r; }
+        if !said { eprintln!("nest: служба nest не отвечает (перезапуск?) — жду до {} с и повторю", retry.as_secs()); said = true; }
+        std::thread::sleep(Duration::from_millis(500));
+    }
 }
 
 // ---------- проверка команды ----------
@@ -743,6 +762,43 @@ mod tests {
 
     fn v(s: &[&str]) -> Vec<String> { s.iter().map(|x| x.to_string()).collect() }
 
+    #[test]
+    fn request_after_restart() {
+        // служба: первое соединение обрывает без ответа, сокет пропадает на 1 с (перезапуск), потом отвечает
+        let d = std::env::temp_dir().join(format!("nest-req-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let sock = d.join("p.sock");
+        let serve = |sock: PathBuf, drops: usize| std::thread::spawn(move || {
+            for _ in 0..drops {
+                let l = UnixListener::bind(&sock).unwrap();
+                let (mut s, _) = l.accept().unwrap();
+                let _ = s.read_to_end(&mut Vec::new());
+                drop((s, l));
+                let _ = std::fs::remove_file(&sock);
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            let l = UnixListener::bind(&sock).unwrap();
+            let (mut s, _) = l.accept().unwrap();
+            let _ = s.read_to_end(&mut Vec::new());
+            s.write_all(br#"{"code":0,"out":"ok"}"#).unwrap();
+        });
+        let t = serve(sock.clone(), 1);
+        while !sock.exists() { std::thread::sleep(Duration::from_millis(20)); }
+        assert_eq!(request(&sock, "{}", Duration::from_secs(10)).unwrap(), br#"{"code":0,"out":"ok"}"#);
+        t.join().unwrap();
+        std::fs::remove_file(&sock).unwrap();
+        // без повтора: оборвалось — (true, …), службы нет — (false, …)
+        let t = serve(sock.clone(), 1);
+        while !sock.exists() { std::thread::sleep(Duration::from_millis(20)); }
+        assert!(matches!(request(&sock, "{}", Duration::ZERO), Err((true, _))));
+        assert!(matches!(request(&d.join("nope.sock"), "{}", Duration::ZERO), Err((false, _))));
+        while !sock.exists() { std::thread::sleep(Duration::from_millis(20)); }
+        request(&sock, "{}", Duration::ZERO).unwrap();
+        t.join().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     fn run_in(argv: &[&str], env: &[(&str, &str)], stdin: &str) -> Result<Checked, String> {
         let ws = |n: &str| match n { "mine" | "mybot" => Some("neorbia".into()), "his" | "hisbot" => Some("deellay".into()), _ => None };
         let acc = |n: &str| match n { "n-claude" => Some("neorbia".into()), "claude" | "codex" => Some("deellay".into()), _ => None };
@@ -923,7 +979,9 @@ pub fn git_cli(args: &[&str]) -> i32 {
             for k in ["TERM", "COLORTERM", "LANG", "LC_ALL", "LC_MESSAGES", "EDITOR", "VISUAL", "GIT_EDITOR", "PAGER", "GIT_PAGER", "LESS"] {
                 if let Ok(v) = std::env::var(k) { env.push((k.into(), v)); }
             }
-            as_agent(Some(p), "git", &env)
+            let mut c = as_agent(Some(p), "git", &env);
+            c.current_dir(&cwd); // папка в доме агента — ему доступна
+            c
         }
         None => Command::new("git"),
     };
