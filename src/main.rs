@@ -744,14 +744,20 @@ fn profile_list() {
 
 /// nest profile glab <имя> [хост] — `glab auth login` в папке glab профиля (токен вводит владелец; nest
 /// его не видит). С окружением агента профиля: ssh и git профиля — для git-операций glab.
+/// Хост входа: аргумент, иначе из «пуш только в», иначе у основного — gitlab.com (там репозиторий DelyOS).
+fn glab_login_host(p: &profile::Profile, arg: Option<&str>) -> Option<String> {
+    arg.map(str::to_string).or_else(|| profile::glab_host(p)).or_else(|| (p.name == profile::DEFAULT).then(|| "gitlab.com".into()))
+}
+
 fn profile_glab(name: &str, rest: &[&str]) -> i32 {
-    if name == profile::DEFAULT {
+    // основной до переноса — glab владельца; после (изолирован) у его агентов свой GLAB_CONFIG_DIR в доме агента
+    if name == profile::DEFAULT && !profile::isolated(name) {
         eprintln!("nest: у {} glab обычный (~/.config/glab-cli): glab auth login", profile::DEFAULT);
         return 1;
     }
     if !profile::exists(name) { eprintln!("nest: нет профиля «{name}»"); return 1; }
     let p = profile::get(name);
-    let Some(host) = rest.first().map(|h| h.to_string()).or_else(|| profile::glab_host(&p)) else {
+    let Some(host) = glab_login_host(&p, rest.first().copied()) else {
         eprintln!("nest: хост не знаю — nest profile glab {name} gitlab.example.com");
         return 2;
     };
@@ -888,6 +894,19 @@ fn account_token(name: &str, rm: bool) -> i32 {
         Ok(_) => { println!("токен записан: {shown} (600; значение не показываю). Новые запуски Claude этого аккаунта (ccs, nest run) войдут с ним; уже открытые — после перезапуска"); 0 }
         Err(e) => { eprintln!("nest: {shown}: {e} (папки аккаунта нет? nest account add {name})"); 1 }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn glab_login_host_default() {
+    let mut p = profile::get("nest-test-no-such-profile");
+    p.remotes = vec![];
+    assert_eq!(glab_login_host(&p, None), None);
+    assert_eq!(glab_login_host(&p, Some("gl.example.org")).as_deref(), Some("gl.example.org"));
+    p.name = profile::DEFAULT.into();
+    assert_eq!(glab_login_host(&p, None).as_deref(), Some("gitlab.com"));
+    p.remotes = vec!["gitlab.example.com:grp/*".into()];
+    assert_eq!(glab_login_host(&p, None).as_deref(), Some("gitlab.example.com"));
 }
 
 #[cfg(test)]

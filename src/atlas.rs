@@ -594,7 +594,8 @@ fn access_profile(p: &Profile) -> Vec<Item> {
         None => out.push(Item::new("GIT_CONFIG_GLOBAL агентов").cell("нет — обычный ~/.gitconfig", "muted")),
     }
     out.push(Item::sec("glab"));
-    let gd = if p.name == profile::DEFAULT {
+    let own = p.name == profile::DEFAULT && !profile::isolated(&p.name); // glab владельца, не агентов
+    let gd = if own {
         std::env::var("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|_| crate::util::home().join(".config")).join("glab-cli")
     } else { profile::glab_dir(&p.name) };
     let host = profile::glab_host(p);
@@ -610,7 +611,7 @@ fn glab_status(p: &Profile) -> Vec<String> {
     let mut c = Command::new("timeout");
     c.args(["20", "glab", "auth", "status"]);
     if let Some(h) = profile::glab_host(p) { c.args(["--hostname", &h]); }
-    if p.name == profile::DEFAULT { c.env_remove("GLAB_CONFIG_DIR"); }
+    if p.name == profile::DEFAULT && !profile::isolated(&p.name) { c.env_remove("GLAB_CONFIG_DIR"); }
     else {
         let d = profile::glab_dir(&p.name);
         if !d.is_dir() { return vec!["вход не выполнен (папки glab профиля ещё нет)".into()]; }

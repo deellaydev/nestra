@@ -481,7 +481,7 @@ pub fn glab_dir(name: &str) -> PathBuf {
     }
 }
 
-/// Создать папку glab профиля (700). У deellay ничего не создаёт.
+/// Создать папку glab профиля (700). Зовут для всех, кроме неизолированного deellay (у него ~/.config/glab-cli).
 pub fn ensure_glab(name: &str) -> Result<PathBuf, String> {
     use std::os::unix::fs::PermissionsExt;
     let d = glab_dir(name);
