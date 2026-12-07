@@ -1,0 +1,40 @@
+ ▝▝   ▝▝   /home/u/proj
+
+
+❯ Create file hello.txt containing "hi" using the Write tool. Do nothing else.
+
+● Write(hello.txt)
+  ⎿  Rejected write to hello.txt
+      1 hi
+
+❯ Run the bash command: touch made-by-bash.txt . Nothing else.
+
+  Did not run 1 call
+  ⎿  $ touch made-by-bash.txt
+  ⎿  Interrupted · What should Claude do instead?
+
+❯ Use the AskUserQuestion tool to ask me which color I prefer: red, green or blue. Then reply with the color only.
+
+● Answered Claude's questions:
+  ⎿  · Which color do you prefer? → Green
+
+● Green
+
+✻ Brewed for 2s · done 6:19 PM
+
+❯ Use AskUserQuestion with TWO questions in one call: (1) favorite fruit: apple or pear; (2) favorite season: summer or
+  winter. Then reply ok.
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+←  ☐ Fruit  ☐ Season  ✔ Submit  →
+
+What is your favorite fruit?
+
+❯ 1. Apple
+     An apple
+  2. Pear
+     A pear
+  3. Type something.
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  4. Chat about this
+
+Enter to select · Tab/Arrow keys to navigate · Esc to cancel

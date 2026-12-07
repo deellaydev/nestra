@@ -21,6 +21,7 @@ mod autosleep;
 mod boards;
 mod bots;
 mod chain;
+mod dialog;
 mod clip;
 mod docker;
 mod gc;
@@ -189,6 +190,21 @@ fn main() {
         ["wait", name] => wait(name, 3600),
         ["wait", name, "--timeout", t] => wait(name, t.parse().unwrap_or(3600)),
         ["last", name] => last(name),
+        // запрос в окне агента (разрешение, вопрос): посмотреть и ответить — телефон, приложение по ssh
+        ["dialog", name] | ["dialog", name, "--json"] => dialog::cli_dialog(name),
+        ["answer", name, fp, ans, rest @ ..] => {
+            let (mut text, mut from, mut ok) = (String::new(), "терминал".to_string(), true);
+            let mut it = rest.iter();
+            while let Some(f) = it.next() {
+                match (*f, it.next()) {
+                    ("--text", Some(v)) => text = v.to_string(),
+                    ("--from", Some(v)) => from = v.to_string(),
+                    _ => ok = false,
+                }
+            }
+            if ok { dialog::cli_answer(name, fp, ans, &text, &from) }
+            else { eprintln!("nest answer <пр-во> <отпечаток> <yes|no|N> [--text …] [--from …]"); 1 }
+        }
         // боты
         ["bot", "new", name, rest @ ..] => bot_new(name, rest),
         ["bot", "every", bot, when, task @ ..] if !task.is_empty() => match bots::every(bot, when, &task.join(" ")) {

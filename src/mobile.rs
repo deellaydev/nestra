@@ -480,6 +480,26 @@ fn handle(r: &Req, peer_ok: bool, login: &str, host: &str) -> (Resp, bool) {
                 Err(e) => err(409, e),
             }
         }
+        // запрос в окне агента: логика — в `nest dialog`/`nest answer` (их же зовёт приложение по ssh)
+        ("dialog", false) if ws_ok() => match nest_json(&["dialog", ws, "--json"]) {
+            Ok((_, v)) => jresp(200, v),
+            Err(e) => err(500, e),
+        },
+        ("answer", true) if ws_ok() => {
+            let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let (fp, ans, text) = (v["fp"].as_str().unwrap_or(""), v["answer"].as_str().unwrap_or(""), v["text"].as_str().unwrap_or(""));
+            let ans_ok = ans == "yes" || ans == "no" || (!ans.is_empty() && ans.len() <= 2 && ans.bytes().all(|b| b.is_ascii_digit()));
+            if fp.len() != 16 || !fp.bytes().all(|b| b.is_ascii_hexdigit()) || !ans_ok || text.chars().count() > 2000 {
+                return (err(400, "плохой ответ"), true);
+            }
+            let from = format!("телефона {}", util::clip(dev["name"].as_str().unwrap_or(&id), 40));
+            match nest_json(&["answer", ws, fp, ans, "--text", text, "--from", &from]) {
+                Ok((0, v)) => jresp(200, v),
+                Ok((2..=4, v)) => jresp(409, v),
+                Ok((_, v)) => jresp(400, v),
+                Err(e) => err(500, e),
+            }
+        }
         ("wake", true) if ws_ok() => {
             if tmux::exists(ws) { jresp(200, json!({ "ok": true, "msg": "уже не спит" })) }
             else { match crate::boards::spawn_nest(&["wake", ws]) { Ok(()) => jresp(200, json!({ "ok": true, "msg": format!("поднимаю «{ws}»") })), Err(e) => err(500, e) } }
@@ -506,10 +526,18 @@ fn handle(r: &Req, peer_ok: bool, login: &str, host: &str) -> (Resp, bool) {
             x.headers.push(cookie("", 0));
             x
         }
-        ("chat" | "send" | "wake", _) => err(404, format!("нет пространства «{ws}»")),
+        ("chat" | "send" | "wake" | "dialog" | "answer", _) => err(404, format!("нет пространства «{ws}»")),
         _ => err(404, "нет такого метода"),
     };
     (x, true)
+}
+
+/// `nest <args>` → (код, JSON из stdout).
+fn nest_json(args: &[&str]) -> Result<(i32, Value), String> {
+    let o = std::process::Command::new(util::nest_bin()).args(args).stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null()).output().map_err(|e| e.to_string())?;
+    let v = serde_json::from_slice(&o.stdout).map_err(|_| "nest не ответил JSON".to_string())?;
+    Ok((o.status.code().unwrap_or(1), v))
 }
 
 #[repr(C)]

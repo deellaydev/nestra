@@ -977,6 +977,9 @@ mod tests {
         // папки — от дома агента той машины (его cwd здесь ничего не значит; в тесте cwd = …/projects/x)
         assert_eq!(run_hop(&["new", "w", "~/p"], &[], "", false).unwrap().0, v(&["new", "w", "/home/ag-neorbia/p"]));
         assert!(run_hop(&["send", "mine", "x"], &[], "", false).is_ok());
+        // ответить на запрос в окне агента — только владелец: агент не разрешает сам себе
+        assert!(run_hop(&["answer", "mine", "0123456789abcdef", "yes"], &[], "", false).is_err());
+        assert!(run_hop(&["dialog", "mine"], &[], "", false).is_err());
         // ворота той машины: профиль есть и изолирован, подкоманда — из тех, что nest шлёт на машины
         let g = |exists, iso, a: &[&str]| remote_gate("pc", "neorbia", exists, iso, &v(a));
         assert!(g(false, false, &["ls"]).unwrap_err().contains("нет профиля «neorbia»"));

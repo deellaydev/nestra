@@ -81,7 +81,7 @@ fn notify(a: &mut Agent, title: &str, body: &str, urgent: bool) {
 }
 
 /// Ожидание снято (разрешили, ответили, агент продолжил) — убрать его уведомление.
-fn close_notice(a: &mut Agent) {
+pub(crate) fn close_notice(a: &mut Agent) {
     if a.nid > 0 {
         let id = format!("uint32:{}", a.nid);
         fire("dbus-send", &["--session", "--type=method_call", "--dest=org.freedesktop.Notifications",
@@ -219,6 +219,7 @@ pub fn run(kind_arg: &str, account: &str) {
                 clip(&format!("разрешить {tool}{detail}?"), 300)
             };
             state::touch(&mut a, St::Waiting);
+            a.since = now(); // новый запрос — свежий, даже если прошлый «ждёт тебя» залип (dialog::unstick)
             // У Codex нет «отложенного» уведомления (как Notification у Claude через ~6 с) —
             // сообщаем сразу, но только если окно агента сейчас не открыто
             if kind == crate::agents::Kind::Codex && !a.ws.as_deref().map(tmux::attached).unwrap_or(false) {
