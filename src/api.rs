@@ -94,12 +94,15 @@ fn snapshot() -> Vec<(String, String, Value)> {
         .map(|a| (a["name"].as_str().unwrap_or("").to_string(), a["st"].as_str().unwrap_or("").to_string(), a)).collect()
 }
 
-/// Изменения статусов между снимками (новые пространства тоже; пропавшие — "gone").
+/// Изменения статусов между снимками (новые пространства тоже; пропавшие — "gone"). «Ждёт тебя» со сменившимся
+/// текстом — тоже событие: запрос другой (между снимками агент успел ответить на прошлый), телефону — новое уведомление.
 fn diff(old: &[(String, String, Value)], new: &[(String, String, Value)]) -> Vec<Value> {
     let mut ev = vec![];
     for (n, st, a) in new {
-        let prev = old.iter().find(|(o, _, _)| o == n).map(|(_, s, _)| s.as_str());
-        if prev != Some(st.as_str()) {
+        let was = old.iter().find(|(o, _, _)| o == n);
+        let prev = was.map(|(_, s, _)| s.as_str());
+        let other_ask = st == "waiting" && was.is_some_and(|(_, _, w)| w["msg"] != a["msg"]);
+        if prev != Some(st.as_str()) || other_ask {
             ev.push(json!({ "ev": "st", "ws": n, "st": st, "prev": prev.unwrap_or(""), "ts": util::now(),
                             "label": a["label"], "title": a["title"], "bot": a["bot"], "parent": a["parent"],
                             "msg": util::clip(a["msg"].as_str().unwrap_or(""), 200) }));
@@ -217,5 +220,8 @@ mod tests {
         let keys: Vec<String> = ev.iter().map(|e| format!("{}:{}", e["ws"].as_str().unwrap(), e["st"].as_str().unwrap())).collect();
         assert_eq!(keys, ["x:waiting", "z:done"]);
         assert_eq!(diff(&[a("q", "idle")], &[])[0]["st"], "gone");
+        let w = |m: &str| ("x".to_string(), "waiting".to_string(), json!({ "name": "x", "st": "waiting", "msg": m }));
+        assert_eq!(diff(&[w("Bash: ls")], &[w("Bash: rm")]).len(), 1); // другой запрос
+        assert!(diff(&[w("Bash: ls")], &[w("Bash: ls")]).is_empty());
     }
 }
