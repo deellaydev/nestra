@@ -980,6 +980,14 @@ mod tests {
     }
 
     #[test]
+    fn main_profile_in_sync() {
+        // основной профиль получает systemd-journal (delyos-agent-user) — тот же, что profile::DEFAULT
+        let src = include_str!("../../../files/bin/delyos-agent-user");
+        let m = src.split_once("\nMAIN_PROFILE=").unwrap().1.lines().next().unwrap();
+        assert_eq!(m, crate::profile::DEFAULT, "MAIN_PROFILE ≠ profile::DEFAULT");
+    }
+
+    #[test]
     fn map_paths() {
         let mv = vec![(PathBuf::from("/h/d/p"), PathBuf::from("/home/ag-x/p")), (PathBuf::from("/h/d/p/sub"), PathBuf::from("/home/ag-x/s"))];
         assert_eq!(map(&mv, Path::new("/h/d/p")), Some(PathBuf::from("/home/ag-x/p"))); // без «/» в конце
