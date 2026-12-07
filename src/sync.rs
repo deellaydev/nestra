@@ -1,4 +1,7 @@
 // nest sync — профиль между машинами через приватный git-репозиторий. Только по команде (решение владельца).
+// ВЫКЛЮЧЕН (решение владельца 7 декабря: нужен редко, а даёт конфликты, подтверждения, подписи): работает только у
+// профиля с полем "sync": "on" (`nest sync on`); иначе sync/setup/clone отказывают, bot-check и remind молчат.
+// Клон, remote и код не удалены — вернуть: `nest sync on`. Мост к другим машинам (remote.rs) от sync не зависит.
 // Клон — ~/.local/share/nest/sync/<профиль> (адрес — поле профиля sync_remote). Настоящие места не трогаем
 // git'ом: файлы копируются между ними и клоном (зеркало без .git).
 //   config/…   — ~/.config/nest: общие rules.md, skills/, plugins, mcp/, settings.json, actions, config, hosts.json
@@ -34,6 +37,11 @@ fn machine() -> String {
     std::env::var("NEST_SYNC_MACHINE").ok().filter(|m| !m.is_empty())
         .or_else(|| fs::read_to_string("/proc/sys/kernel/hostname").ok().map(|h| h.trim().to_string()))
         .unwrap_or_else(|| "machine".into())
+}
+
+/// Профиль включён в sync (`nest sync on`). По умолчанию — выключен.
+pub fn enabled(p: &str) -> bool {
+    crate::profile::field(p, "sync") == "on"
 }
 
 fn remote(p: &str) -> String {
@@ -976,6 +984,7 @@ pub fn status(p: &str, fetch: bool) -> Option<Status> {
 
 /// Строка для экрана профилей (без сети): «не настроена» / «всё отправлено · 2ч назад» / «есть неотправленное».
 pub fn summary(p: &str) -> String {
+    if !enabled(p) { return "выключена (вернуть: nest sync on)".into(); }
     match status(p, false) {
         None => "не настроена (nest sync setup <url>)".into(),
         Some(s) => {
@@ -1011,7 +1020,7 @@ fn bot_check(bot: &str) {
     let Some(w) = crate::reg::load(bot).filter(|w| w.bot) else { return };
     let p = w.profile_name();
     let dir = clone_dir(&p);
-    if !dir.join(".git").is_dir() { return; }
+    if !enabled(&p) || !dir.join(".git").is_dir() { return; }
     let mark = state_dir().join("sync").join(format!("{p}.fetch"));
     let fresh = fs::metadata(&mark).and_then(|m| m.modified()).ok()
         .and_then(|t| t.elapsed().ok()).map(|e| e.as_secs() < BOT_CHECK_EVERY).unwrap_or(false);
@@ -1032,7 +1041,8 @@ fn bot_check(bot: &str) {
 
 /// Запустить bot_check в фоне (не задерживать открытие бота сетью).
 pub fn bot_check_bg(bot: &str) {
-    if !clone_dir(&crate::reg::load(bot).map(|w| w.profile_name()).unwrap_or_default()).join(".git").is_dir() { return; }
+    let p = crate::reg::load(bot).map(|w| w.profile_name()).unwrap_or_default();
+    if !enabled(&p) || !clone_dir(&p).join(".git").is_dir() { return; }
     let exe = crate::util::nest_bin();
     fire(&exe, &["sync", "bot-check", bot]);
 }
@@ -1041,6 +1051,7 @@ pub fn bot_check_bg(bot: &str) {
 fn remind() {
     for e in fs::read_dir(data_dir().join("sync")).into_iter().flatten().flatten() {
         let Ok(p) = e.file_name().into_string() else { continue };
+        if !enabled(&p) { continue; }
         let Some(s) = status(&p, false) else { continue };
         if s.local + s.ahead > 0 {
             let m = format!("профиль {p} не отправлен: {} файл. изменено, {} коммитов не отправлено — nest sync", s.local, s.ahead);
@@ -1065,12 +1076,35 @@ pub fn cli(rest: &[&str]) -> i32 {
         if *a == "--profile" { p = it.next().map(|s| s.to_string()).unwrap_or_default(); } else { args.push(*a); }
     }
     if !crate::profile::exists(&p) { eprintln!("nest: нет профиля «{p}»"); return 1; }
+    if matches!(args.as_slice(), [] | ["setup", _] | ["clone", _]) && !enabled(&p) {
+        eprintln!("nest sync: sync выключен у профиля «{p}»: nest sync on{}", if p == crate::profile::current() { String::new() } else { format!(" --profile {p}") });
+        return 1;
+    }
     match args.as_slice() {
+        ["on"] => match crate::profile::set_field(&p, "sync", "on") {
+            Ok(()) => { println!("sync профиля «{p}» включён (клон {} не трогался)", tilde(&clone_dir(&p))); 0 }
+            Err(e) => { eprintln!("nest sync on: {e}"); 1 }
+        },
+        ["off"] => match crate::profile::set_field(&p, "sync", "off") {
+            Ok(()) => {
+                // его напоминания из «Нужно тебе» — тоже (задача кончается именем профиля)
+                for i in crate::inbox::all().into_iter().filter(|i| i.bot == "nest-sync" && i.task.split_whitespace().last() == Some(p.as_str())) {
+                    crate::inbox::remove(&i.id);
+                }
+                println!("sync профиля «{p}» выключен; клон {} и remote не тронуты — вернуть: nest sync on", tilde(&clone_dir(&p)));
+                0
+            }
+            Err(e) => { eprintln!("nest sync off: {e}"); 1 }
+        },
         [] => print(sync(&p)),
         ["setup", url] => print(setup(&p, url)),
         ["clone", url] => print(clone(&p, url)),
         ["status", flags @ ..] => {
             let short = flags.contains(&"--short");
+            if !enabled(&p) {
+                println!("{}", if short { "off".to_string() } else { format!("синхронизация профиля «{p}» выключена: nest sync on") });
+                return 0;
+            }
             let Some(s) = status(&p, !flags.contains(&"--no-fetch")) else {
                 println!("{}", if short { "none".to_string() } else { format!("синхронизация профиля «{p}» не настроена: nest sync setup <url>") });
                 return 0;
@@ -1103,7 +1137,7 @@ pub fn cli(rest: &[&str]) -> i32 {
         ["bot-check", bot] => { bot_check(bot); 0 }
         ["remind"] => { remind(); 0 }
         _ => {
-            eprintln!("nest sync [--profile П] · sync setup <url> · sync clone <url> · sync status [--short] [--no-fetch] · sync key · sync trust <машина> <ключ>");
+            eprintln!("nest sync [--profile П] · sync on|off · sync setup <url> · sync clone <url> · sync status [--short] [--no-fetch] · sync key · sync trust <машина> <ключ>");
             2
         }
     }

@@ -475,6 +475,25 @@ fn plugin_level_items(cx: &mut Ctx, node: usize, lvl: Option<&str>, out: &mut Ve
 
 fn rules_item(lvl: Option<&str>) -> Item {
     let f = rules::file(lvl);
+    if lvl.is_none() {
+        // общие: из delyos (только чтение) + дополнения этой машины (их и правит `nest rules`)
+        let sys = rules::system_file();
+        let mut it = Item::new("общие правила — из delyos, все агенты компьютера").col("accent").cell(tilde(&sys), "muted");
+        match read(&sys) {
+            Some(t) if !t.trim().is_empty() => { it = it.lines(t.trim_end(), "fg"); }
+            _ => it.body.push(("файла нет — его ставит install.sh (files/nest/rules.md)".into(), "yellow")),
+        }
+        it.body.push((format!("дополнения этой машины — {}:", tilde(&f)), "accent"));
+        match read(&f) {
+            None => it.body.push(("нет".into(), "muted")),
+            Some(t) if t.trim().is_empty() => it.body.push(("нет".into(), "muted")),
+            Some(t) if t.trim_start().starts_with("## Общие правила") => it.body.push(("старая копия общих правил — не используется, файл можно удалить".into(), "yellow")),
+            Some(t) => { it = it.lines(t.trim_end(), "fg"); }
+        }
+        it.hint = "общие — files/nest/rules.md в delyos (git) · дополнения: nest rules · что получат агенты: nest rules show".into();
+        it.file = Some(f);
+        return it;
+    }
     let title = match lvl { None => "общие правила — все агенты компьютера".to_string(), Some(p) => format!("правила профиля {p}") };
     let mut it = Item::new(title).col("accent").cell(tilde(&f), "muted");
     match read(&f) {

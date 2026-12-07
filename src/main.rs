@@ -278,6 +278,7 @@ fn help() {
   nest board [бот/]имя [--profile П]     доски профиля и ботов (Excalidraw локально, окно Chrome; W в nest,
                                           w в панели бота): list · new · mv · dir [бот] (nest board help)
   nest sync [--profile П]                 профиль между машинами (приватный git): собрать → слить → разложить → push
+  nest sync on|off [--profile П]          sync выключен по умолчанию (решение 7 декабря); on — вернуть, клон не удалялся
   nest sync setup <url>                   первая машина (пустой репозиторий), напр. git@gitlab.com:deellaydev/nest-deellay.git
   nest sync clone <url>                   новая машина: клон и раскладка;  nest sync status [--short] [--no-fetch]
   nest rules [--profile П]                правила агентов: общие (все профили) или профиля — в $EDITOR,
