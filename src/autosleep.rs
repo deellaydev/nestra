@@ -20,9 +20,19 @@ fn conf_file() -> std::path::PathBuf {
     crate::rules::conf_dir().join("config")
 }
 
-fn get(key: &str) -> Option<String> {
+pub fn get(key: &str) -> Option<String> {
     fs::read_to_string(conf_file()).ok()?.lines()
         .find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == key).map(|(_, v)| v.trim().to_string()))
+}
+
+/// Записать ключ в ~/.config/nest/config (пусто — убрать строку).
+pub fn set(key: &str, val: &str) -> Result<(), String> {
+    let f = conf_file();
+    let mut lines: Vec<String> = fs::read_to_string(&f).unwrap_or_default().lines()
+        .filter(|l| l.split_once('=').map(|(k, _)| k.trim()) != Some(key)).map(str::to_string).collect();
+    if !val.is_empty() { lines.push(format!("{key} = {val}")); }
+    let _ = fs::create_dir_all(f.parent().unwrap());
+    fs::write(&f, lines.join("\n") + "\n").map_err(|e| e.to_string())
 }
 
 /// «30m», «1h», «90s», «45» (минуты), «0»/«off» → секунды.
@@ -58,16 +68,21 @@ pub fn config_cli(args: &[&str]) -> i32 {
         [] | ["sleep-after"] => { println!("sleep-after = {}", human(after())); 0 }
         ["sleep-after", v] => {
             let Some(s) = parse(v) else { eprintln!("nest: sleep-after — 30m, 1h, 90s, 0 (выкл)"); return 2 };
-            let f = conf_file();
-            let mut lines: Vec<String> = fs::read_to_string(&f).unwrap_or_default().lines()
-                .filter(|l| l.split_once('=').map(|(k, _)| k.trim()) != Some("sleep-after")).map(str::to_string).collect();
-            lines.push(format!("sleep-after = {}", human(s).replace("выключено", "0")));
-            let _ = fs::create_dir_all(f.parent().unwrap());
-            if let Err(e) = fs::write(&f, lines.join("\n") + "\n") { eprintln!("nest: {e}"); return 1; }
+            if let Err(e) = set("sleep-after", &human(s).replace("выключено", "0")) { eprintln!("nest: {e}"); return 1; }
             println!("sleep-after = {}", human(s));
             0
         }
-        _ => { eprintln!("nest config [sleep-after <30m|1h|0>]"); 2 }
+        // телефон (mobile.rs): чей логин Tailscale пускать и имя машины в tailnet; auto — из tailscale status
+        [k @ ("mobile-login" | "mobile-host")] => { println!("{k} = {}", get(k).unwrap_or_else(|| "auto".into())); 0 }
+        [k @ ("mobile-login" | "mobile-host"), v] => {
+            if v.is_empty() || v.contains(|c: char| c.is_whitespace() || c.is_control() || c == '=') {
+                eprintln!("nest: {k} — одно слово (или auto)"); return 2;
+            }
+            if let Err(e) = set(k, if *v == "auto" { "" } else { v }) { eprintln!("nest: {e}"); return 1; }
+            println!("{k} = {v}");
+            0
+        }
+        _ => { eprintln!("nest config [sleep-after <30m|1h|0>] · [mobile-login|mobile-host <значение|auto>]"); 2 }
     }
 }
 

@@ -137,7 +137,7 @@ fn mtime(p: &Path) -> String {
 }
 
 /// Записать атомарно: временный файл рядом (600, только новый — подложенную ссылку не открываем) и rename.
-fn write_atomic(p: &Path, data: &[u8]) -> Result<(), String> {
+pub(crate) fn write_atomic(p: &Path, data: &[u8]) -> Result<(), String> {
     let tmp = p.with_file_name(format!(".{}.tmp-{}-{}", p.file_name().and_then(|s| s.to_str()).unwrap_or("x"),
                                        std::process::id(), random_hex().unwrap_or_default().get(..8).unwrap_or("0")));
     let r = (|| {
@@ -251,7 +251,7 @@ extern "C" {
 }
 
 /// 32 случайных байта hex.
-fn random_hex() -> Result<String, String> {
+pub(crate) fn random_hex() -> Result<String, String> {
     let mut b = [0u8; 32];
     fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).map_err(|e| e.to_string())?;
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
@@ -323,14 +323,14 @@ fn peer_uid(s: &TcpStream) -> Option<u32> {
     })
 }
 
-fn enc(s: &str) -> String {
+pub(crate) fn enc(s: &str) -> String {
     s.bytes().map(|b| match b {
         b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
         _ => format!("%{b:02X}"),
     }).collect()
 }
 
-fn dec(s: &str) -> String {
+pub(crate) fn dec(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -512,22 +512,45 @@ fn remember_sent(pl: &Place, name: &str, snap: &Snap) {
 }
 
 /// Отправить агенту (спит — поднять, дождаться и отправить; в отдельном процессе — сервер не ждёт).
-fn send_to(prof: &str, ws: &str, text: &str) -> Result<String, String> {
+pub(crate) fn send_to(prof: &str, ws: &str, text: &str) -> Result<String, String> {
     let w = reg::load(ws).ok_or(format!("нет пространства «{ws}»"))?;
     if w.profile_name() != prof { return Err(format!("«{ws}» — не из профиля {prof}")); }
-    let exe = crate::util::nest_bin();
     let running = tmux::exists(ws);
-    // под systemd (nest-boards.service) — в своём scope: сервер выходит по простою, и systemd убил бы
-    // вместе с ним и доставку, и tmux-сервер, если пробуждение агента его запустит
+    if running && waiting(ws) { return Ok(hold(ws, text)); }
+    // агент вышел, в окне осталась оболочка: текст стал бы командой — не печатаем
+    if running && !has_agent(ws) { return Err(format!("в окне «{ws}» нет агента (оболочка) — не отправляю")); }
+    spawn_nest(&["board", "deliver", ws, text])?;
+    Ok(if running { format!("отправлено «{ws}»") } else { format!("«{ws}» спал — поднимаю и отправлю") })
+}
+
+/// `nest <args>` в фоне. Под systemd (сервер досок/телефона) — в своём scope: сервер выходит по простою, и
+/// systemd убил бы вместе с ним и доставку, и tmux-сервер, если пробуждение агента его запустит.
+pub(crate) fn spawn_nest(args: &[&str]) -> Result<(), String> {
     let mut cmd = std::process::Command::new("setsid");
     cmd.arg("-f");
     if std::env::var_os("INVOCATION_ID").is_some() {
         cmd.args(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--"]);
     }
-    cmd.arg(exe).args(["board", "deliver", ws, text])
+    cmd.arg(crate::util::nest_bin()).args(args)
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
-        .status().map_err(|e| e.to_string())?;
-    Ok(if running { format!("отправлено «{ws}»") } else { format!("«{ws}» спал — поднимаю и отправлю") })
+        .status().map(|_| ()).map_err(|e| e.to_string())
+}
+
+fn has_agent(ws: &str) -> bool {
+    state::all().iter().any(|a| a.ws.as_deref() == Some(ws))
+}
+
+/// Агент ждёт ответа на разрешение или вопрос: напечатанный текст с Enter выбрал бы вариант в окне запроса
+/// (Enter = «да»). Такое не печатаем — отвечать на запрос можно только в его окне.
+fn waiting(ws: &str) -> bool {
+    state::all().iter().any(|a| a.ws.as_deref() == Some(ws) && a.state == state::St::Waiting)
+}
+
+/// Отложить сообщение агенту, который ждёт ответа: получит, когда освободится (watch::flush) или вместе со
+/// следующим сообщением владельца в окне (хук UserPromptSubmit).
+fn hold(ws: &str, text: &str) -> String {
+    crate::watch::keep(ws, &util::safe_text(text, false));
+    format!("«{ws}» ждёт ответа на запрос — сообщение получит, когда освободится (сам запрос — только в его окне)")
 }
 
 fn deliver(ws: &str, text: &str) -> i32 {
@@ -539,11 +562,16 @@ fn deliver(ws: &str, text: &str) -> i32 {
         // ждём, пока агент поднимется (хук SessionStart пишет файл состояния), потом ещё чуть-чуть
         let t = Instant::now();
         while t.elapsed() < Duration::from_secs(90)
-            && !state::all().iter().any(|a| a.ws.as_deref() == Some(ws)) {
+            && !has_agent(ws) {
             std::thread::sleep(Duration::from_secs(1));
         }
         std::thread::sleep(Duration::from_secs(2));
     }
+    if !has_agent(ws) {
+        util::fire("notify-send", &["-a", "nest", "Сообщение не отправлено", &format!("«{ws}»: агент не поднялся")]);
+        return 1;
+    }
+    if waiting(ws) { hold(ws, text); return 0; }
     let exe = crate::util::nest_bin();
     match std::process::Command::new(exe).args(["send", ws, text]).status() {
         Ok(s) if s.success() => 0,
@@ -553,26 +581,26 @@ fn deliver(ws: &str, text: &str) -> i32 {
 
 // ---------- HTTP ----------
 
-struct Req {
-    method: String,
-    path: String,
-    query: HashMap<String, String>,
-    headers: HashMap<String, String>,
-    body: Vec<u8>,
+pub(crate) struct Req {
+    pub method: String,
+    pub path: String,
+    pub query: HashMap<String, String>,
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
 }
 
 impl Req {
-    fn q(&self, k: &str) -> &str { self.query.get(k).map(String::as_str).unwrap_or("") }
-    fn h(&self, k: &str) -> &str { self.headers.get(k).map(String::as_str).unwrap_or("") }
+    pub fn q(&self, k: &str) -> &str { self.query.get(k).map(String::as_str).unwrap_or("") }
+    pub fn h(&self, k: &str) -> &str { self.headers.get(k).map(String::as_str).unwrap_or("") }
 }
 
-struct Resp { code: u16, ctype: &'static str, headers: Vec<(String, String)>, body: Vec<u8> }
+pub(crate) struct Resp { pub code: u16, pub ctype: &'static str, pub headers: Vec<(String, String)>, pub body: Vec<u8> }
 
-fn resp(code: u16, ctype: &'static str, body: impl Into<Vec<u8>>) -> Resp {
+pub(crate) fn resp(code: u16, ctype: &'static str, body: impl Into<Vec<u8>>) -> Resp {
     Resp { code, ctype, headers: vec![], body: body.into() }
 }
-fn jresp(code: u16, v: Value) -> Resp { resp(code, "application/json; charset=utf-8", v.to_string()) }
-fn err(code: u16, msg: impl AsRef<str>) -> Resp { jresp(code, json!({ "error": msg.as_ref() })) }
+pub(crate) fn jresp(code: u16, v: Value) -> Resp { resp(code, "application/json; charset=utf-8", v.to_string()) }
+pub(crate) fn err(code: u16, msg: impl AsRef<str>) -> Resp { jresp(code, json!({ "error": msg.as_ref() })) }
 
 fn reason(code: u16) -> &'static str {
     match code {
@@ -585,7 +613,7 @@ const CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; sty
 img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' data: blob:; worker-src 'self' blob:; \
 manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-fn read_req(s: &mut TcpStream) -> Result<Req, u16> {
+pub(crate) fn read_req(s: &mut impl Read) -> Result<Req, u16> {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 8192];
     let head_end = loop {
@@ -620,9 +648,9 @@ fn read_req(s: &mut TcpStream) -> Result<Req, u16> {
     Ok(Req { method, path: dec(path), query, headers, body })
 }
 
-fn write_resp(s: &mut TcpStream, r: Resp, api: bool) {
+pub(crate) fn write_resp(s: &mut impl Write, r: Resp, api: bool, csp: &str) {
     let mut h = format!("HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\
-        Content-Security-Policy: {CSP}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
+        Content-Security-Policy: {csp}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
         Cross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Frame-Options: DENY\r\n\
         Cache-Control: {}\r\n",
         r.code, reason(r.code), r.ctype, r.body.len(), if api { "no-store" } else { "no-cache" });
@@ -633,7 +661,7 @@ fn write_resp(s: &mut TcpStream, r: Resp, api: bool) {
     let _ = s.flush();
 }
 
-fn ct_eq(a: &str, b: &str) -> bool {
+pub(crate) fn ct_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -650,7 +678,7 @@ fn web_dir() -> PathBuf {
     PathBuf::from("/usr/share/delyos/boards")
 }
 
-fn ctype(p: &Path) -> &'static str {
+pub(crate) fn ctype(p: &Path) -> &'static str {
     match p.extension().and_then(|e| e.to_str()).unwrap_or("") {
         "html" => "text/html; charset=utf-8",
         "js" | "mjs" => "text/javascript; charset=utf-8",
@@ -663,22 +691,23 @@ fn ctype(p: &Path) -> &'static str {
         "svg" => "image/svg+xml",
         "ico" => "image/x-icon",
         "wasm" => "application/wasm",
+        "webmanifest" => "application/manifest+json",
         _ => "application/octet-stream",
     }
 }
 
-fn static_file(rel: &str) -> Resp {
+pub(crate) fn static_file(base: &Path, rel: &str) -> Resp {
     let rel = if rel.is_empty() || rel.ends_with('/') { format!("{rel}index.html") } else { rel.to_string() };
     let ok = rel.split('/').all(|c| !c.is_empty() && !c.starts_with('.')
         && c.chars().all(|ch| ch.is_ascii_alphanumeric() || "._-+@".contains(ch)));
     if !ok { return err(404, "нет такого файла"); }
-    let p = web_dir().join(&rel);
+    let p = base.join(&rel);
     match fs::symlink_metadata(&p) {
         Ok(m) if m.is_file() => match fs::read(&p) {
             Ok(b) => resp(200, ctype(&p), b),
             Err(_) => err(404, "нет такого файла"),
         },
-        _ => err(404, if rel == "index.html" { "страница досок не собрана (sudo install.sh — секция досок)" } else { "нет такого файла" }),
+        _ => err(404, if rel == "index.html" { "страница не установлена (sudo delyos-install)" } else { "нет такого файла" }),
     }
 }
 
@@ -719,7 +748,7 @@ fn handle(r: &Req, host_ok: &[String]) -> (Resp, bool) {
 
     if let Some(rel) = r.path.strip_prefix("/board/") {
         if r.method != "GET" { return (err(405, "только GET"), false); }
-        return (static_file(rel), false);
+        return (static_file(&web_dir(), rel), false);
     }
     if r.path == "/board" || r.path == "/" {
         let mut x = resp(302, "text/plain; charset=utf-8", "");
@@ -875,10 +904,10 @@ fn serve(idle: u64) -> i32 {
             let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
             let _ = s.set_write_timeout(Some(Duration::from_secs(30)));
             if peer_uid(&s) != Some(unsafe { getuid() }) {
-                write_resp(&mut s, err(403, "только владелец"), true);
+                write_resp(&mut s, err(403, "только владелец"), true, CSP);
             } else { match read_req(&mut s) {
-                Ok(r) => { let (x, api) = handle(&r, &hosts); write_resp(&mut s, x, api); }
-                Err(code) => write_resp(&mut s, err(code, "плохой запрос"), true),
+                Ok(r) => { let (x, api) = handle(&r, &hosts); write_resp(&mut s, x, api, CSP); }
+                Err(code) => write_resp(&mut s, err(code, "плохой запрос"), true, CSP),
             } }
             last2.store(start.elapsed().as_secs(), Ordering::Relaxed);
             act.fetch_sub(1, Ordering::Relaxed);

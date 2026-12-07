@@ -309,6 +309,7 @@ pub fn run(kind_arg: &str, account: &str) {
             if let Some(what) = crate::watch::describe(ws, a.state, &a.msg) {
                 crate::watch::report(ws, &what);
             }
+            crate::mobile::on_state(ws, a.state); // телефон: «ждёт тебя» / «готово» (без текста)
         }
     }
     // агент свободен — отдать ему то, что накопилось (от воркеров, nest send), пока окно было открыто
@@ -327,7 +328,7 @@ fn project_dir(transcript: &str, start: &str) -> Option<String> {
 }
 
 /// Коротко, что именно просит инструмент: команда, файл…
-fn describe(input: &Value) -> String {
+pub(crate) fn describe(input: &Value) -> String {
     for k in ["command", "file_path", "path", "url", "pattern"] {
         if let Some(x) = input.get(k).and_then(Value::as_str) {
             return format!(": {}", clip(x, 120));
@@ -344,7 +345,7 @@ pub fn bar_refresh() {
 }
 
 /// Промпт — служебная вставка Claude Code, а не текст владельца.
-fn is_service(prompt: &str) -> bool {
+pub(crate) fn is_service(prompt: &str) -> bool {
     const TAGS: [&str; 6] = ["task-notification", "system-reminder", "local-command-stdout",
         "local-command-caveat", "command-name", "bash-stdout"];
     prompt.trim_start().strip_prefix('<').is_some_and(|r| TAGS.iter().any(|t| r.starts_with(t)))

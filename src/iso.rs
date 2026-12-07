@@ -593,7 +593,7 @@ pub type Checked = (Vec<String>, Vec<(String, String)>, String);
 // ---------- служба ----------
 
 /// uid и pid собеседника (SO_PEERCRED).
-fn peer(s: &UnixStream) -> Option<(u32, u32)> {
+pub(crate) fn peer(s: &UnixStream) -> Option<(u32, u32)> {
     use std::os::fd::AsRawFd;
     #[repr(C)]
     struct Ucred { pid: i32, uid: u32, gid: u32 }

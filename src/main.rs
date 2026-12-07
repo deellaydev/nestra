@@ -30,6 +30,7 @@ mod limits;
 mod mcp;
 mod mcpsync;
 mod migrate;
+mod mobile;
 mod nav;
 mod gitinfo;
 mod history;
@@ -65,7 +66,8 @@ const HOOK_EVENTS: [&str; 8] =
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // пользователь агентов ag-<профиль>: всё — через службу nest владельца (iso.rs)
-    if let Some(p) = iso::client_profile() {
+    // сборка --features sandbox (тесты под ag-*) — без клиентского режима
+    if let Some(p) = iso::client_profile().filter(|_| !cfg!(feature = "sandbox")) {
         std::process::exit(iso::client(&p, &args));
     }
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -113,6 +115,7 @@ fn main() {
         ["autosleep", rest @ ..] => autosleep::cli(rest),
         ["config", rest @ ..] => autosleep::config_cli(rest),
         ["board", rest @ ..] | ["boards", rest @ ..] => boards::cli(rest),
+        ["mobile", rest @ ..] => mobile::cli(rest),
         ["plugins", rest @ ..] => skills::plugins_cli(rest),
         ["side", rest @ ..] => side::cli(rest),
         // Ctrl+V в панели агента (привязка tmux.conf): картинка из буфера владельца — путём к файлу, иначе обычный Ctrl+V
