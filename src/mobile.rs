@@ -194,7 +194,7 @@ fn pair_check(code: &str, name: &str, login: &str) -> Result<Value, String> {
 
 // ---------- агенты и чат ----------
 
-fn agents() -> Vec<Value> {
+pub(crate) fn agents() -> Vec<Value> {
     let st = state::all();
     let live: Vec<String> = tmux::sessions().into_iter().map(|s| s.name).collect();
     reg::all().iter().map(|w| {
@@ -270,19 +270,24 @@ fn parse_chat(buf: &[u8]) -> Vec<Value> {
 }
 
 fn chat(ws: &str, seen: &str) -> Resp {
-    let Some(w) = reg::load(ws) else { return err(404, format!("нет пространства «{ws}»")) };
+    match chat_value(ws, seen) { Some(v) => jresp(200, v), None => err(404, format!("нет пространства «{ws}»")) }
+}
+
+/// Хвост чата (и для `nest api chat`): {messages, m} | {same, m} | {messages: [], note}; None — нет пространства.
+pub(crate) fn chat_value(ws: &str, seen: &str) -> Option<Value> {
+    let w = reg::load(ws)?;
     let Some(p) = transcript(&w) else {
-        return jresp(200, json!({ "messages": [], "note": "чат показываю только у Claude", "m": "" }));
+        return Some(json!({ "messages": [], "note": "чат показываю только у Claude", "m": "" }));
     };
     // mtime — только stat; не менялся (и не «только что») — не читаем файл заново
     let m = crate::chain::mtime(&p).map(|x| x.to_string()).unwrap_or_default();
     if !m.is_empty() && m == seen && util::now().saturating_sub(m.parse().unwrap_or(0)) > 3 {
-        return jresp(200, json!({ "same": true, "m": m }));
+        return Some(json!({ "same": true, "m": m }));
     }
-    match crate::iso::read_tail(&p, CHAT_TAIL) {
-        Ok(b) => jresp(200, json!({ "messages": parse_chat(&b), "m": m })),
-        Err(_) => jresp(200, json!({ "messages": [], "note": "разговора ещё нет", "m": "" })),
-    }
+    Some(match crate::iso::read_tail(&p, CHAT_TAIL) {
+        Ok(b) => json!({ "messages": parse_chat(&b), "m": m }),
+        Err(_) => json!({ "messages": [], "note": "разговора ещё нет", "m": "" }),
+    })
 }
 
 // ---------- push ----------

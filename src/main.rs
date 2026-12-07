@@ -13,9 +13,11 @@
 //   nest board [бот/]имя         — доски профиля и ботов: Excalidraw в окне Chrome (boards.rs)
 //   nest sync [status|setup|clone] — профиль между машинами через приватный git (sync.rs)
 //   nest host add|rm|list        — другие машины (Tailscale): их агенты видны здесь как имя@машина (remote.rs)
+//   nest api …                   — JSON для приложения на телефоне (api.rs, по SSH)
 //   nest bar                     — строка для polybar
 mod accinfo;
 mod agents;
+mod api;
 mod atlas;
 mod autosleep;
 mod boards;
@@ -116,6 +118,7 @@ fn main() {
         ["config", rest @ ..] => autosleep::config_cli(rest),
         ["board", rest @ ..] | ["boards", rest @ ..] => boards::cli(rest),
         ["mobile", rest @ ..] => mobile::cli(rest),
+        ["api", rest @ ..] => api::cli(rest),
         ["plugins", rest @ ..] => skills::plugins_cli(rest),
         ["side", rest @ ..] => side::cli(rest),
         // Ctrl+V в панели агента (привязка tmux.conf): картинка из буфера владельца — путём к файлу, иначе обычный Ctrl+V

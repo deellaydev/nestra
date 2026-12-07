@@ -536,13 +536,13 @@ pub(crate) fn spawn_nest(args: &[&str]) -> Result<(), String> {
         .status().map(|_| ()).map_err(|e| e.to_string())
 }
 
-fn has_agent(ws: &str) -> bool {
+pub(crate) fn has_agent(ws: &str) -> bool {
     state::all().iter().any(|a| a.ws.as_deref() == Some(ws))
 }
 
 /// Агент ждёт ответа на разрешение или вопрос: напечатанный текст с Enter выбрал бы вариант в окне запроса
 /// (Enter = «да»). Такое не печатаем — отвечать на запрос можно только в его окне.
-fn waiting(ws: &str) -> bool {
+pub(crate) fn waiting(ws: &str) -> bool {
     state::all().iter().any(|a| a.ws.as_deref() == Some(ws) && a.state == state::St::Waiting)
 }
 
