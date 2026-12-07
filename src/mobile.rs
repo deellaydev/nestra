@@ -431,13 +431,14 @@ fn handle(r: &Req, peer_ok: bool, login: &str, host: &str) -> (Resp, bool) {
     }
     // ставит tailscaled (tailscale serve) для пользователя tailnet; у Funnel (интернет) его нет
     if r.h("tailscale-user-login") != login { return (err(403, "только владелец tailnet"), true); }
-    let site = r.h("sec-fetch-site");
-    if !site.is_empty() && site != "same-origin" && site != "none" { return (err(403, "чужой сайт"), true); }
     let Some(api) = r.path.strip_prefix("/api/") else {
         if r.method != "GET" { return (err(405, "только GET"), true); }
-        // страница без секретов: её видит и ещё не привязанный телефон (там — форма кода)
+        // страница без секретов: её видит и ещё не привязанный телефон (там — форма кода). Sec-Fetch-Site здесь
+        // не проверяем: адрес из QR (Google Lens) Chrome открывает как переход с чужого сайта — cross-site
         return (crate::boards::static_file(&web_dir(), r.path.trim_start_matches('/')), false);
     };
+    let site = r.h("sec-fetch-site");
+    if !site.is_empty() && site != "same-origin" && site != "none" { return (err(403, "чужой сайт"), true); }
     if r.h("x-nest") != "1" { return (err(403, "нужен заголовок X-Nest"), true); }
     let post = r.method == "POST";
     if post && r.h("origin") != format!("https://{host}") { return (err(403, "чужой Origin"), true); }
