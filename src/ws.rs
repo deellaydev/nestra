@@ -21,12 +21,12 @@ fn git(dir: &str, args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// Отдельная копия репозитория для задачи: <repo>.wt/<имя> на ветке nest/<имя>.
-fn worktree(dir: &str, name: &str) -> Result<String, String> {
+/// Отдельная копия репозитория для задачи: <repo>.wt/<имя> на ветке nest/<имя>. Возвращает (основное дерево, копия).
+fn worktree(dir: &str, name: &str) -> Result<(String, String), String> {
     let root = git(dir, &["rev-parse", "--show-toplevel"]).map_err(|_| format!("{dir} — не git-репозиторий"))?;
     let path = format!("{root}.wt/{name}");
     if std::path::Path::new(&path).exists() {
-        return Ok(path); // уже есть — продолжаем в нём
+        return Ok((root, path)); // уже есть — продолжаем в нём
     }
     let branch = format!("nest/{name}");
     let has_branch = git(&root, &["rev-parse", "--verify", "--quiet", &branch]).is_ok();
@@ -35,7 +35,104 @@ fn worktree(dir: &str, name: &str) -> Result<String, String> {
     } else {
         git(&root, &["worktree", "add", "-b", &branch, &path])?;
     }
-    Ok(path)
+    Ok((root, path))
+}
+
+/// Строка `.worktreeinclude` → путь внутри репозитория (без «./» и «/» в конце) или причина отказа.
+fn rel_path(s: &str) -> Result<String, &'static str> {
+    let p = s.trim().trim_start_matches("./").trim_end_matches('/');
+    if s.trim().starts_with('/') || p.starts_with('~') { return Err("абсолютный путь"); }
+    if p.starts_with(':') { return Err("магия pathspec «:» не поддерживается"); }
+    if p.split('/').any(|c| c == "..") { return Err("выход за репозиторий"); }
+    if p.split('/').any(|c| c == ".git") { return Err("внутренности .git"); }
+    if p.is_empty() || p == "." { return Err("весь репозиторий"); }
+    Ok(p.to_string())
+}
+
+/// Разбор `.worktreeinclude`: (что копировать — пути/глобы, на что ссылаться — папки, отказы «строка — причина»).
+/// Строки: `# комментарий`, путь или глоб (копия gitignored-файлов), `link: папка` (симлинк на основное дерево).
+fn parse_include(text: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let (mut copy, mut link, mut bad) = (vec![], vec![], vec![]);
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let (is_link, p) = match line.strip_prefix("link:") { Some(r) => (true, r), None => (false, line) };
+        match rel_path(p) {
+            Ok(p) if is_link && p.contains(['*', '?', '[']) => bad.push(format!("{line} (у link: — без глобов)")),
+            Ok(p) if is_link => link.push(p),
+            Ok(p) => copy.push(p),
+            Err(why) => bad.push(format!("{line} ({why})")),
+        }
+    }
+    (copy, link, bad)
+}
+
+/// Копия/ссылки по `.worktreeinclude` (stdin — строки «c<TAB>путь» / «l<TAB>путь»). От владельца файлов (iso::sh).
+/// Ссылки — отказ: и сам файл-ссылка, и путь, уходящий через ссылку-папку за пределы репозитория (realpath).
+/// Уже есть в копии (worktree продолжаем) — не трогаем. cp -p — права те же (секреты остаются 600).
+const INCLUDE_SH: &str = r#"src=$(realpath -e -- "$1") && dst=$(realpath -e -- "$2") || exit 1
+while IFS= read -r line; do
+  k=${line%%	*}; f=${line#*	}
+  [ -e "$src/$f" ] || [ -L "$src/$f" ] || continue
+  if [ -L "$src/$f" ]; then echo "! $f (ссылка)"; continue; fi
+  case $(realpath -e -- "$src/$f") in "$src"/*) ;; *) echo "! $f (выход за репозиторий)"; continue;; esac
+  [ -e "$dst/$f" ] || [ -L "$dst/$f" ] && continue
+  d=$(dirname -- "$dst/$f"); mkdir -p -- "$d" || continue
+  case $(realpath -e -- "$d")/ in "$dst"/*) ;; *) echo "! $f (выход за копию)"; continue;; esac
+  case $k in
+    c) if [ -f "$src/$f" ]; then cp -p -- "$src/$f" "$dst/$f" && echo "c $f"; else echo "! $f (не файл)"; fi ;;
+    l) if [ -d "$src/$f" ]; then ln -s -- "$src/$f" "$dst/$f" && echo "l $f"; else echo "! $f (не папка)"; fi ;;
+  esac
+done
+"#;
+
+/// `.worktreeinclude` основного дерева root → в копию wt: gitignored-файлы — копией, `link:` — симлинком.
+/// Возвращает строку для вывода `nest new` («скопировано: …; ссылки: …; отказ: …»); нет файла — пусто.
+fn include(root: &str, wt: &str) -> String {
+    use std::path::Path;
+    let text = match crate::iso::sh(Path::new(root), "cat -- \"$1\"", &[&Path::new(root).join(".worktreeinclude")], None) {
+        Ok(t) => String::from_utf8_lossy(&t).into_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return String::new(),
+        Err(e) => return format!(".worktreeinclude: {e}"),
+    };
+    let (copy, link, mut bad) = parse_include(&text);
+    // только реально gitignored и существующие (неотслеживаемые) — git сам разворачивает глобы и папки
+    let mut files: Vec<String> = vec![];
+    if !copy.is_empty() {
+        let mut args = vec!["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--"];
+        args.extend(copy.iter().map(String::as_str));
+        match git(root, &args) {
+            Ok(out) => files = out.split('\0').filter(|f| !f.is_empty() && !f.contains('\n')).map(String::from).collect(),
+            Err(e) => bad.push(format!("git ls-files: {e}")),
+        }
+    }
+    let mut input = String::new();
+    for (k, list) in [("c", &files), ("l", &link)] {
+        for f in list.iter() { input += &format!("{k}\t{f}\n"); }
+    }
+    let (mut copied, mut linked) = (vec![], vec![]);
+    if !input.is_empty() {
+        match crate::iso::sh(Path::new(root), INCLUDE_SH, &[Path::new(root), Path::new(wt)], Some(input.as_bytes())) {
+            Ok(out) => for l in String::from_utf8_lossy(&out).lines() {
+                match l.split_once(' ') {
+                    Some(("c", f)) => copied.push(f.to_string()),
+                    Some(("l", f)) => linked.push(f.to_string()),
+                    Some(("!", r)) => bad.push(r.to_string()),
+                    _ => {}
+                }
+            },
+            Err(e) => bad.push(e.to_string()),
+        }
+    }
+    // ссылка в копии должна быть игнорируемой: шаблон «node_modules/» ловит только папку, симлинк — нет,
+    // и воркер закоммитил бы его — такую ссылку убираем
+    linked.retain(|f| {
+        if git(wt, &["check-ignore", "-q", "--", f]).is_ok() { return true; }
+        let _ = crate::iso::sh(Path::new(wt), "rm -f -- \"$1\"", &[&Path::new(wt).join(f)], None);
+        bad.push(format!("{f} (ссылка не в .gitignore — пиши «{f}» без «/» в конце)"));
+        false
+    });
+    let list = |v: &[String]| if v.len() > 10 { format!("{}, … (всего {})", v[..10].join(", "), v.len()) } else { v.join(", ") };
+    [("скопировано", &copied), ("ссылки", &linked), ("отказ", &bad)].iter()
+        .filter(|(_, v)| !v.is_empty()).map(|(t, v)| format!("{t}: {}", list(v))).collect::<Vec<_>>().join("; ")
 }
 
 use crate::agents::{sh_quote, Kind};
@@ -46,7 +143,8 @@ use crate::agents::{sh_quote, Kind};
 /// profile — чьё пространство; account — аккаунт агента (пусто — подходящий из профиля);
 /// dir пусто — папка проектов профиля. parent — бот-хозяин (пусто — ничей).
 /// model — модель агента (пусто — по умолчанию у агента); запоминается в реестре для wake.
-pub fn create(name: &str, dir: &str, use_worktree: bool, prompt: &str, kind: &Kind, profile: &str, account: &str, parent: &str, model: &str) -> Result<String, String> {
+/// Возвращает (папка, что сделано по .worktreeinclude — пусто, если ничего).
+pub fn create(name: &str, dir: &str, use_worktree: bool, prompt: &str, kind: &Kind, profile: &str, account: &str, parent: &str, model: &str) -> Result<(String, String), String> {
     if !crate::profile::exists(profile) {
         return Err(format!("нет профиля «{profile}»"));
     }
@@ -65,7 +163,7 @@ pub fn create(name: &str, dir: &str, use_worktree: bool, prompt: &str, kind: &Ki
     if !std::path::Path::new(&dir).is_dir() {
         return Err(format!("нет папки {dir}"));
     }
-    let dir = if use_worktree { worktree(&dir, name)? } else { dir };
+    let (dir, inc) = if use_worktree { let (root, wt) = worktree(&dir, name)?; let inc = include(&root, &wt); (wt, inc) } else { (dir, String::new()) };
     if let Kind::Cmd(c) = kind {
         if c.trim().is_empty() {
             return Err("своя команда: впиши её в поле «команда»".into());
@@ -89,7 +187,7 @@ pub fn create(name: &str, dir: &str, use_worktree: bool, prompt: &str, kind: &Ki
                     task, touched: now(), title: String::new(), bot: false, profile: profile.into(),
                     account: acc.map(|a| a.name).unwrap_or_default(), parent: parent.into(), asked: now(), side_off: false });
     if !model.is_empty() { reg::set_text(name, "model", model); }
-    Ok(dir)
+    Ok((dir, inc))
 }
 
 /// Своя команда у изолированного профиля: сырая строка в панели агента мимо ccs/cxs (без лимита памяти и scope).
@@ -398,4 +496,70 @@ pub fn spawn_pending(name: &str) {
     }
     let _ = cmd.arg(exe).args(["account", "pending", name])
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn include_parse() {
+        let (c, l, b) = parse_include("# свои\n.env\n./config/local.json\nsecret/\n\nlink: node_modules/\nlink: web/*\n\
+            ../x\n/etc/passwd\n~/.ssh\nconf/../../y\n:(top)z\n.git/config\n.\nlink: ../up\n");
+        assert_eq!(c, [".env", "config/local.json", "secret"]);
+        assert_eq!(l, ["node_modules"]);
+        assert_eq!(b.len(), 9, "{b:?}");
+        assert!(b[0].contains("без глобов") && b[1].contains("выход за репозиторий") && b[2].contains("абсолютный"), "{b:?}");
+        assert!(b.iter().any(|x| x.starts_with("link: ../up (выход")));
+    }
+
+    #[test]
+    fn include_copy() {
+        let t = std::env::temp_dir().join(format!("nest-wtinc-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let (root, wt) = (t.join("r"), t.join("r.wt/w"));
+        std::fs::create_dir_all(root.join("node_modules/x")).unwrap();
+        std::fs::create_dir_all(root.join("secret/deep")).unwrap();
+        std::fs::create_dir_all(root.join("venv")).unwrap();
+        std::fs::create_dir_all(t.join("outside")).unwrap();
+        let w = |p: &str, s: &str| std::fs::write(root.join(p), s).unwrap();
+        w(".gitignore", ".env\nsecret/\nnode_modules\nvenv/\nout\nlink-env\n");
+        w("tracked.txt", "t");
+        w(".env", "KEY=1");
+        std::fs::set_permissions(root.join(".env"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        w("secret/deep/a.json", "{}");
+        w("notes.txt", "не в .gitignore");
+        std::fs::write(t.join("outside/f"), "чужое").unwrap();
+        std::os::unix::fs::symlink(t.join("outside"), root.join("out")).unwrap();
+        std::os::unix::fs::symlink(root.join(".env"), root.join("link-env")).unwrap();
+        w(".worktreeinclude", ".env\ntracked.txt\nnotes.txt\nsecret\nout\nlink-env\n../x\nlink: node_modules\nlink: venv\n\
+            link: nothing\nlink: out\n");
+        let r = root.to_str().unwrap();
+        for a in [&["init", "-q"][..], &["add", ".gitignore", "tracked.txt"], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x"],
+                  &["worktree", "add", "-q", "-b", "nest/w", wt.to_str().unwrap()]] {
+            git(r, a).unwrap();
+        }
+        let out = include(r, wt.to_str().unwrap());
+        // gitignored — копией, права сохранены
+        assert_eq!(std::fs::read_to_string(wt.join(".env")).unwrap(), "KEY=1");
+        assert_eq!(std::fs::metadata(wt.join(".env")).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(wt.join("secret/deep/a.json").is_file());
+        // не gitignored — не копируется
+        assert!(!wt.join("notes.txt").exists());
+        // ссылки наружу и файлы-ссылки — отказ
+        assert!(!wt.join("out").exists() && !wt.join("link-env").exists());
+        // link: — симлинк на основное дерево; «venv/» в .gitignore симлинк не ловит — убран
+        assert_eq!(std::fs::read_link(wt.join("node_modules")).unwrap(), std::fs::canonicalize(root.join("node_modules")).unwrap());
+        assert!(std::fs::symlink_metadata(wt.join("venv")).is_err());
+        assert!(out.starts_with("скопировано: .env, secret/deep/a.json; ссылки: node_modules; отказ: "), "{out}");
+        assert!(out.contains("../x (выход за репозиторий)") && out.contains("link-env (ссылка)") && out.contains("venv (ссылка не в .gitignore"), "{out}");
+        // повторно (worktree продолжаем) — ничего не затирается; нет файла — пусто
+        std::fs::write(wt.join(".env"), "свой").unwrap();
+        include(r, wt.to_str().unwrap());
+        assert_eq!(std::fs::read_to_string(wt.join(".env")).unwrap(), "свой");
+        std::fs::remove_file(root.join(".worktreeinclude")).unwrap();
+        assert_eq!(include(r, wt.to_str().unwrap()), "");
+        let _ = std::fs::remove_dir_all(&t);
+    }
 }

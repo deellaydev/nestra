@@ -1122,8 +1122,9 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                     let first = if kind.has_hooks() { prompt.as_str() } else { "" };
                     let acc = accs.get(*account).cloned().unwrap_or_default();
                     match ws::create(name.trim(), dir, *wt, first, &kind, &pname, &acc, "", "") {
-                        Ok(path) => {
-                            app.status = format!("«{}» создано в {path} — Enter, чтобы открыть", name.trim());
+                        Ok((path, inc)) => {
+                            let inc = if inc.is_empty() { inc } else { format!(" ({inc})") };
+                            app.status = format!("«{}» создано в {path}{inc} — Enter, чтобы открыть", name.trim());
                             let n = name.trim().to_string();
                             app.mode = Mode::List;
                             app.refresh();

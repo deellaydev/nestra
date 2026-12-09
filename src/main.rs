@@ -562,7 +562,10 @@ fn new(name: &str, rest: &[&str]) -> i32 {
     // и бот узнаёт о смене его статуса (watch.rs)
     let parent = std::env::var("NEST_WS").ok().filter(|w| reg::load(w).map(|r| r.bot).unwrap_or(false)).unwrap_or_default();
     match ws::create(name, &o.dir, o.wt, &o.prompt, &agents::Kind::parse(&o.agent), &o.profile, &o.account, &parent, &o.model) {
-        Ok(path) => { println!("«{name}» создано: {path}\nоткрыть: nest open {name}"); 0 }
+        Ok((path, inc)) => {
+            if !inc.is_empty() { println!("{inc}"); }
+            println!("«{name}» создано: {path}\nоткрыть: nest open {name}"); 0
+        }
         Err(e) => { eprintln!("nest: {e}"); 1 }
     }
 }
