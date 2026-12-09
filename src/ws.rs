@@ -242,6 +242,7 @@ pub fn wake(name: &str) -> Result<(), String> {
     if bot {
         crate::bots::ensure_projects_hint(std::path::Path::new(&w.dir));
         crate::bots::ensure_compact_hint(std::path::Path::new(&w.dir));
+        crate::bots::ensure_settings(std::path::Path::new(&w.dir));
     }
     let compact = crate::agents::compact_for(bot);
     // модель — та же, что при nest new (запись могли поправить руками — проверяем снова)

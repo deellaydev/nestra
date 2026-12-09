@@ -110,6 +110,9 @@ pub fn ensure_compact_hint(dir: &std::path::Path) {
 /// Существующему боту — строку про карту проектов (один раз, по маркеру). Есть раздел сжатия — перед ним:
 /// всё после «# Compact instructions» Claude считал бы частью этого раздела.
 pub fn ensure_projects_hint(dir: &std::path::Path) {
+    // сам файл — тоже: у ботов, созданных до него, его нет (есть — не трогаем)
+    let p = dir.join("projects.md");
+    if crate::iso::read(&p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) { let _ = crate::iso::write(&p, PROJECTS_MD); }
     let f = dir.join("AGENTS.md");
     let Ok(text) = crate::iso::read(&f) else { return };
     if text.contains("<!-- nest:projects") { return; }
@@ -122,6 +125,31 @@ pub fn ensure_projects_hint(dir: &std::path::Path) {
 
 fn has_compact(text: &str) -> bool {
     text.contains("<!-- nest:compact") || text.lines().any(|l| l.trim().eq_ignore_ascii_case("# compact instructions"))
+}
+
+/// Существующему боту — новые разрешения из settings() в .claude/settings.json (settings.json пишется только
+/// при создании). Только дописываем в конец allow; нет файла или битый JSON — не трогаем.
+/// shortcut: serde_json без preserve_order — при дописывании ключи объектов сортируются (смысл тот же).
+pub fn ensure_settings(dir: &std::path::Path) {
+    let f = dir.join(".claude/settings.json");
+    let Ok(text) = crate::iso::read(&f) else { return };
+    let Ok(mut v) = serde_json::from_str::<Value>(&text) else { return };
+    if merge_allow(&mut v) {
+        let _ = crate::iso::write(&f, serde_json::to_string_pretty(&v).unwrap() + "\n");
+    }
+}
+
+/// Дописать в permissions.allow недостающие правила settings(); true — было что дописать.
+/// Не тот вид (не объект, allow не массив) — false, ничего не меняем.
+fn merge_allow(v: &mut Value) -> bool {
+    let Some(perms) = v.as_object_mut().map(|o| o.entry("permissions").or_insert_with(|| json!({}))) else { return false };
+    let Some(allow) = perms.as_object_mut().map(|p| p.entry("allow").or_insert_with(|| json!([]))) else { return false };
+    let Some(allow) = allow.as_array_mut() else { return false };
+    let want = settings()["permissions"]["allow"].as_array().cloned().unwrap_or_default();
+    let missing: Vec<Value> = want.into_iter().filter(|r| !allow.contains(r)).collect();
+    if missing.is_empty() { return false; }
+    allow.extend(missing);
+    true
 }
 
 fn settings() -> Value {
@@ -655,6 +683,44 @@ mod tests {
         ensure_projects_hint(&d);
         let t = std::fs::read_to_string(&f).unwrap();
         assert!(t.contains("и «Как всё связано». Узнал новое о проекте (стек, запуск, важное) — допиши туда.\n- Владелец") && !t.contains("## Карта проектов") && !t.contains("@projects"), "{t}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn settings_merge() {
+        let all = settings()["permissions"]["allow"].as_array().unwrap().clone();
+        // старый бот: часть правил + ручное правило + чужой ключ
+        let mut v = json!({ "permissions": { "allow": ["Bash(make:*)", "Read", "Edit(SOUL.md)"], "deny": ["Bash(rm:*)"] }, "model": "x" });
+        assert!(merge_allow(&mut v));
+        let a = v["permissions"]["allow"].as_array().unwrap();
+        assert_eq!(&a[..3], &[json!("Bash(make:*)"), json!("Read"), json!("Edit(SOUL.md)")], "ручные — на месте, порядок тот же");
+        assert!(a.contains(&json!("Edit(projects.md)")) && a.contains(&json!("Write(boards/**)")));
+        assert_eq!(a.len(), all.len() + 1, "без повторов: {a:?}");
+        assert_eq!((v["permissions"]["deny"].clone(), v["model"].clone()), (json!(["Bash(rm:*)"]), json!("x")));
+        assert!(!merge_allow(&mut v), "второй раз — нечего");
+        // не тот вид — не трогаем
+        for bad in [json!([1]), json!({ "permissions": [] }), json!({ "permissions": { "allow": "Read" } })] {
+            let mut b = bad.clone();
+            assert!(!merge_allow(&mut b) && b == bad);
+        }
+        // файл: битый JSON не трогаем, нормальный дописываем; projects.md — создаётся, но не затирается
+        let d = std::env::temp_dir().join(format!("nest-settings-{}", std::process::id()));
+        std::fs::create_dir_all(d.join(".claude")).unwrap();
+        let f = d.join(".claude/settings.json");
+        std::fs::write(&f, "{ битый").unwrap();
+        ensure_settings(&d);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "{ битый");
+        std::fs::write(&f, r#"{"permissions":{"allow":["Read"]}}"#).unwrap();
+        ensure_settings(&d);
+        ensure_settings(&d);
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        assert_eq!(v["permissions"]["allow"].as_array().unwrap(), &all);
+        std::fs::write(d.join("AGENTS.md"), "x").unwrap();
+        ensure_projects_hint(&d);
+        assert_eq!(std::fs::read_to_string(d.join("projects.md")).unwrap(), PROJECTS_MD);
+        std::fs::write(d.join("projects.md"), "моё").unwrap();
+        ensure_projects_hint(&d);
+        assert_eq!(std::fs::read_to_string(d.join("projects.md")).unwrap(), "моё");
         let _ = std::fs::remove_dir_all(&d);
     }
 
