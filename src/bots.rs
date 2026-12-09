@@ -380,25 +380,45 @@ fn run_job(bot: &str, job: &str) -> Result<(&'static str, String), String> {
         Ok(n) => jobs(bot).into_iter().find(|(i, _, _)| *i == n).map(|(_, _, t)| t).ok_or(format!("задачи {n} нет"))?,
         Err(_) => job.to_string(),
     };
-    let stamp = String::from_utf8_lossy(&Command::new("date").arg("+%F %H:%M").output().map(|o| o.stdout).unwrap_or_default()).trim().to_string();
+    let stamp = stamp();
     let prompt = format!("[Плановый запуск, {stamp}] Задача: {task}\nОтветь коротко: что нашёл и что нужно от владельца. Если сказать нечего — ровно [тихо].");
+    run_prompt(&w, &task, &prompt, &stamp, false)
+}
+
+/// «ГГГГ-ММ-ДД ЧЧ:ММ» — местное время.
+fn stamp() -> String {
+    String::from_utf8_lossy(&Command::new("date").arg("+%F %H:%M").output().map(|o| o.stdout).unwrap_or_default()).trim().to_string()
+}
+
+/// Программа и аргументы запуска без окна. write — агенту можно править папку бота (уборка памяти):
+/// Codex — песочница workspace-write вместо read-only; Claude — сверх settings.json бота ещё git add/commit.
+fn agent_args(kind: &Kind, prompt: &str, write: bool) -> Option<(&'static str, Vec<String>)> {
+    let mut a: Vec<String> = match kind {
+        Kind::Claude => ["claude", "-p", prompt, "--output-format", "text"].map(String::from).to_vec(),
+        // у `codex exec` нет --no-daemon (флаг только интерактивного codex; с ним exec не запускался),
+        // и фоновый сервер exec не оставляет — проверено на 0.173
+        Kind::Codex => ["exec", "--sandbox", if write { "workspace-write" } else { "read-only" }, "--skip-git-repo-check", prompt]
+            .map(String::from).to_vec(),
+        Kind::Cmd(_) => return None,
+    };
+    if write && matches!(kind, Kind::Claude) { a.extend(["--allowedTools".into(), "Bash(git add:*),Bash(git commit:*)".into()]); }
+    Some((if matches!(kind, Kind::Claude) { "claude-auth" } else { "codex" }, a))
+}
+
+/// Запуск агента бота без окна с готовым заданием; label — заголовок в журнале и «Нужно тебе».
+fn run_prompt(w: &Ws, label: &str, prompt: &str, stamp: &str, write: bool) -> Result<(&'static str, String), String> {
+    let bot = w.name.as_str();
     crate::sync::bot_check_bg(bot); // на remote память бота новее — предупредить (в фоне)
     let kind = Kind::parse(&w.agent);
     // Аккаунт — свой у бота (предпочтительный), если у него есть вход и не кончился лимит; иначе — аккаунт
     // профиля для этого агента с наибольшим остатком лимита. Разговор плановый (без --resume), поэтому
     // аккаунт бота в реестре не меняется. С git профиля.
-    let acc = run_account(&w, &kind);
+    let (prog, args) = agent_args(&kind, prompt, write).ok_or("плановые запуски — только для Claude и Codex")?;
+    let acc = run_account(w, &kind);
     let env = crate::profile::env(&w.profile_name(), acc.as_ref());
     // изолированный профиль — агент от имени ag-<профиль> (iso.rs)
-    let out = match kind {
-        Kind::Claude => crate::iso::command_of(&w.profile_name(), "claude-auth", &env).args(["claude", "-p", &prompt, "--output-format", "text"])
-            .current_dir(&w.dir).output(),
-        // у `codex exec` нет --no-daemon (флаг только интерактивного codex; с ним exec не запускался),
-        // и фоновый сервер exec не оставляет — проверено на 0.173
-        Kind::Codex => crate::iso::command_of(&w.profile_name(), "codex", &env).args(["exec", "--sandbox", "read-only", "--skip-git-repo-check", &prompt])
-            .current_dir(&w.dir).output(),
-        Kind::Cmd(_) => return Err("плановые запуски — только для Claude и Codex".into()),
-    }.map_err(|e| e.to_string())?;
+    let out = crate::iso::command_of(&w.profile_name(), prog, &env).args(&args).current_dir(&w.dir).output()
+        .map_err(|e| e.to_string())?;
     let mut answer = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let used = acc.as_ref().map(|a| a.name.clone()).unwrap_or_default();
     if !used.is_empty() && used != w.account_name() {
@@ -411,14 +431,14 @@ fn run_job(bot: &str, job: &str) -> Result<(&'static str, String), String> {
     let day = stamp.split(' ').next().unwrap_or("сегодня").to_string();
     let jf = PathBuf::from(&w.dir).join("journal").join(format!("{day}.md"));
     // дописать (не читать и переписать): журнал в доме агента — от его имени, ссылкой чужое не прочесть
-    let _ = crate::iso::append(&jf, &format!("\n## {stamp} — {task}\n\n{answer}\n"));
+    let _ = crate::iso::append(&jf, &format!("\n## {stamp} — {label}\n\n{answer}\n"));
     git(&PathBuf::from(&w.dir), &["add", "-A"]);
-    git(&PathBuf::from(&w.dir), &["commit", "-qm", &format!("плановый запуск: {}", clip(&task, 50))]);
+    git(&PathBuf::from(&w.dir), &["commit", "-qm", &format!("плановый запуск: {}", clip(label, 50))]);
     // «Нужно тебе» — только если есть что сказать
     let quiet = answer.is_empty() || answer.contains("[тихо]");
     if !quiet {
-        crate::inbox::add(bot, &task, &answer);
-        fire("notify-send", &["-a", "nest", "-i", "mail-unread", &format!("{bot}: {}", clip(&task, 40)), &format!("ответ бота: {}", crate::util::quote(&answer, 200))]);
+        crate::inbox::add(bot, label, &answer);
+        fire("notify-send", &["-a", "nest", "-i", "mail-unread", &format!("{bot}: {}", clip(label, 40)), &format!("ответ бота: {}", crate::util::quote(&answer, 200))]);
         crate::hook::bar_refresh();
     }
     let st = if !out.status.success() { "fail" } else if quiet { "quiet" } else { "answer" };
@@ -437,6 +457,78 @@ pub fn run_account(w: &Ws, kind: &Kind) -> Option<crate::profile::Account> {
     crate::limits::best(&w.profile_name(), kind, None).and_then(|n| crate::profile::account(&n)).or(own)
 }
 
+// ---------- уборка памяти ----------
+// MEMORY.md бота грузится в каждую его сессию и перечитывается на каждом ответе — со временем строки
+// разрастаются в абзацы. Раз в сутки ночью (nest-memtidy.timer → `nest bot tidy --all`) nest запускает бота
+// без окна (как плановую задачу) — только если MEMORY.md больше порога, иначе ноль токенов.
+
+/// Задание боту (решение владельца 9 декабря); {day} — сегодняшняя дата.
+const TIDY: &str = "Уборка памяти. MEMORY.md — оглавление: короткие строки-факты (одна строка ≤ ~200 символов) и список тем memory/<тема>.md. \
+Подробности перенеси в memory/<тема>.md (существующие темы дополняй). Устаревшее и противоречащее более новым решениям \
+владельца — убери, но перечисли убранное в journal/{day}.md. Решения и запреты владельца не теряй. Ничего не \
+выдумывай. Коммит. Ответь `[тихо]`, если всё сделал без вопросов; иначе коротко, что спросить у владельца.";
+const TIDY_LABEL: &str = "уборка памяти";
+const TIDY_DEFAULT: usize = 4000;
+
+/// `nest config memory-tidy`: «4000», «4k», «off»/«0» → символы (0 — выключено).
+pub fn parse_tidy(v: &str) -> Option<usize> {
+    let v = v.trim().to_lowercase();
+    if v == "off" { return Some(0); }
+    let (n, mul) = if let Some(n) = v.strip_suffix('k') { (n, 1000) } else { (v.as_str(), 1) };
+    n.trim().parse::<usize>().ok().map(|n| n * mul)
+}
+
+/// Порог уборки в символах MEMORY.md; 0 — выключена.
+pub fn tidy_limit() -> usize {
+    crate::autosleep::get("memory-tidy").and_then(|v| parse_tidy(&v)).unwrap_or(TIDY_DEFAULT)
+}
+
+/// Размер MEMORY.md бота в символах (нет файла — 0; в доме агента — читаем от его имени).
+pub fn memory_size(bot_dir: &std::path::Path) -> usize {
+    crate::iso::read_text(&bot_dir.join("MEMORY.md"), 4 << 20).map(|t| t.chars().count()).unwrap_or(0)
+}
+
+fn tidy_due(size: usize, limit: usize) -> bool {
+    limit > 0 && size > limit
+}
+
+/// Уборка сейчас, в этом процессе (`nest bot tidy <бот> --fg`, таймер). force — не смотреть на порог.
+/// Ok(None) — не запускали (ниже порога, выключено или уже идёт), Ok(Some(статус)) — запускали.
+pub fn tidy(bot: &str, force: bool) -> Result<Option<&'static str>, String> {
+    let w = reg::load(bot).filter(|w| w.bot).ok_or(format!("бота «{bot}» нет"))?;
+    if !force && !tidy_due(memory_size(std::path::Path::new(&w.dir)), tidy_limit()) { return Ok(None); }
+    // две уборки одного бота разом (таймер + вручную) правили бы одни файлы
+    let lock = crate::util::state_dir().join(format!("tidy-{bot}.lock"));
+    let _ = fs::create_dir_all(crate::util::state_dir());
+    let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock).map_err(|e| e.to_string())?;
+    if f.try_lock().is_err() { return Ok(None); }
+    let stamp = stamp();
+    let day = stamp.split(' ').next().unwrap_or("сегодня");
+    run_prompt(&w, TIDY_LABEL, &TIDY.replace("{day}", day), &stamp, true).map(|(st, _)| Some(st))
+}
+
+/// Таймер: все боты с MEMORY.md больше порога — по очереди.
+pub fn tidy_all() {
+    if tidy_limit() == 0 { return; }
+    for w in reg::all().into_iter().filter(|w| w.bot && !matches!(Kind::parse(&w.agent), Kind::Cmd(_))) {
+        match tidy(&w.name, false) {
+            Ok(Some(st)) => println!("{}: уборка памяти — {st}", w.name),
+            Ok(None) => {}
+            Err(e) => eprintln!("{}: {e}", w.name),
+        }
+    }
+}
+
+/// `nest bot tidy <бот>`: запустить уборку в фоне (служба nest снимает команды дольше 3 минут) — своей
+/// службой systemd с тем же лимитом памяти, что у плановых задач; итог — журнал и «Нужно тебе».
+pub fn tidy_bg(bot: &str) -> Result<(), String> {
+    reg::load(bot).filter(|w| w.bot).ok_or(format!("бота «{bot}» нет"))?;
+    let ok = Command::new("systemd-run").args(["--user", "--collect", "--quiet", "-p", "MemoryHigh=2G", "-p", "MemoryMax=2400M",
+            "-p", "RuntimeMaxSec=30min", "--", &crate::util::nest_bin(), "bot", "tidy", bot, "--fg"])
+        .stdin(std::process::Stdio::null()).output().map(|o| o.status.success()).unwrap_or(false);
+    if ok { Ok(()) } else { Err("systemd-run не запустил уборку".into()) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,6 +543,32 @@ mod tests {
                                    remote: "git@gitlab.com:x/h-story.git".into(), note: "сюжет и сборки".into() });
         assert_eq!((v[1].name.as_str(), v[1].path.as_str(), v[1].note.as_str()), ("site", "~/projects/site", "https://example.com/repo"));
         assert!(parse_projects("").is_empty() && parse_projects("просто текст\n- a: b").is_empty());
+    }
+
+    #[test]
+    fn tidy_threshold_and_command() {
+        // порог: по умолчанию 4000; off/0 — выключено; ниже или ровно порог — не запускаем
+        assert_eq!(parse_tidy("off"), Some(0));
+        assert_eq!(parse_tidy("4k"), Some(4000));
+        assert_eq!(parse_tidy(" 2500 "), Some(2500));
+        assert_eq!(parse_tidy("много"), None);
+        assert!(!tidy_due(3999, TIDY_DEFAULT) && !tidy_due(4000, TIDY_DEFAULT));
+        assert!(tidy_due(4001, TIDY_DEFAULT));
+        assert!(!tidy_due(50_000, 0), "off — никогда");
+        // выше порога — запуск агента с заданием уборки и правом писать
+        let task = TIDY.replace("{day}", "2026-12-09");
+        assert!(task.contains("journal/2026-12-09.md") && task.contains("[тихо]") && !task.contains('\n'), "{task}");
+        let (prog, a) = agent_args(&Kind::Claude, &task, true).unwrap();
+        assert_eq!(prog, "claude-auth");
+        assert_eq!(a[..3], ["claude".to_string(), "-p".into(), task.clone()]);
+        assert!(a.ends_with(&["--allowedTools".into(), "Bash(git add:*),Bash(git commit:*)".into()]));
+        let (prog, a) = agent_args(&Kind::Codex, &task, true).unwrap();
+        assert_eq!((prog, a[2].as_str(), a.last().unwrap()), ("codex", "workspace-write", &task));
+        // обычная плановая задача — как раньше: без лишних прав
+        let (_, a) = agent_args(&Kind::Claude, "x", false).unwrap();
+        assert!(!a.iter().any(|x| x == "--allowedTools"));
+        assert_eq!(agent_args(&Kind::Codex, "x", false).unwrap().1[2], "read-only");
+        assert!(agent_args(&Kind::parse("cmd:bash"), "x", true).is_none());
     }
 
     #[test]

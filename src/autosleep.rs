@@ -95,7 +95,16 @@ pub fn config_cli(args: &[&str]) -> i32 {
             println!("{k} = {val} (со следующего запуска или пробуждения агента)");
             0
         }
-        _ => { eprintln!("nest config [sleep-after <30m|1h|0>] · [mobile-login|mobile-host <значение|auto>] · [compact-bot|compact-worker <200k|off>]"); 2 }
+        // ночная уборка памяти ботов (bots::tidy_all): порог в символах MEMORY.md
+        ["memory-tidy"] => { let n = crate::bots::tidy_limit(); println!("memory-tidy = {}", if n == 0 { "off".into() } else { n.to_string() }); 0 }
+        ["memory-tidy", v] => {
+            let Some(n) = crate::bots::parse_tidy(v) else { eprintln!("nest: memory-tidy — символы MEMORY.md (4000, 4k) или off"); return 2 };
+            let val = if n == 0 { "off".to_string() } else { n.to_string() };
+            if let Err(e) = set("memory-tidy", &val) { eprintln!("nest: {e}"); return 1; }
+            println!("memory-tidy = {val}");
+            0
+        }
+        _ => { eprintln!("nest config [sleep-after <30m|1h|0>] · [mobile-login|mobile-host <значение|auto>] · [compact-bot|compact-worker <200k|off>] · [memory-tidy <4000|off>]"); 2 }
     }
 }
 
