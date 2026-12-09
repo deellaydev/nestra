@@ -38,6 +38,13 @@ fn main() {
         std::process::exit(iso::client(&p, &args));
     }
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    // версия данных (schema.rs): хук и строки состояния не мигрируют и молчат на данных новее программы,
+    // остальное приводит данные к SCHEMA, а на данных новее — отказ с кодом 3, ничего не записав
+    match a.first() {
+        Some(&("hook" | "statusline" | "bar" | "dash")) =>
+            if let schema::Check::TooNew(_) = schema::check(&util::data_dir()) { std::process::exit(0) },
+        _ => if let Err(e) = schema::ensure(&util::data_dir()) { eprintln!("nest: {e}"); std::process::exit(3) },
+    }
     let code = match a.as_slice() {
         // сборка без DelyOS (--no-default-features): команды DelyOS — коротким отказом
         #[cfg(not(feature = "delyos"))]
