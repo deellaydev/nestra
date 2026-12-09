@@ -49,8 +49,14 @@ fn rules(name: &str, projects: &str) -> String {
 - Владелец просит «оптимизируй <репо>» — отдай воркеру задачу по навыку optimize-agent-files.
 
 ## Проекты
-- `projects.md` — проекты, с которыми ты работаешь (nest показывает их в панели твоего окна). На проект:
-  `## <имя>`, ниже строки `- путь: {projects}/<имя>`, `- remote: <адрес git>`, `- что делаю: <2–4 слова>` (одна строка, без подробностей).
+- `projects.md` — карта проектов, с которыми ты работаешь (nest показывает их в панели твоего окна). Вверху
+  `## Как всё связано` — 2–6 строк: как проекты профиля связаны (кто чей API зовёт, где общие данные). На проект —
+  `## <имя>`, ниже строки `- путь: {projects}/<имя>`, `- remote: <адрес git>`, `- ветка: …`,
+  `- что делаю: <2–4 слова>` (это видно в панели), `- зачем: …`, `- стек: …`, `- структура:` (главные папки — по
+  строке), `- важно:` (что нельзя ломать, обязательные проверки), `- запуск:` (установка, запуск, проверки — команды).
+  Карта, не справочник: раздел проекта — не больше ~15 строк (поле — строка, структура и запуск — по 3–5 строк);
+  подробности — в docs/README репозитория, сюда ссылку.
+{PROJECTS_LINE}
 - Владелец описал проект — если папки ещё нет, склонируй его в папку проектов профиля
   (`git clone <remote> {projects}/<имя>`; там git профиля), потом допиши в `projects.md`.
 - Сам код проекта не правь — воркер в отдельной копии: `nest new <имя>-<задача> {projects}/<имя> --wt -- <задача>`.
@@ -70,8 +76,13 @@ fn rules(name: &str, projects: &str) -> String {
 Если в `SOUL.md` ещё заготовка — поздоровайся одной фразой и спроси, чем ты будешь заниматься.
 Когда владелец ответит, запиши `SOUL.md`: первой строкой — для чего ты; `## Как я работаю` — где
 смотришь и куда пишешь; `## Никогда` — запреты. Если напрашивается расписание — предложи его.
-"#)
+"#, PROJECTS_LINE = PROJECTS_LINE)
 }
+
+/// Карта проектов — читать перед работой с проектом. Маркер — чтобы старым ботам дописать один раз
+/// (ensure_projects_hint); projects.md не импортируется через @: грузится, только когда нужен.
+const PROJECTS_LINE: &str = "<!-- nest:projects -->\n- Работаешь с проектом — сначала прочитай его раздел в `projects.md` и «Как всё связано». \
+Узнал новое о проекте (стек, запуск, важное) — допиши туда.";
 
 /// Подсказка сжатию разговора (Claude Code берёт раздел «# Compact instructions» из CLAUDE.md;
 /// у бота CLAUDE.md = @AGENTS.md, и после сжатия он перечитывается). Только в AGENTS.md бота, не в
@@ -94,6 +105,19 @@ pub fn ensure_compact_hint(dir: &std::path::Path) {
     if has_compact(&text) { return; }
     let sep = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
     let _ = crate::iso::append(&f, &format!("{sep}{COMPACT_HINT}"));
+}
+
+/// Существующему боту — строку про карту проектов (один раз, по маркеру). Есть раздел сжатия — перед ним:
+/// всё после «# Compact instructions» Claude считал бы частью этого раздела.
+pub fn ensure_projects_hint(dir: &std::path::Path) {
+    let f = dir.join("AGENTS.md");
+    let Ok(text) = crate::iso::read(&f) else { return };
+    if text.contains("<!-- nest:projects") { return; }
+    let hint = format!("\n## Карта проектов\n{PROJECTS_LINE}\n");
+    let _ = match text.find("<!-- nest:compact") {
+        Some(i) => crate::iso::write(&f, format!("{}\n{hint}\n{}", text[..i].trim_end(), &text[i..])),
+        None => crate::iso::append(&f, &format!("{}{hint}", if text.is_empty() || text.ends_with('\n') { "" } else { "\n" })),
+    };
 }
 
 fn has_compact(text: &str) -> bool {
@@ -142,7 +166,7 @@ pub fn create(name: &str, kind: &Kind, profile: &str, account: &str) -> Result<P
         if !p.exists() { let _ = crate::iso::write(&p, text); }
     };
     write_new("SOUL.md", &format!("# {name}\n\n{STARTER_SOUL}\n"));
-    write_new("projects.md", "# Проекты\n\nНа проект: `## <имя>`, ниже `- путь: …`, `- remote: …`, `- что делаю: <2–4 слова>`.\n");
+    write_new("projects.md", PROJECTS_MD);
     write_new("MEMORY.md", "# Память\n\nОдна строка — один факт, новые сверху. Подробности — memory/<тема>.md.\n");
     let _ = crate::iso::write(&dir.join("AGENTS.md"), rules(name, &crate::profile::get(profile).projects) + COMPACT_HINT);
     let _ = crate::iso::write(&dir.join("CLAUDE.md"), "@AGENTS.md\n");
@@ -168,6 +192,28 @@ pub fn create(name: &str, kind: &Kind, profile: &str, account: &str) -> Result<P
 
 // ---------- проекты бота (projects.md) ----------
 
+/// Заготовка projects.md нового бота. Образец раздела — в комментарии: parse_projects его пропускает.
+const PROJECTS_MD: &str = "# Проекты
+
+## Как всё связано
+(2–6 строк: какие проекты профиля как связаны — кто чей API зовёт, где общие данные)
+
+<!-- На проект — раздел:
+## <имя>
+- путь: …
+- remote: …
+- ветка: …
+- что делаю: <2–4 слова>   (это показывает панель бота)
+- зачем: …
+- стек: …
+- структура: (главные папки — по строке)
+- важно: (что нельзя ломать, обязательные проверки)
+- запуск: (установка, запуск, проверки — команды)
+Раздел проекта — не больше ~15 строк (поле — строка, структура и запуск — по 3–5 строк);
+подробности — в docs/README репозитория, сюда ссылку. «Как всё связано» — 2–6 строк.
+-->
+";
+
 #[derive(Debug, Default, PartialEq)]
 pub struct Project { pub name: String, pub path: String, pub remote: String, pub note: String }
 
@@ -176,8 +222,14 @@ pub struct Project { pub name: String, pub path: String, pub remote: String, pub
 pub fn parse_projects(text: &str) -> Vec<Project> {
     let clean = |s: &str| s.replace("**", "").replace('`', "").trim().to_string();
     let mut v: Vec<Project> = vec![];
+    let mut comment = false;
     for l in text.lines() {
         let t = l.trim();
+        // <!-- … --> (образец в заготовке) — не читаем
+        if comment || t.starts_with("<!--") {
+            comment = !t.contains("-->");
+            continue;
+        }
         if let Some(h) = t.strip_prefix("##") {
             let n = clean(h.trim_start_matches('#'));
             if !n.is_empty() { v.push(Project { name: n, ..Default::default() }); }
@@ -194,8 +246,11 @@ pub fn parse_projects(text: &str) -> Vec<Project> {
         if val.is_empty() { continue; }
         if ["путь", "папка", "path", "dir"].contains(&k.as_str()) { p.path = val; }
         else if ["remote", "origin", "репозиторий", "репо", "git", "url"].contains(&k.as_str()) { p.remote = val; }
+        else if ["что делаю", "делаю", "doing"].contains(&k.as_str()) { p.note = val; } // «ветка» выше не перебьёт
         else if p.note.is_empty() { p.note = val; }
     }
+    // проект — раздел с путём или remote; «Как всё связано» и прочие заметки — нет
+    v.retain(|p| !p.path.is_empty() || !p.remote.is_empty());
     v
 }
 
@@ -466,9 +521,13 @@ pub fn run_account(w: &Ws, kind: &Kind) -> Option<crate::profile::Account> {
 const TIDY: &str = "Уборка памяти. MEMORY.md — оглавление: короткие строки-факты (одна строка ≤ ~200 символов) и список тем memory/<тема>.md. \
 Подробности перенеси в memory/<тема>.md (существующие темы дополняй). Устаревшее и противоречащее более новым решениям \
 владельца — убери, но перечисли убранное в journal/{day}.md. Решения и запреты владельца не теряй. Ничего не \
-выдумывай. Коммит. Ответь `[тихо]`, если всё сделал без вопросов; иначе коротко, что спросить у владельца.";
+выдумывай. projects.md — карта, не справочник: раздел проекта ≤ ~15 строк (поле — строка, структура и запуск — по 3–5 \
+строк), «Как всё связано» — 2–6 строк; длиннее — сократи: подробности — ссылкой на docs/README репозитория, если там уже есть, \
+иначе перенеси в memory/<проект>.md и оставь ссылку. Коммит. Ответь `[тихо]`, если всё сделал без вопросов; иначе коротко, что спросить у владельца.";
 const TIDY_LABEL: &str = "уборка памяти";
 const TIDY_DEFAULT: usize = 4000;
+/// projects.md больше этого (символов) — тоже повод для уборки (пока уборка не выключена порогом off).
+const PROJECTS_TIDY: usize = 8000;
 
 /// `nest config memory-tidy`: «4000», «4k», «off»/«0» → символы (0 — выключено).
 pub fn parse_tidy(v: &str) -> Option<usize> {
@@ -485,18 +544,28 @@ pub fn tidy_limit() -> usize {
 
 /// Размер MEMORY.md бота в символах (нет файла — 0; в доме агента — читаем от его имени).
 pub fn memory_size(bot_dir: &std::path::Path) -> usize {
-    crate::iso::read_text(&bot_dir.join("MEMORY.md"), 4 << 20).map(|t| t.chars().count()).unwrap_or(0)
+    file_size(bot_dir, "MEMORY.md")
+}
+
+fn file_size(bot_dir: &std::path::Path, f: &str) -> usize {
+    crate::iso::read_text(&bot_dir.join(f), 4 << 20).map(|t| t.chars().count()).unwrap_or(0)
 }
 
 fn tidy_due(size: usize, limit: usize) -> bool {
     limit > 0 && size > limit
 }
 
+/// Уборка нужна: MEMORY.md выше порога или projects.md выше PROJECTS_TIDY (off выключает обе).
+fn tidy_needed(memory: usize, projects: usize, limit: usize) -> bool {
+    tidy_due(memory, limit) || (limit > 0 && projects > PROJECTS_TIDY)
+}
+
 /// Уборка сейчас, в этом процессе (`nest bot tidy <бот> --fg`, таймер). force — не смотреть на порог.
 /// Ok(None) — не запускали (ниже порога, выключено или уже идёт), Ok(Some(статус)) — запускали.
 pub fn tidy(bot: &str, force: bool) -> Result<Option<&'static str>, String> {
     let w = reg::load(bot).filter(|w| w.bot).ok_or(format!("бота «{bot}» нет"))?;
-    if !force && !tidy_due(memory_size(std::path::Path::new(&w.dir)), tidy_limit()) { return Ok(None); }
+    let d = std::path::Path::new(&w.dir);
+    if !force && !tidy_needed(memory_size(d), file_size(d, "projects.md"), tidy_limit()) { return Ok(None); }
     // две уборки одного бота разом (таймер + вручную) правили бы одни файлы
     let lock = crate::util::state_dir().join(format!("tidy-{bot}.lock"));
     let _ = fs::create_dir_all(crate::util::state_dir());
@@ -543,6 +612,50 @@ mod tests {
                                    remote: "git@gitlab.com:x/h-story.git".into(), note: "сюжет и сборки".into() });
         assert_eq!((v[1].name.as_str(), v[1].path.as_str(), v[1].note.as_str()), ("site", "~/projects/site", "https://example.com/repo"));
         assert!(parse_projects("").is_empty() && parse_projects("просто текст\n- a: b").is_empty());
+    }
+
+    #[test]
+    fn projects_md_new_template() {
+        // заготовка: «Как всё связано» и образец в комментарии — не проекты
+        assert!(parse_projects(PROJECTS_MD).is_empty());
+        let t = format!("{PROJECTS_MD}\n## api\n- путь: ~/p/api\n- remote: git@x:a/api.git\n- ветка: main\n\
+                         - что делаю: чиню логин\n- зачем: бэкенд\n- стек: Rust\n- структура:\n  - src/ — код\n\
+                         - запуск: cargo test\n\n## web\n- путь: ~/p/web\n- ветка: dev\n\n## Заметки\n- просто текст\n");
+        let v = parse_projects(&t);
+        assert_eq!(v.len(), 2, "{v:?}");
+        assert_eq!(v[0], Project { name: "api".into(), path: "~/p/api".into(), remote: "git@x:a/api.git".into(), note: "чиню логин".into() });
+        // без «что делаю» — первое значение, как раньше
+        assert_eq!((v[1].name.as_str(), v[1].note.as_str()), ("web", "dev"));
+        // уборка: MEMORY.md выше порога или projects.md выше 8000; off — никогда
+        assert!(!tidy_needed(100, 100, TIDY_DEFAULT) && tidy_needed(5000, 0, TIDY_DEFAULT) && tidy_needed(0, 8001, TIDY_DEFAULT));
+        assert!(!tidy_needed(0, 9000, 0));
+        assert!(TIDY.contains("projects.md") && !TIDY.contains('\n'));
+    }
+
+    #[test]
+    fn projects_hint_once() {
+        let d = std::env::temp_dir().join(format!("nest-projhint-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("AGENTS.md");
+        // старый бот с разделом сжатия: строка — перед ним, один раз
+        std::fs::write(&f, format!("# бот\nправило\n{COMPACT_HINT}")).unwrap();
+        ensure_projects_hint(&d);
+        ensure_projects_hint(&d);
+        ensure_compact_hint(&d);
+        let t = std::fs::read_to_string(&f).unwrap();
+        assert_eq!(t.matches("nest:projects").count(), 1, "{t}");
+        assert!(t.starts_with("# бот\nправило\n\n## Карта проектов\n<!-- nest:projects") && t.find("projects.md").unwrap() < t.find("nest:compact").unwrap(), "{t}");
+        assert!(t.ends_with(COMPACT_HINT), "{t}");
+        // без раздела сжатия — в конец
+        std::fs::write(&f, "x").unwrap();
+        ensure_projects_hint(&d);
+        assert!(std::fs::read_to_string(&f).unwrap().starts_with("x\n\n## Карта проектов\n"));
+        // новый бот: в шаблоне уже есть — не дописывается
+        std::fs::write(&f, rules("b", "~/p") + COMPACT_HINT).unwrap();
+        ensure_projects_hint(&d);
+        let t = std::fs::read_to_string(&f).unwrap();
+        assert!(t.contains("и «Как всё связано». Узнал новое о проекте (стек, запуск, важное) — допиши туда.\n- Владелец") && !t.contains("## Карта проектов") && !t.contains("@projects"), "{t}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

@@ -235,16 +235,20 @@ pub fn cli(rest: &[&str]) -> i32 {
         println!("сейчас правишь дополнения этой машины: {}", tilde(&f));
         let _ = fs::create_dir_all(conf_dir());
     }
-    let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).unwrap_or_else(|_| "nano".into());
-    // $EDITOR может быть с аргументами («code -w») — через sh
-    let st = std::process::Command::new("sh").arg("-c").arg(format!("{editor} \"$0\"")).arg(&f).status();
-    if let Err(e) = st {
-        eprintln!("nest: {editor}: {e}");
-        return 1;
-    }
+    if edit(&f) != 0 { return 1; }
     let code = sync_all(false);
     println!("{} — пересобрано (что изменилось — выше)", tilde(&f));
     code
+}
+
+/// Открыть файл в $VISUAL/$EDITOR (нет — nano). 0 — редактор отработал.
+pub fn edit(f: &std::path::Path) -> i32 {
+    let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).unwrap_or_else(|_| "nano".into());
+    // $EDITOR может быть с аргументами («code -w») — через sh
+    match std::process::Command::new("sh").arg("-c").arg(format!("{editor} \"$0\"")).arg(f).status() {
+        Ok(_) => 0,
+        Err(e) => { eprintln!("nest: {editor}: {e}"); 1 }
+    }
 }
 
 /// Для экрана профилей: файл правил профиля и сколько в нём непустых строк.

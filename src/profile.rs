@@ -662,6 +662,11 @@ pub fn env(profile: &str, account: Option<&Account>) -> Vec<(String, String)> {
         out.push(("GLAB_CONFIG_DIR".into(), g));
     }
     out.extend(crate::docker::env(&p.name)); // DOCKER_HOST, DOCKER_CONFIG профиля
+    // каталог доступов: свежая копия агентам (с секретами — не раздаётся, владельцу — «Нужно тебе»)
+    if crate::access::file(&p.name).is_file() {
+        let _ = crate::access::sync(&p.name);
+        out.push(("NEST_ACCESS".into(), crate::access::target(&p.name).to_string_lossy().into_owned()));
+    }
     out
 }
 

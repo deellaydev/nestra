@@ -16,6 +16,7 @@
 //   nest host add|rm|list        — другие машины (Tailscale): их агенты видны здесь как имя@машина (remote.rs)
 //   nest api …                   — JSON для приложения на телефоне (api.rs, по SSH)
 //   nest bar                     — строка для polybar
+mod access;
 mod accinfo;
 mod agents;
 mod api;
@@ -146,6 +147,7 @@ fn main() {
         ["statusline", "--account", acc] => { limits::statusline(acc); 0 }
         ["profile", "list"] | ["profile", "ls"] | ["profiles"] => { profile_list(); 0 }
         ["profile", "glab", name, rest @ ..] => profile_glab(name, rest),
+        ["profile", "access", name] => access::cli(name),
         ["profile", "env", name, rest @ ..] => {
             // окружение, с которым nest запустит агента профиля (как при запуске: заодно соберёт правила
             // в папку аккаунта). Аккаунт — --account, иначе первый Claude-аккаунт профиля.
@@ -311,6 +313,8 @@ fn help() {
                                           агентов nest, includeIf по папке проектов в ~/.gitconfig)
   nest profile glab <имя> [хост]          вход glab профиля (свой токен: GLAB_CONFIG_DIR у агентов профиля);
                                           хост — по умолчанию из «пуш только в»
+  nest profile access <имя>               каталог доступов профиля БЕЗ СЕКРЕТОВ (адрес, как войти, права) — в $EDITOR;
+                                          агентам — копия при запуске (путь в NEST_ACCESS), с похожим на секрет — нет
   nest profile env <имя> [--account А]    окружение агентов профиля (PATH с ssh профиля, GIT_CONFIG_GLOBAL,
                                           DOCKER_HOST — свой rootless Docker у каждого профиля)
   nest migrate <профиль> [--dry-run] [--yes] | --undo <профиль>

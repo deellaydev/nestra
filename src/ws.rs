@@ -239,7 +239,10 @@ pub fn wake(name: &str) -> Result<(), String> {
     // воркер бота (parent) — в auto mode и после пробуждения
     let auto = !w.parent.is_empty();
     let bot = crate::side::is_bot(&w);
-    if bot { crate::bots::ensure_compact_hint(std::path::Path::new(&w.dir)); }
+    if bot {
+        crate::bots::ensure_projects_hint(std::path::Path::new(&w.dir));
+        crate::bots::ensure_compact_hint(std::path::Path::new(&w.dir));
+    }
     let compact = crate::agents::compact_for(bot);
     // модель — та же, что при nest new (запись могли поправить руками — проверяем снова)
     let model = Some(reg::text(name, "model")).filter(|m| crate::agents::valid_model(m, Some(&kind))).unwrap_or_default();
