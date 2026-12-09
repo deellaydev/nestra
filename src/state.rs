@@ -58,9 +58,7 @@ impl Agent {
     pub fn alive(&self) -> bool {
         let want = crate::agents::Kind::parse(&self.kind).proc_name().unwrap_or("claude");
         self.pid > 0
-            && fs::read_to_string(format!("/proc/{}/comm", self.pid))
-                .map(|c| c.trim() == want)
-                .unwrap_or(false)
+            && crate::procinfo::comm(self.pid).is_some_and(|c| c.trim() == want)
     }
     pub fn account_name(&self) -> String {
         if self.account.is_empty() { crate::profile::default_for(&self.kind).into() } else { self.account.clone() }
@@ -203,9 +201,7 @@ pub fn all() -> Vec<Agent> {
 
 /// Время загрузки системы (btime из /proc/stat).
 fn boot_time() -> u64 {
-    fs::read_to_string("/proc/stat").ok()
-        .and_then(|t| t.lines().find_map(|l| l.strip_prefix("btime ").and_then(|v| v.trim().parse().ok())))
-        .unwrap_or(0)
+    crate::procinfo::boot_time().unwrap_or(0)
 }
 
 /// Убрать файлы агентов пространства сразу (усыпили или удалили): иначе до смерти процесса он

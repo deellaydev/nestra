@@ -127,9 +127,7 @@ pub fn i3_tick(payload: &str) {
 }
 
 fn current_uid() -> u32 {
-    // uid без libc: владелец /proc/self
-    use std::os::unix::fs::MetadataExt;
-    fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(1000)
+    crate::procinfo::self_uid().unwrap_or(1000)
 }
 
 /// Цвета темы: ~/.config/nest/colors (ключ=#rrggbb), пишет themectl по шаблону.

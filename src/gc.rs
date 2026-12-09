@@ -119,13 +119,12 @@ fn agent_idle(w: &Ws) -> Result<(), String> {
 /// Процессы с рабочей папкой внутри dir (кроме нас). Пусто — никого.
 fn procs_in(dir: &str) -> Vec<String> {
     let Ok(base) = fs::canonicalize(dir) else { return vec![] };
-    let me = std::process::id().to_string();
-    fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| {
-        let pid = e.file_name().to_string_lossy().into_owned();
-        if !pid.bytes().all(|b| b.is_ascii_digit()) || pid == me { return None; }
-        let cwd = fs::read_link(e.path().join("cwd")).ok()?;
+    let me = std::process::id();
+    crate::procinfo::pids().into_iter().filter_map(|pid| {
+        if pid == me { return None; }
+        let cwd = crate::procinfo::cwd(pid)?;
         cwd.starts_with(&base).then(|| {
-            let comm = fs::read_to_string(e.path().join("comm")).unwrap_or_default();
+            let comm = crate::procinfo::comm(pid).unwrap_or_default();
             format!("{} ({pid})", comm.trim())
         })
     }).collect()

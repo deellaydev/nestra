@@ -317,10 +317,7 @@ fn peer_uid(s: &TcpStream) -> Option<u32> {
         SocketAddr::V6(_) => None,
     };
     let (peer, me) = (hex(s.peer_addr().ok()?)?, hex(s.local_addr().ok()?)?);
-    fs::read_to_string("/proc/net/tcp").ok()?.lines().skip(1).find_map(|l| {
-        let f: Vec<&str> = l.split_whitespace().collect();
-        (f.len() > 7 && f[1] == peer && f[2] == me).then(|| f[7].parse().ok()).flatten()
-    })
+    crate::procinfo::tcp_uid(&peer, &me)
 }
 
 pub(crate) fn enc(s: &str) -> String {

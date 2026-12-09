@@ -24,14 +24,11 @@ fn agent_pid(proc_name: &str) -> u32 {
     let mut pid = std::env::var("NEST_PEER_PPID").ok().and_then(|p| p.parse().ok())
         .unwrap_or_else(std::os::unix::process::parent_id);
     for _ in 0..6 {
-        let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+        let comm = crate::procinfo::comm(pid).unwrap_or_default();
         if comm.trim() == proc_name {
             return pid;
         }
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-        // поля после «(comm)»: state ppid …
-        let ppid = stat.rsplit_once(')').and_then(|(_, r)| r.split_whitespace().nth(1))
-            .and_then(|s| s.parse().ok()).unwrap_or(0);
+        let ppid = crate::procinfo::ppid(pid).unwrap_or(0);
         if ppid <= 1 {
             break;
         }
@@ -47,13 +44,11 @@ fn agent_pid(proc_name: &str) -> u32 {
 fn nested(pid: u32) -> bool {
     let mut p = pid;
     for _ in 0..64 {
-        let stat = std::fs::read_to_string(format!("/proc/{p}/stat")).unwrap_or_default();
-        let ppid: u32 = stat.rsplit_once(')').and_then(|(_, r)| r.split_whitespace().nth(1))
-            .and_then(|s| s.parse().ok()).unwrap_or(0);
+        let ppid = crate::procinfo::ppid(p).unwrap_or(0);
         if ppid <= 1 {
             return false;
         }
-        let comm = std::fs::read_to_string(format!("/proc/{ppid}/comm")).unwrap_or_default();
+        let comm = crate::procinfo::comm(ppid).unwrap_or_default();
         if matches!(comm.trim(), "claude" | "codex") {
             return true;
         }

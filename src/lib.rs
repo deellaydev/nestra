@@ -26,6 +26,7 @@ pub mod nav;
 pub mod gitinfo;
 pub mod history;
 pub mod hook;
+pub mod procinfo;
 pub mod profile;
 pub mod reg;
 pub mod remote;
