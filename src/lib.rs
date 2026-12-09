@@ -32,6 +32,7 @@ pub mod reg;
 pub mod remote;
 pub mod review;
 pub mod rules;
+pub mod sched;
 pub mod settings;
 pub mod skills;
 pub mod side;

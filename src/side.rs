@@ -364,29 +364,6 @@ fn files_of(bot: &str) -> Vec<PathBuf> {
     v
 }
 
-/// Когда следующий запуск джоб бота (unix-время; нет таймера или он не запланирован — нет записи):
-/// один вызов systemctl на все таймеры бота.
-pub fn next_runs(bot: &str, ns: &[u32]) -> HashMap<u32, u64> {
-    if ns.is_empty() { return HashMap::new(); }
-    let units: Vec<String> = ns.iter().map(|n| format!("nest-bot-{bot}-{n}.timer")).collect();
-    let out = Command::new("systemctl").args(["--user", "show", "--timestamp=unix", "-p", "Id,NextElapseUSecRealtime"])
-        .args(&units).stdin(Stdio::null()).stderr(Stdio::null()).output();
-    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-    parse_next(bot, &text)
-}
-
-fn parse_next(bot: &str, text: &str) -> HashMap<u32, u64> {
-    let mut m = HashMap::new();
-    let pre = format!("nest-bot-{bot}-");
-    for block in text.split("\n\n") {
-        let get = |k: &str| block.lines().find_map(|l| l.strip_prefix(k)).unwrap_or("");
-        let n = get("Id=").strip_prefix(pre.as_str()).and_then(|x| x.strip_suffix(".timer")).and_then(|x| x.parse::<u32>().ok());
-        let t = get("NextElapseUSecRealtime=").trim_start_matches('@').parse::<u64>().ok();
-        if let (Some(n), Some(t)) = (n, t) { m.insert(n, t); }
-    }
-    m
-}
-
 /// «Mon..Fri *-*-* 09:00» → «будни 09:00» — как его задают в `nest bot every`.
 /// Символы коротко: 850, 3,1K, 12K.
 fn chars(n: usize) -> String {
@@ -472,11 +449,7 @@ fn show_job(bot: &str, n: u32) {
 /// r на джобе: запустить сейчас — той же службой systemd, что и по таймеру (с её лимитом памяти);
 /// службы нет — `nest run` отдельным процессом. Итог появится в панели (jobs/<n>.last).
 fn start_job(bot: &str, n: u32) {
-    let unit = format!("nest-bot-{bot}-{n}.service");
-    if crate::bots::units_dir().join(&unit).is_file() {
-        crate::util::fire("systemctl", &["--user", "start", "--no-block", &unit]);
-        return;
-    }
+    if crate::sched::run_now(bot, n) { return; }
     let exe = crate::util::nest_bin();
     let _ = Command::new("setsid").args([exe.as_str(), "run", bot, &n.to_string()])
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
@@ -512,7 +485,7 @@ fn run(bot: &str) -> std::io::Result<()> {
     let mut seen = stamp_of(&files);
     let mut loaded = Instant::now();
     let jobs_of = |d: &Data| d.jobs.iter().map(|j| j.n).collect::<Vec<u32>>();
-    app.next = next_runs(bot, &jobs_of(&app.data));
+    app.next = crate::sched::next_runs(bot, &jobs_of(&app.data));
     let mut asked = Instant::now();
     let mut terminal = ratatui::init();
     let _ = execute!(std::io::stdout(), event::EnableMouseCapture);
@@ -574,7 +547,7 @@ fn run(bot: &str) -> std::io::Result<()> {
             loaded = Instant::now();
             // следующий запуск: раз в 60 с, сразу — если сменился список джоб или джоба только что отработала
             if before != jobs_of(&app.data) || asked.elapsed() >= Duration::from_secs(60) {
-                app.next = next_runs(bot, &jobs_of(&app.data));
+                app.next = crate::sched::next_runs(bot, &jobs_of(&app.data));
                 asked = Instant::now();
             }
         }
@@ -800,9 +773,5 @@ mod tests {
         assert_eq!(human_spec("Mon *-*-* 10:00"), "пн 10:00");
         assert_eq!(human_spec("hourly"), "каждый час");
         assert_eq!(human_spec("*:0/15"), "*:0/15");
-        let t = "Id=nest-bot-b-1.timer\nNextElapseUSecRealtime=@1796410800\n\nId=nest-bot-b-2.timer\nNextElapseUSecRealtime=\n";
-        let m = parse_next("b", t);
-        assert_eq!(m.get(&1), Some(&1796410800));
-        assert_eq!(m.get(&2), None);
     }
 }

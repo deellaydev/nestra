@@ -544,7 +544,7 @@ fn job_items(cx: &Ctx, bot: &str, out: &mut Vec<Item>) {
         return;
     }
     let ns: Vec<u32> = jobs.iter().map(|j| j.0).collect();
-    let next = crate::side::next_runs(bot, &ns);
+    let next = crate::sched::next_runs(bot, &ns);
     let dir = reg::load(bot).map(|w| PathBuf::from(w.dir)).unwrap_or_default();
     for (n, spec, task) in jobs {
         let last = crate::bots::last(bot, n);

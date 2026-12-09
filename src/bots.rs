@@ -10,7 +10,7 @@
 // Папка — git-репозиторий: каждое изменение памяти видно и откатывается.
 use crate::agents::Kind;
 use crate::reg::{self, Ws};
-use crate::util::{clip, expand, home, now, trust};
+use crate::util::{clip, expand, now, trust};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
@@ -310,18 +310,7 @@ pub fn calendar(when: &str) -> Result<String, String> {
     // строка уходит в файлы юнитов (OnCalendar=, Description=): перевод строки дописал бы туда свою строку
     // (ExecStartPre=… от владельца) — время задаёт и агент (nest bot every через службу)
     if spec.chars().any(char::is_control) { return Err(format!("не понял время «{}»", spec.escape_debug())); }
-    // проверяем systemd: так ошибка видна сразу, а не в молчащем таймере
-    let ok = Command::new("systemd-analyze").args(["calendar", &spec]).output()
-        .map(|o| o.status.success()).unwrap_or(false);
-    if ok { Ok(spec) } else { Err(format!("не понял время «{when}» (пример: «будни 09:00», «ежедневно 21:00», «каждый час»)")) }
-}
-
-pub fn units_dir() -> PathBuf {
-    home().join(".config/systemd/user")
-}
-
-fn systemctl(args: &[&str]) {
-    let _ = Command::new("systemctl").arg("--user").args(args).output();
+    if crate::sched::check_calendar(&spec) { Ok(spec) } else { Err(format!("не понял время «{when}» (пример: «будни 09:00», «ежедневно 21:00», «каждый час»)")) }
 }
 
 pub fn every(bot: &str, when: &str, task: &str) -> Result<String, String> {
@@ -331,49 +320,8 @@ pub fn every(bot: &str, when: &str, task: &str) -> Result<String, String> {
     let _ = crate::iso::mkdir(&jobs);
     let n = (1..).find(|i| !jobs.join(format!("{i}.txt")).exists()).unwrap();
     crate::iso::write(&jobs.join(format!("{n}.txt")), format!("{spec}\n{task}\n")).map_err(|e| e.to_string())?;
-    install_timer(bot, n, &spec)?;
+    crate::sched::install(bot, n, &spec)?;
     Ok(format!("задача {n} бота «{bot}»: {spec} — {}", clip(task, 60)))
-}
-
-/// Таймер и служба задачи n (OnCalendar = spec).
-fn install_timer(bot: &str, n: u32, spec: &str) -> Result<(), String> {
-    let unit = format!("nest-bot-{bot}-{n}");
-    let _ = fs::create_dir_all(units_dir());
-    let exe = crate::util::nest_bin();
-    fs::write(units_dir().join(format!("{unit}.service")), format!(
-"# nest: задача {n} бота «{bot}» ({spec}). Убрать: nest bot off {bot} {n}
-[Unit]
-Description=nest: бот {bot}, задача {n}
-
-[Service]
-Type=oneshot
-ExecStart={exe} run {bot} {n}
-TimeoutStartSec=30min
-MemoryHigh=2G
-MemoryMax=2400M
-")).map_err(|e| e.to_string())?;
-    fs::write(units_dir().join(format!("{unit}.timer")), format!(
-"[Unit]
-Description=nest: бот {bot}, задача {n} — {spec}
-
-[Timer]
-OnCalendar={spec}
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-")).map_err(|e| e.to_string())?;
-    systemctl(&["daemon-reload"]);
-    systemctl(&["enable", "--now", &format!("{unit}.timer")]);
-    Ok(())
-}
-
-fn remove_timer(bot: &str, n: u32) {
-    let unit = format!("nest-bot-{bot}-{n}");
-    systemctl(&["disable", "--now", &format!("{unit}.timer")]);
-    let _ = fs::remove_file(units_dir().join(format!("{unit}.timer")));
-    let _ = fs::remove_file(units_dir().join(format!("{unit}.service")));
-    systemctl(&["daemon-reload"]);
 }
 
 /// Таймеры по jobs/<n>.txt (джобы пришли с другой машины — nest sync): нет таймера или другое время —
@@ -382,20 +330,20 @@ pub fn sync_timers(bot: &str) -> Vec<String> {
     let mut out = vec![];
     let have = jobs(bot);
     for (n, spec, _) in &have {
-        let cur = fs::read_to_string(units_dir().join(format!("nest-bot-{bot}-{n}.timer"))).unwrap_or_default();
+        let cur = fs::read_to_string(crate::sched::units_dir().join(format!("{}.timer", crate::sched::unit_name(bot, *n)))).unwrap_or_default();
         if !cur.contains(&format!("\nOnCalendar={spec}\n")) {
-            match install_timer(bot, *n, spec) {
+            match crate::sched::install(bot, *n, spec) {
                 Ok(()) => out.push(format!("таймер: бот {bot}, задача {n} ({spec})")),
                 Err(e) => out.push(format!("таймер {bot}/{n} не поставлен: {e}")),
             }
         }
     }
-    let prefix = format!("nest-bot-{bot}-");
-    for e in fs::read_dir(units_dir()).into_iter().flatten().flatten() {
+    let prefix = crate::sched::unit_prefix(bot);
+    for e in fs::read_dir(crate::sched::units_dir()).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let Some(n) = name.strip_prefix(&prefix).and_then(|r| r.strip_suffix(".timer")).and_then(|r| r.parse::<u32>().ok()) else { continue };
         if !have.iter().any(|(i, _, _)| *i == n) {
-            remove_timer(bot, n);
+            crate::sched::remove(bot, n);
             out.push(format!("таймер убран: бот {bot}, задача {n}"));
         }
     }
@@ -419,7 +367,7 @@ pub fn jobs(bot: &str) -> Vec<(u32, String, String)> {
 
 pub fn off(bot: &str, n: u32) -> Result<(), String> {
     let w = reg::load(bot).ok_or(format!("бота «{bot}» нет"))?;
-    remove_timer(bot, n);
+    crate::sched::remove(bot, n);
     fs::remove_file(PathBuf::from(&w.dir).join("jobs").join(format!("{n}.txt"))).map_err(|_| format!("задачи {n} нет"))
 }
 
@@ -620,6 +568,7 @@ pub fn tidy_all() {
 /// службой systemd с тем же лимитом памяти, что у плановых задач; итог — журнал и «Нужно тебе».
 pub fn tidy_bg(bot: &str) -> Result<(), String> {
     reg::load(bot).filter(|w| w.bot).ok_or(format!("бота «{bot}» нет"))?;
+    // не расписание, а разовый запуск с лимитом памяти — поэтому не в sched
     let ok = Command::new("systemd-run").args(["--user", "--collect", "--quiet", "-p", "MemoryHigh=2G", "-p", "MemoryMax=2400M",
             "-p", "RuntimeMaxSec=30min", "--", &crate::util::nest_bin(), "bot", "tidy", bot, "--fg"])
         .stdin(std::process::Stdio::null()).output().map(|o| o.status.success()).unwrap_or(false);
