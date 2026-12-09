@@ -28,12 +28,18 @@ fn cap(s: &str) -> String {
 }
 const TEXT_MAX: usize = 8000;
 
+/// Записать сообщение; чужие (новой версии) поля уже лежащего файла сохраняются.
+fn write_item(name: &str, v: serde_json::Value) {
+    let p = dir().join(name);
+    let _ = fs::write(&p, crate::util::merge_keep_unknown(&crate::util::read_json_value(&p), v).to_string());
+}
+
 pub fn add(bot: &str, task: &str, text: &str) {
     let (task, text) = (&crate::util::clip(task, 200), &cap(text));
     let _ = fs::create_dir_all(dir());
     let id = format!("{}-{bot}", now());
     let v = json!({ "bot": bot, "task": task, "text": text, "ts": now() });
-    let _ = fs::write(dir().join(format!("{id}.json")), v.to_string());
+    write_item(&format!("{id}.json"), v);
 }
 
 /// Сообщение с действием «продолжить пространство ws на аккаунте account» (y в экране nest).
@@ -43,7 +49,7 @@ pub fn add_switch(ws: &str, task: &str, text: &str, account: &str) {
     let _ = fs::create_dir_all(dir());
     let id = format!("{}-{ws}", now());
     let v = json!({ "bot": ws, "task": task, "text": text, "ts": now(), "action": "switch", "ws": ws, "account": account });
-    let _ = fs::write(dir().join(format!("{id}.json")), v.to_string());
+    write_item(&format!("{id}.json"), v);
 }
 
 /// Дописать к непрочитанному сообщению бота с той же задачей (одна строка в «Нужно тебе», а не
@@ -51,7 +57,7 @@ pub fn add_switch(ws: &str, task: &str, text: &str, account: &str) {
 pub fn append(bot: &str, task: &str, text: &str) {
     if let Some(i) = all().into_iter().find(|i| i.bot == bot && i.task == task) {
         let v = json!({ "bot": bot, "task": task, "text": cap(&format!("{}\n{text}", i.text)), "ts": now() });
-        let _ = fs::write(dir().join(format!("{}.json", i.id)), v.to_string());
+        write_item(&format!("{}.json", i.id), v);
     } else {
         add(bot, task, text);
     }

@@ -107,6 +107,10 @@ fn from_json(v: &Value) -> Option<Agent> {
 
 pub fn save(a: &Agent) {
     let _ = fs::create_dir_all(agents_dir());
+    save_at(&path(&a.session), a);
+}
+
+fn save_at(p: &std::path::Path, a: &Agent) {
     let v = json!({
         "session": a.session, "ws": a.ws, "cwd": a.cwd, "kind": a.kind, "pid": a.pid,
         "state": a.state.key(), "since": a.since, "task": a.task, "msg": a.msg, "nid": a.nid,
@@ -115,7 +119,7 @@ pub fn save(a: &Agent) {
         "parent": a.ws.as_deref().and_then(crate::reg::load).map(|w| w.parent).unwrap_or_default(),
     });
     // атомарно: tmp → rename, чтобы TUI не прочитал половину файла
-    let p = path(&a.session);
+    let v = crate::util::merge_keep_unknown(&crate::util::read_json_value(p), v);
     let tmp = p.with_extension("tmp");
     if fs::write(&tmp, v.to_string()).is_ok() {
         let _ = fs::rename(tmp, p);
@@ -226,6 +230,20 @@ pub fn touch(a: &mut Agent, st: St) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn save_keeps_unknown() {
+        let d = std::env::temp_dir().join(format!("nest-state-keep-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("s.json");
+        std::fs::write(&p, r#"{"session":"s","future":1}"#).unwrap();
+        let a = super::Agent { session: "s".into(), ws: None, cwd: "/x".into(), kind: "claude".into(), pid: 0,
+            state: super::St::Idle, since: 0, task: "t".into(), msg: String::new(), nid: 0, account: String::new() };
+        super::save_at(&p, &a);
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v["future"], 1);
+        assert_eq!(v["cwd"], "/x");
+        let _ = std::fs::remove_dir_all(&d);
+    }
     #[test]
     fn tokens_short() {
         assert_eq!(super::tokens(180_400), "180K");

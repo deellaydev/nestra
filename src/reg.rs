@@ -69,15 +69,15 @@ pub fn save(w: &Ws) {
     let p = path(&w.name);
     // Дописываем поверх того, что уже лежит в файле: поля, которых эта версия nest не знает
     // (их добавила более новая), сохраняются. Иначе старый хук молча выбрасывал, например, «bot».
-    let mut v: Value = fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str(&t).ok())
-        .filter(Value::is_object).unwrap_or_else(|| json!({}));
+    let mut new = json!({});
     for (k, x) in [("name", json!(w.name)), ("dir", json!(w.dir)), ("created", json!(w.created)),
                    ("agent", json!(w.agent)), ("session", json!(w.session)), ("task", json!(w.task)),
                    ("touched", json!(w.touched)), ("title", json!(w.title)), ("bot", json!(w.bot)),
                    ("profile", json!(w.profile)), ("account", json!(w.account)), ("parent", json!(w.parent)), ("asked", json!(w.asked)),
                    ("side_off", json!(w.side_off))] {
-        v[k] = x;
+        new[k] = x;
     }
+    let v = crate::util::merge_keep_unknown(&crate::util::read_json_value(&p), new);
     let tmp = p.with_extension("tmp");
     if fs::write(&tmp, v.to_string()).is_ok() {
         let _ = fs::rename(tmp, p);

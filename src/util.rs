@@ -398,9 +398,30 @@ fn ymd(l: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
+/// Файл nest, который пишется целиком из структуры: ключи `new` поверх `old`, ключи только из `old`
+/// (их добавила более новая версия nest) сохраняются. Только верхний уровень; `old` не объект — как пустой.
+pub fn merge_keep_unknown(old: &serde_json::Value, new: serde_json::Value) -> serde_json::Value {
+    let mut out = if old.is_object() { old.clone() } else { serde_json::json!({}) };
+    match (out.as_object_mut(), new) {
+        (Some(o), serde_json::Value::Object(n)) => { o.extend(n); out }
+        (_, n) => n,
+    }
+}
+
+/// Прочитать JSON-файл как есть; нет файла или битый — `null` (для merge_keep_unknown это пустой объект).
+pub fn read_json_value(p: &std::path::Path) -> serde_json::Value {
+    fs::read_to_string(p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(serde_json::Value::Null)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn keeps_unknown() {
+        use serde_json::json;
+        let old = json!({"a":1,"future":{"x":2}}); let new = json!({"a":5,"b":3});
+        assert_eq!(merge_keep_unknown(&old, new), json!({"a":5,"b":3,"future":{"x":2}}));
+        assert_eq!(merge_keep_unknown(&json!("junk"), json!({"a":1})), json!({"a":1}));
+    }
     #[test] fn note_args_match_old() {
         let n = Note { title: "t", body: "b", urg: Some(Urg::Critical), icon: Some("utilities-terminal"), tag: Some("x:y") };
         assert_eq!(note_args(&n), ["-a","nest","-i","utilities-terminal","-u","critical","-h","x:y","t","b"]);
