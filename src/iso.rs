@@ -522,7 +522,7 @@ pub fn check(c: &Ctx, argv: &[String], env: &[(String, String)], stdin: &str) ->
         ["ls", "--on", h] | ["ls", "--json", "--on", h] => c.there(h)?,
         ["send", n, _, ..] | ["wait", n] | ["wait", n, "--timeout", _] | ["last", n]
         | ["kill" | "sleep" | "wake", n] => c.own_ws_or_there(n)?,
-        ["bot", "every", b, _, _, ..] | ["bot", "jobs", b] | ["bot", "off" | "last", b, _] => c.own_ws(b)?,
+        ["bot", "every", b, _, _, ..] | ["bot", "jobs" | "tidy", b] | ["bot", "off" | "last", b, _] => c.own_ws(b)?,
         ["new", name, rest @ ..] => {
             // --on: папку, аккаунт и имя проверит nest той машины (from_remote) — по её дому ag-<профиль>
             let on = rest.iter().take_while(|x| **x != "--").any(|x| *x == "--on");
@@ -924,7 +924,7 @@ mod tests {
     fn whitelist() {
         for ok in [&["ls"][..], &["ls", "--json"], &["send", "mine", "привет"], &["wait", "mine", "--timeout", "5"],
                    &["last", "mine"], &["kill", "mine"], &["sleep", "mine"], &["wake", "mine"], &["bot", "jobs", "mybot"],
-                   &["bot", "every", "mybot", "будни 09:00", "сводка"], &["bot", "off", "mybot", "1"], &["bot", "list"],
+                   &["bot", "every", "mybot", "будни 09:00", "сводка"], &["bot", "off", "mybot", "1"], &["bot", "list"], &["bot", "tidy", "mybot"],
                    &["hook", "claude", "--account", "n-claude"], &["statusline", "--account", "n-claude"], &["new", "w"]] {
             assert!(run(ok, &[]).is_ok(), "{ok:?}: {:?}", run(ok, &[]));
         }
@@ -937,6 +937,7 @@ mod tests {
     #[test]
     fn foreign() {
         for bad in [&["send", "his", "x"][..], &["last", "his"], &["kill", "nope"], &["bot", "jobs", "hisbot"],
+                    &["bot", "tidy", "hisbot"], &["bot", "tidy", "mybot", "--fg"], &["bot", "tidy", "--all"],
                     &["hook"], &["hook", "claude"], &["hook", "codex"], &["hook", "claude", "--account", "claude"],
                     &["statusline"], &["new", "his"], &["new", "w", "--profile", "deellay"], &["new", "w", "--account", "claude"],
                     &["new", "w", "/home/deellay/projects"], &["new", "w", "../../../deellay"], &["new", "w", "--on", "-oX"],

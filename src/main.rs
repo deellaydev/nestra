@@ -228,6 +228,17 @@ fn main() {
             Ok(()) => { println!("задача {n} бота «{bot}» убрана"); 0 }
             Err(e) => { eprintln!("nest: {e}"); 1 }
         },
+        // уборка памяти бота (bots.rs): --all — таймер nest-memtidy (только выше порога), --fg — сама уборка
+        ["bot", "tidy", "--all"] => { bots::tidy_all(); 0 }
+        ["bot", "tidy", bot, "--fg"] => match bots::tidy(bot, true) {
+            Ok(Some(st)) => { println!("уборка памяти бота «{bot}»: {st}"); 0 }
+            Ok(None) => { println!("уборка памяти бота «{bot}» уже идёт"); 0 }
+            Err(e) => { eprintln!("nest: {e}"); 1 }
+        },
+        ["bot", "tidy", bot] => match bots::tidy_bg(bot) {
+            Ok(()) => { println!("уборка памяти бота «{bot}» запущена — итог в его журнале (и в «Нужно тебе», если есть вопросы)"); 0 }
+            Err(e) => { eprintln!("nest: {e}"); 1 }
+        },
         ["bot", "list"] | ["bots"] => {
             for w in reg::all().into_iter().filter(|w| w.bot && iso::shown(&w.profile_name())) {
                 println!("{:<16} {:<10} {:<8} {:<12} задач: {}  {}", w.name, w.profile_name(), agents::Kind::parse(&w.agent).title(),
@@ -352,6 +363,7 @@ fn help() {
                                           новый бот; в первом разговоре он спросит, чем заниматься
   nest bot every <бот> «когда» <задача>   по расписанию: «будни 09:00», «ежедневно 21:00», «каждый час»
   nest bot jobs <бот> · nest bot off <бот> <номер> · nest bot list
+  nest bot tidy <бот>                     уборка памяти сейчас (ночью — сама, если MEMORY.md больше nest config memory-tidy)
   nest bot last <бот> <номер>              итог последнего запуска задачи (тихо / ответ / упал) и ответ
   nest run <бот> <номер|задача>            запустить сейчас без окна (ответ — в журнал и «Нужно тебе»)
   nest inbox                               сообщения ботов («Нужно тебе»)

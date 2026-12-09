@@ -287,6 +287,7 @@ struct Data {
     limits: Vec<crate::limits::Seen>,
     mcp: Vec<String>,
     context: String, // «контекст 180K / 1M · сжатие 200K» — разговор самого бота (state::context)
+    memory: (usize, usize), // MEMORY.md бота: символы, порог уборки (bots::tidy_limit; 0 — выкл)
     docker: (String, bool), // Docker профиля бота: «3 ▲ · 1.2 ГБ» / «спит»; работает ли
     missing: bool, // бота нет в реестре
 }
@@ -321,7 +322,8 @@ fn load(bot: &str) -> Data {
         let ok = at.is_dir();
         (p, ok)
     }).collect();
-    let mut d = Data { items, jobs, projects, ..Default::default() };
+    let memory = (crate::bots::memory_size(Path::new(&w.dir)), crate::bots::tidy_limit());
+    let mut d = Data { items, jobs, projects, memory, ..Default::default() };
     let sid = agents.iter().find(|a| a.ws.as_deref() == Some(bot)).map(|a| a.session.clone()).unwrap_or_else(|| w.session.clone());
     if let Some((used, size)) = state::context(&sid) {
         d.context = format!("{}{}", state::tokens(used), if size > 0 { format!(" / {}", state::tokens(size)) } else { String::new() });
@@ -350,7 +352,7 @@ fn files_of(bot: &str) -> Vec<PathBuf> {
                      crate::util::state_dir().join("events"), crate::util::state_dir().join("limits")];
     if let Some(w) = reg::load(bot) {
         let d = Path::new(&w.dir);
-        v.extend([d.join("jobs"), d.join(".mcp.json"), d.join(".claude/settings.local.json"), d.join(".codex/config.toml"), d.join("projects.md")]);
+        v.extend([d.join("jobs"), d.join("MEMORY.md"), d.join(".mcp.json"), d.join(".claude/settings.local.json"), d.join(".codex/config.toml"), d.join("projects.md")]);
         v.push(crate::docker::pidfile(&w.profile_name())); // dockerd профиля поднялся / ушёл
         if let Some(a) = w.account() {
             v.push(a.claude_json());
@@ -384,6 +386,13 @@ fn parse_next(bot: &str, text: &str) -> HashMap<u32, u64> {
 }
 
 /// «Mon..Fri *-*-* 09:00» → «будни 09:00» — как его задают в `nest bot every`.
+/// Символы коротко: 850, 3,1K, 12K.
+fn chars(n: usize) -> String {
+    if n < 1000 { n.to_string() }
+    else if n < 10_000 { format!("{:.1}K", n as f64 / 1000.0).replace(".0K", "K").replace('.', ",") }
+    else { format!("{}K", (n + 500) / 1000) }
+}
+
 pub fn human_spec(spec: &str) -> String {
     let s = spec.trim();
     if s == "hourly" { return "каждый час".into(); }
@@ -654,6 +663,11 @@ fn draw(f: &mut Frame, app: &mut App) {
     if !d.context.is_empty() {
         foot.push(Line::from(vec![Span::styled(" контекст ", muted), Span::raw(style::cut(&d.context, w.saturating_sub(10)))]));
     }
+    if d.memory.0 > 0 {
+        // выше порога — ночью бот её уберёт (nest bot tidy — сейчас)
+        let over = d.memory.1 > 0 && d.memory.0 > d.memory.1;
+        foot.push(Line::from(vec![lab("память"), Span::styled(chars(d.memory.0), if over { style::fg(c, "yellow") } else { Style::new() })]));
+    }
     let mcp = if d.mcp.is_empty() { "нет".to_string() } else { d.mcp.join(", ") };
     foot.push(Line::from(vec![lab("MCP"), Span::styled(style::cut(&mcp, w.saturating_sub(9)), if d.mcp.is_empty() { muted } else { Style::new() })]));
     if !d.docker.0.is_empty() {
@@ -754,6 +768,11 @@ fn draw(f: &mut Frame, app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_chars() {
+        assert_eq!([chars(850), chars(3100), chars(3000), chars(3149), chars(12_400)], ["850", "3,1K", "3K", "3,1K", "12K"]);
+    }
 
     #[test]
     fn plan_widths() {
