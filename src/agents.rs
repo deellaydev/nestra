@@ -65,15 +65,21 @@ impl Kind {
     /// одобрение по запросу и проверяющий auto_review вместо человека (= «Approve for me» в /status;
     /// документированный аналог auto mode, codex 0.174). Пропуск разрешений (bypassPermissions,
     /// --dangerously-bypass-…, --yolo, approval never) — никогда.
-    fn flags(&self, auto: bool, dir: &str, model: &str) -> String {
-        // модель (nest new --model): проверена valid_model, кавычки — на всякий случай
+    /// compact — окно авто-сжатия в токенах (0 — стандарт агента): `compact_for`;
+    /// model — модель (nest new --model, проверена valid_model; пусто — по умолчанию агента).
+    fn flags(&self, auto: bool, dir: &str, compact: u64, model: &str) -> String {
         let m = if model.is_empty() { String::new() } else { format!(" --model {}", sh_quote(model)) };
-        let f = self.flags_mode(auto, dir);
+        let f = self.flags_mode(auto, dir, compact);
         if matches!(self, Kind::Cmd(_)) { f } else { f + &m }
     }
-    fn flags_mode(&self, auto: bool, dir: &str) -> String {
+    fn flags_mode(&self, auto: bool, dir: &str, compact: u64) -> String {
         match self {
-            Kind::Claude if auto => " --permission-mode auto".into(),
+            Kind::Claude => {
+                let mut f = if auto { " --permission-mode auto".to_string() } else { String::new() };
+                // флаг, а не env: виден в ps, проходит через ccs ("$@") и при --resume (claude 2.1.332)
+                if compact > 0 { f.push_str(&format!(" --autocompact {compact}")); }
+                f
+            }
             Kind::Codex => {
                 // -c, а не запись в config.toml аккаунта: на этот запуск, файл владельца не трогаем.
                 // Таблицей целиком: в точечном ключе (projects."<путь>".…) codex режет путь по точкам (.wt).
@@ -90,6 +96,7 @@ impl Kind {
                 if auto {
                     f.push_str(" --sandbox workspace-write --ask-for-approval on-request -c approvals_reviewer=auto_review");
                 }
+                if compact > 0 { f.push_str(&format!(" -c model_auto_compact_token_limit={compact}")); }
                 f
             }
             _ => String::new(),
@@ -97,8 +104,8 @@ impl Kind {
     }
     /// Команда для нового разговора в папке dir; prompt — первое сообщение (для своей команды не нужен);
     /// auto — в auto mode (воркер бота).
-    pub fn start(&self, prompt: &str, auto: bool, dir: &str, model: &str) -> String {
-        let flags = self.flags(auto, dir, model);
+    pub fn start(&self, prompt: &str, auto: bool, dir: &str, compact: u64, model: &str) -> String {
+        let flags = self.flags(auto, dir, compact, model);
         let with = |bin: &str| {
             if prompt.trim().is_empty() { format!("{bin}{flags}") } else { format!("{bin}{flags} {}", sh_quote(prompt.trim())) }
         };
@@ -110,9 +117,9 @@ impl Kind {
     }
     /// Команда, чтобы продолжить тот же разговор; None — продолжить нельзя (своя команда).
     /// Режим разрешений при --resume не наследуется — у воркера его надо передать снова.
-    pub fn resume(&self, session: &str, auto: bool, dir: &str, model: &str) -> Option<String> {
+    pub fn resume(&self, session: &str, auto: bool, dir: &str, compact: u64, model: &str) -> Option<String> {
         let safe = !session.is_empty() && session.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
-        let flags = self.flags(auto, dir, model);
+        let flags = self.flags(auto, dir, compact, model);
         match self {
             Kind::Claude if safe => Some(format!("ccs{flags} --resume {session}")),
             // cxs resume … → codex resume --no-daemon …: флаги — после resume
@@ -136,6 +143,22 @@ pub fn valid_model(m: &str, kind: Option<&Kind>) -> bool {
     }
 }
 
+/// Окно авто-сжатия разговора (токены; 0 — стандарт агента): ботам — `nest config compact-bot`
+/// (по умолчанию 200000: бот живёт в одной сессии днями, а каждый ответ перечитывает весь контекст),
+/// остальным — `compact-worker` (по умолчанию стандарт).
+pub fn compact_for(bot: bool) -> u64 {
+    let (key, def) = if bot { ("compact-bot", 200_000) } else { ("compact-worker", 0) };
+    crate::autosleep::get(key).and_then(|v| parse_compact(&v)).unwrap_or(def)
+}
+
+/// «200000», «200k», «1m», «off»/«0» → токены; меньше 100k Claude Code не принимает — None.
+pub fn parse_compact(v: &str) -> Option<u64> {
+    let v = v.trim().to_lowercase();
+    if v == "off" || v == "0" { return Some(0); }
+    let (n, mul) = if let Some(n) = v.strip_suffix('k') { (n, 1_000) } else if let Some(n) = v.strip_suffix('m') { (n, 1_000_000) } else { (v.as_str(), 1) };
+    n.trim().parse::<u64>().ok().map(|n| n * mul).filter(|&n| n >= 100_000)
+}
+
 /// Строка для sh в одинарных кавычках.
 pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
@@ -147,14 +170,14 @@ mod tests {
     #[test]
     fn codex_trust_and_auto() {
         let d = "/nonexistent/a.wt/x\"y";
-        let s = Kind::Codex.start("", false, d, "");
+        let s = Kind::Codex.start("", false, d, 0, "");
         assert_eq!(s, r#"cxs -c 'projects={"/nonexistent/a.wt/x\"y"={trust_level="trusted"}}'"#);
-        let r = Kind::Codex.resume("abc-1", true, "/p", "").unwrap();
+        let r = Kind::Codex.resume("abc-1", true, "/p", 0, "").unwrap();
         assert_eq!(r, "cxs resume -c 'projects={\"/p\"={trust_level=\"trusted\"}}' --sandbox workspace-write \
                        --ask-for-approval on-request -c approvals_reviewer=auto_review abc-1");
         // Claude: доверие — util::trust, флагов без auto нет
-        assert_eq!(Kind::Claude.start("", false, "/p", ""), "ccs");
-        assert_eq!(Kind::Claude.resume("a", true, "/p", "").unwrap(), "ccs --permission-mode auto --resume a");
+        assert_eq!(Kind::Claude.start("", false, "/p", 0, ""), "ccs");
+        assert_eq!(Kind::Claude.resume("a", true, "/p", 0, "").unwrap(), "ccs --permission-mode auto --resume a");
         for f in ["bypass", "dangerously", "yolo", "never", "danger-full-access"] {
             assert!(!r.contains(f));
         }
@@ -164,10 +187,12 @@ mod tests {
     fn model_flags() {
         use super::valid_model;
         // Claude: --model перед задачей и перед --resume; Codex: после resume, перед id
-        assert_eq!(Kind::Claude.start("hi", true, "/p", "opus"), "ccs --permission-mode auto --model 'opus' 'hi'");
-        assert_eq!(Kind::Claude.resume("a", false, "/p", "claude-sonnet-5-5").unwrap(), "ccs --model 'claude-sonnet-5-5' --resume a");
-        assert!(Kind::Codex.resume("b", false, "/p", "gpt-6.2-sol").unwrap().ends_with(" --model 'gpt-6.2-sol' b"));
-        assert_eq!(Kind::Cmd("htop".into()).start("", false, "/p", "opus"), "htop");
+        assert_eq!(Kind::Claude.start("hi", true, "/p", 0, "opus"), "ccs --permission-mode auto --model 'opus' 'hi'");
+        assert_eq!(Kind::Claude.resume("a", false, "/p", 0, "claude-sonnet-5-5").unwrap(), "ccs --model 'claude-sonnet-5-5' --resume a");
+        assert!(Kind::Codex.resume("b", false, "/p", 0, "gpt-6.2-sol").unwrap().ends_with(" --model 'gpt-6.2-sol' b"));
+        assert_eq!(Kind::Cmd("htop".into()).start("", false, "/p", 0, "opus"), "htop");
+        // вместе со сжатием бота: оба флага
+        assert_eq!(Kind::Claude.resume("a", false, "/p", 200_000, "sonnet").unwrap(), "ccs --autocompact 200000 --model 'sonnet' --resume a");
         for ok in ["opus", "sonnet", "haiku", "fable", "claude-opus-5-5", "claude-haiku-4-5-20251001"] {
             assert!(valid_model(ok, Some(&Kind::Claude)) && valid_model(ok, None), "{ok}");
         }
@@ -177,5 +202,23 @@ mod tests {
         }
         assert!(!valid_model("opus", Some(&Kind::Codex)) && !valid_model("gpt-5", Some(&Kind::Claude)));
         assert!(!valid_model(&format!("claude-{}", "a".repeat(60)), None));
+    }
+
+    #[test]
+    fn compact_window() {
+        // бот: окно и при запуске, и при --resume; воркер (0) — без флага
+        assert_eq!(Kind::Claude.start("привет", false, "/p", 200_000, ""), "ccs --autocompact 200000 'привет'");
+        assert_eq!(Kind::Claude.resume("a", false, "/p", 200_000, "").unwrap(), "ccs --autocompact 200000 --resume a");
+        assert_eq!(Kind::Claude.resume("a", true, "/p", 0, "").unwrap(), "ccs --permission-mode auto --resume a");
+        let r = Kind::Codex.resume("b", false, "/p", 150_000, "").unwrap();
+        assert!(r.starts_with("cxs resume ") && r.ends_with(" -c model_auto_compact_token_limit=150000 b"), "{r}");
+        assert!(!Kind::Codex.start("", true, "/p", 0, "").contains("compact"));
+        assert_eq!(Kind::Cmd("htop".into()).start("", false, "/p", 200_000, ""), "htop");
+        assert_eq!(super::parse_compact("200k"), Some(200_000));
+        assert_eq!(super::parse_compact("1M"), Some(1_000_000));
+        assert_eq!(super::parse_compact("150000"), Some(150_000));
+        assert_eq!(super::parse_compact("off"), Some(0));
+        assert_eq!(super::parse_compact("50k"), None);
+        assert_eq!(super::parse_compact("abc"), None);
     }
 }

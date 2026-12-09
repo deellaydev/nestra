@@ -287,6 +287,7 @@ struct Data {
     login: (String, &'static str),
     limits: Vec<crate::limits::Seen>,
     mcp: Vec<String>,
+    context: String, // «контекст 180K / 1M · сжатие 200K» — разговор самого бота (state::context)
     docker: (String, bool), // Docker профиля бота: «3 ▲ · 1.2 ГБ» / «спит»; работает ли
     missing: bool, // бота нет в реестре
 }
@@ -323,6 +324,12 @@ fn load(bot: &str) -> Data {
         (p, ok)
     }).collect();
     let mut d = Data { items, jobs, projects, ..Default::default() };
+    let sid = agents.iter().find(|a| a.ws.as_deref() == Some(bot)).map(|a| a.session.clone()).unwrap_or_else(|| w.session.clone());
+    if let Some((used, size)) = state::context(&sid) {
+        d.context = format!("{}{}", state::tokens(used), if size > 0 { format!(" / {}", state::tokens(size)) } else { String::new() });
+        let c = crate::agents::compact_for(true);
+        if c > 0 { d.context.push_str(&format!(" · сжатие {}", state::tokens(c))); }
+    }
     if let Some(acc) = w.account() {
         let i = crate::accinfo::get(&acc);
         d.account = acc.name.clone();
@@ -645,6 +652,9 @@ fn draw(f: &mut Frame, app: &mut App) {
             Span::styled("▱".repeat(n - fill), style::border(c)),
             Span::styled(format!(" {:>3.0}%", used), style::fg(c, k)),
         ], right, w, Style::new()));
+    }
+    if !d.context.is_empty() {
+        foot.push(Line::from(vec![Span::styled(" контекст ", muted), Span::raw(style::cut(&d.context, w.saturating_sub(10)))]));
     }
     let mcp = if d.mcp.is_empty() { "нет".to_string() } else { d.mcp.join(", ") };
     foot.push(Line::from(vec![lab("MCP"), Span::styled(style::cut(&mcp, w.saturating_sub(9)), if d.mcp.is_empty() { muted } else { Style::new() })]));

@@ -82,7 +82,20 @@ pub fn config_cli(args: &[&str]) -> i32 {
             println!("{k} = {v}");
             0
         }
-        _ => { eprintln!("nest config [sleep-after <30m|1h|0>] · [mobile-login|mobile-host <значение|auto>]"); 2 }
+        // окно авто-сжатия разговора (agents::compact_for): ботам и остальным
+        [k @ ("compact-bot" | "compact-worker")] => {
+            let n = crate::agents::compact_for(*k == "compact-bot");
+            println!("{k} = {}", if n == 0 { "off (стандарт агента)".into() } else { n.to_string() });
+            0
+        }
+        [k @ ("compact-bot" | "compact-worker"), v] => {
+            let Some(n) = crate::agents::parse_compact(v) else { eprintln!("nest: {k} — токены ≥ 100000 (200000, 200k) или off"); return 2 };
+            let val = if n == 0 { "off".to_string() } else { n.to_string() };
+            if let Err(e) = set(k, &val) { eprintln!("nest: {e}"); return 1; }
+            println!("{k} = {val} (со следующего запуска или пробуждения агента)");
+            0
+        }
+        _ => { eprintln!("nest config [sleep-after <30m|1h|0>] · [mobile-login|mobile-host <значение|auto>] · [compact-bot|compact-worker <200k|off>]"); 2 }
     }
 }
 

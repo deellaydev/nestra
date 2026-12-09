@@ -46,6 +46,7 @@ fn rules(name: &str, projects: &str) -> String {
   дождись `nest wait <имя>`, проверь результат. Это твои агенты: в nest они под тобой, и nest сам
   пишет тебе строкой «[nest] воркер <имя>: готово / ждёт тебя / закрылся / упал» — ответ смотри
   `nest last <имя>`, а ждущего разрешения не разрешай сам: скажи владельцу.
+- Владелец просит «оптимизируй <репо>» — отдай воркеру задачу по навыку optimize-agent-files.
 
 ## Проекты
 - `projects.md` — проекты, с которыми ты работаешь (nest показывает их в панели твоего окна). На проект:
@@ -70,6 +71,33 @@ fn rules(name: &str, projects: &str) -> String {
 Когда владелец ответит, запиши `SOUL.md`: первой строкой — для чего ты; `## Как я работаю` — где
 смотришь и куда пишешь; `## Никогда` — запреты. Если напрашивается расписание — предложи его.
 "#)
+}
+
+/// Подсказка сжатию разговора (Claude Code берёт раздел «# Compact instructions» из CLAUDE.md;
+/// у бота CLAUDE.md = @AGENTS.md, и после сжатия он перечитывается). Только в AGENTS.md бота, не в
+/// глобальной памяти аккаунта: её читают и воркеры, а им «каких воркеров ждёшь» ни к чему.
+const COMPACT_HINT: &str = "
+<!-- nest:compact — добавил nest; правь как хочешь, nest больше не тронет (раздел уже есть) -->
+# Compact instructions
+При сжатии разговора в сводке обязательно сохрани:
+- каких воркеров ты ждёшь и зачем (имя, задача, что сделать с результатом);
+- что ждёт ответа владельца (вопросы, разрешения, предложения);
+- текущую задачу и следующий шаг;
+- решения владельца из этого разговора, ещё не записанные в MEMORY.md.
+";
+
+/// Существующему боту — дописать раздел «# Compact instructions» в AGENTS.md, если его нет (один раз:
+/// есть заголовок или маркер — не трогаем; удалил владелец и маркер, и заголовок — допишется снова).
+pub fn ensure_compact_hint(dir: &std::path::Path) {
+    let f = dir.join("AGENTS.md");
+    let Ok(text) = crate::iso::read(&f) else { return };
+    if has_compact(&text) { return; }
+    let sep = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
+    let _ = crate::iso::append(&f, &format!("{sep}{COMPACT_HINT}"));
+}
+
+fn has_compact(text: &str) -> bool {
+    text.contains("<!-- nest:compact") || text.lines().any(|l| l.trim().eq_ignore_ascii_case("# compact instructions"))
 }
 
 fn settings() -> Value {
@@ -116,7 +144,7 @@ pub fn create(name: &str, kind: &Kind, profile: &str, account: &str) -> Result<P
     write_new("SOUL.md", &format!("# {name}\n\n{STARTER_SOUL}\n"));
     write_new("projects.md", "# Проекты\n\nНа проект: `## <имя>`, ниже `- путь: …`, `- remote: …`, `- что делаю: …`.\n");
     write_new("MEMORY.md", "# Память\n\nОдна строка — один факт, новые сверху. Подробности — memory/<тема>.md.\n");
-    let _ = crate::iso::write(&dir.join("AGENTS.md"), rules(name, &crate::profile::get(profile).projects));
+    let _ = crate::iso::write(&dir.join("AGENTS.md"), rules(name, &crate::profile::get(profile).projects) + COMPACT_HINT);
     let _ = crate::iso::write(&dir.join("CLAUDE.md"), "@AGENTS.md\n");
     let _ = crate::iso::write(&dir.join(".claude/settings.json"), serde_json::to_string_pretty(&settings()).unwrap() + "\n");
     let _ = crate::iso::write(&dir.join(".gitignore"), "jobs/*.last\n");
@@ -133,7 +161,7 @@ pub fn create(name: &str, kind: &Kind, profile: &str, account: &str) -> Result<P
                  profile: profile.into(), account: acc.name.clone(), parent: String::new(), asked: now(), side_off: false };
     reg::save(&w);
     // первый разговор: бот здоровается и спрашивает, чем будет заниматься (см. AGENTS.md)
-    let cmd = format!("{}; exec bash", kind.start("Ты только что создан. Поздоровайся и спроси, чем будешь заниматься.", false, &d, ""));
+    let cmd = format!("{}; exec bash", kind.start("Ты только что создан. Поздоровайся и спроси, чем будешь заниматься.", false, &d, crate::agents::compact_for(true), ""));
     crate::tmux::new_session(name, &d, &cmd, &w.env())?;
     Ok(dir)
 }
@@ -423,5 +451,32 @@ mod tests {
                                    remote: "git@gitlab.com:x/h-story.git".into(), note: "сюжет и сборки".into() });
         assert_eq!((v[1].name.as_str(), v[1].path.as_str(), v[1].note.as_str()), ("site", "~/projects/site", "https://example.com/repo"));
         assert!(parse_projects("").is_empty() && parse_projects("просто текст\n- a: b").is_empty());
+    }
+
+    #[test]
+    fn compact_hint_once() {
+        let d = std::env::temp_dir().join(format!("nest-compact-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("AGENTS.md");
+        // старый бот без раздела: дописать один раз, текст владельца — как был
+        std::fs::write(&f, "# бот\nмоё правило").unwrap();
+        ensure_compact_hint(&d);
+        ensure_compact_hint(&d);
+        let t = std::fs::read_to_string(&f).unwrap();
+        assert!(t.starts_with("# бот\nмоё правило\n\n<!-- nest:compact"), "{t}");
+        assert_eq!(t.matches("# Compact instructions").count(), 1);
+        // новый бот: шаблон уже с разделом — не дописывается
+        std::fs::write(&f, rules("b", "~/p") + COMPACT_HINT).unwrap();
+        ensure_compact_hint(&d);
+        assert_eq!(std::fs::read_to_string(&f).unwrap().matches("Compact instructions").count(), 1);
+        // свой раздел владельца (без маркера) — не трогаем
+        std::fs::write(&f, "x\n# compact instructions\nсвоё\n").unwrap();
+        ensure_compact_hint(&d);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "x\n# compact instructions\nсвоё\n");
+        // AGENTS.md нет — не создаём
+        std::fs::remove_file(&f).unwrap();
+        ensure_compact_hint(&d);
+        assert!(!f.exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

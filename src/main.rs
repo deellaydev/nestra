@@ -610,19 +610,23 @@ fn model_tag(name: &str) -> String {
 fn ls() {
     let sessions = tmux::sessions();
     let agents = state::all();
+    // «контекст 180K» — сколько токенов перечитывает каждый ответ (строка статуса Claude, state::context)
+    let ctx = |sid: &str| state::context(sid).map(|(u, _)| format!("контекст {}", state::tokens(u))).unwrap_or_default();
     for s in &sessions {
         let a = agents.iter().find(|a| a.ws.as_deref() == Some(s.name.as_str()));
         let st = a.map(|a| a.state.label()).unwrap_or("оболочка");
         let since = a.map(|a| a.since).unwrap_or(s.created);
-        let prof = reg::load(&s.name).map(|w| w.profile_name()).unwrap_or_else(|| profile::DEFAULT.into());
+        let w = reg::load(&s.name);
+        let prof = w.as_ref().map(|w| w.profile_name()).unwrap_or_else(|| profile::DEFAULT.into());
         if !iso::shown(&prof) { continue; }
-        println!("{:<20} {:<10} {:<10} {:>4}  {}{}", s.name, clip(&prof, 10), st, age(since), clip(&s.path, 60), model_tag(&s.name));
+        let sid = a.map(|a| a.session.clone()).or_else(|| w.map(|w| w.session)).unwrap_or_default();
+        println!("{:<20} {:<10} {:<10} {:>4}  {:<14} {}{}", s.name, clip(&prof, 10), st, age(since), ctx(&sid), clip(&s.path, 60), model_tag(&s.name));
     }
     for w in reg::all().iter().filter(|w| !sessions.iter().any(|s| s.name == w.name) && iso::shown(&w.profile_name())) {
-        println!("{:<20} {:<10} {:<10} {:>4}  {}{}", w.name, clip(&w.profile_name(), 10), "спит", age(w.touched.max(w.created)), clip(&w.dir, 60), model_tag(&w.name));
+        println!("{:<20} {:<10} {:<10} {:>4}  {:<14} {}{}", w.name, clip(&w.profile_name(), 10), "спит", age(w.touched.max(w.created)), ctx(&w.session), clip(&w.dir, 60), model_tag(&w.name));
     }
     for a in agents.iter().filter(|a| a.ws.as_ref().map(|w| !sessions.iter().any(|s| &s.name == w)).unwrap_or(true) && iso::shown(&a.profile())) {
-        println!("{:<20} {:<10} {:<10} {:>4}  {} (обычный терминал)", clip(&a.name(), 20), clip(&a.profile(), 10), a.state.label(), age(a.since), clip(&a.cwd, 60));
+        println!("{:<20} {:<10} {:<10} {:>4}  {:<14} {} (обычный терминал)", clip(&a.name(), 20), clip(&a.profile(), 10), a.state.label(), age(a.since), ctx(&a.session), clip(&a.cwd, 60));
     }
 }
 

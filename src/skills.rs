@@ -1,4 +1,6 @@
 // Общие скиллы и плагины Claude — как правила (rules.rs): одно место хранения, nest разносит по аккаунтам.
+//   СИСТЕМНЫЕ скиллы — из репозитория delyos (files/nest/skills → install.sh → /usr/share/delyos/nest/skills):
+//   во все аккаунты, ссылкой туда же; одноимённый скилл владельца (общий или профиля) побеждает.
 //   СКИЛЛЫ: ~/.config/nest/skills/<имя>/ (все профили) и ~/.config/nest/skills-<профиль>/<имя>/ (профиль;
 //   при одинаковом имени побеждает профиль). Рядом с папкой — <имя>.source: откуда взят (url, путь в репо,
 //   коммит, когда). В каждом Claude-аккаунте — ссылка <CLAUDE_CONFIG_DIR>/skills/<имя> → папка хранения
@@ -40,6 +42,11 @@ fn plugins_file(profile: Option<&str>) -> PathBuf {
     }
 }
 
+/// Системные скиллы из delyos (root 644). NEST_SKILLS_SYSTEM — подмена для проверок.
+pub fn system_store() -> PathBuf {
+    std::env::var_os("NEST_SKILLS_SYSTEM").map(PathBuf::from).unwrap_or_else(|| "/usr/share/delyos/nest/skills".into())
+}
+
 /// Клоны репозиториев скиллов (только читаем оттуда; можно удалить — склонируется заново).
 fn cache_dir() -> PathBuf {
     std::env::var("XDG_CACHE_HOME").map(PathBuf::from).unwrap_or_else(|_| home().join(".cache")).join("nest/skills-src")
@@ -58,8 +65,12 @@ fn valid(name: &str) -> bool {
 
 /// Скиллы уровня: имя → папка (только папки с SKILL.md).
 pub fn list(profile: Option<&str>) -> BTreeMap<String, PathBuf> {
+    scan(&store(profile))
+}
+
+fn scan(dir: &Path) -> BTreeMap<String, PathBuf> {
     let mut out = BTreeMap::new();
-    let Ok(rd) = fs::read_dir(store(profile)) else { return out };
+    let Ok(rd) = fs::read_dir(dir) else { return out };
     for e in rd.flatten() {
         let p = e.path();
         let name = e.file_name().to_string_lossy().into_owned();
@@ -70,17 +81,19 @@ pub fn list(profile: Option<&str>) -> BTreeMap<String, PathBuf> {
     out
 }
 
-/// Что получают аккаунты профиля: общие, поверх — профиля.
+/// Что получают аккаунты профиля: системные, поверх — общие владельца, поверх — профиля.
 pub fn wanted(profile: &str) -> BTreeMap<String, PathBuf> {
-    let mut m = list(None);
+    let mut m = scan(&system_store());
+    m.extend(list(None));
     m.extend(list(Some(profile)));
     m
 }
 
-/// Ссылка ведёт в наше хранилище (~/.config/nest/skills*/…)?
+/// Ссылка ведёт в наше хранилище (~/.config/nest/skills*/… или системные)?
 fn ours(link: &Path) -> Option<PathBuf> {
     let t = fs::read_link(link).ok()?;
     let parent = t.parent()?;
+    if parent == system_store() { return Some(t); }
     let base = parent.file_name()?.to_string_lossy().into_owned();
     (parent.parent()? == conf_dir() && (base == "skills" || base.starts_with("skills-"))).then_some(t)
 }
@@ -690,6 +703,9 @@ fn rm(name: &str, prof: Option<&str>) -> Result<(), String> {
 }
 
 fn show() {
+    let sys = scan(&system_store());
+    println!("скиллы системные (delyos) — {}", tilde(&system_store()));
+    println!("  {}", if sys.is_empty() { "—".into() } else { sys.keys().cloned().collect::<Vec<_>>().join(", ") });
     for lvl in levels() {
         let l = lvl.as_deref();
         let items = list(l);
@@ -1255,4 +1271,42 @@ pub fn summary(profile: &str) -> String {
     if p > 0 { s.push_str(&format!(" + {p} профиля")); }
     s.push_str(&format!(" · плагины: {}", if pl.is_empty() { "—".into() } else { pl.join(", ") }));
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const OPTIMIZE: &str = include_str!("../../../files/nest/skills/optimize-agent-files/SKILL.md");
+
+    #[test]
+    fn system_skill_linked() {
+        // только NEST_SKILLS_SYSTEM (его читает лишь этот модуль); аккаунт — во временной папке
+        let tmp = std::env::temp_dir().join(format!("nest-skills-test-{}", std::process::id()));
+        let (sys, acc_dir) = (tmp.join("sys"), tmp.join("acc"));
+        fs::create_dir_all(sys.join("optimize-agent-files")).unwrap();
+        fs::write(sys.join("optimize-agent-files/SKILL.md"), OPTIMIZE).unwrap();
+        fs::create_dir_all(&acc_dir).unwrap();
+        std::env::set_var("NEST_SKILLS_SYSTEM", &sys);
+        let acc = Account { name: "t".into(), agent: "claude".into(), profile: "nest-test-none".into(), dir: Some(acc_dir.clone()) };
+        let link = acc_dir.join("skills/optimize-agent-files");
+        let r = sync(&acc, false);
+        assert!(r.changed.contains(&"+optimize-agent-files".to_string()), "{:?}", r.changed);
+        assert_eq!(fs::read_link(&link).unwrap(), sys.join("optimize-agent-files"));
+        assert!(sync(&acc, false).changed.iter().all(|c| c != "+optimize-agent-files")); // повтор — без изменений
+        sync(&acc, true);
+        assert!(fs::symlink_metadata(&link).is_err(), "remove убирает и системную ссылку");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn optimize_skill_front() {
+        let field = |k: &str| OPTIMIZE.lines().find_map(|l| l.strip_prefix(k)).map(str::trim).unwrap_or_default();
+        assert!(OPTIMIZE.starts_with("---\n"));
+        assert_eq!(field("name:"), "optimize-agent-files");
+        assert!(valid(field("name:")));
+        let d = field("description:");
+        // описание видно в каждом ответе (список скиллов) — коротко; и с фразой, по которой бот его выбирает
+        assert!(!d.is_empty() && d.chars().count() <= 250, "{} символов", d.chars().count());
+        assert!(d.contains("оптимизируй"));
+    }
 }

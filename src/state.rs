@@ -128,6 +128,44 @@ pub fn remove(session: &str) {
     let _ = fs::remove_file(path(session));
 }
 
+// Контекст разговора — отдельным файлом <session_id>.ctx («занято окно»), не полем в .json: его пишет
+// строка статуса на каждое обновление, а .json — хук; общий файл терял бы смену статуса в гонке.
+// На SessionEnd не убираем (сон пространства — тоже SessionEnd, а спящему контекст показываем):
+// state::all убирает .ctx, не менявшиеся 30 дней.
+fn ctx_path(session: &str) -> std::path::PathBuf {
+    path(session).with_extension("ctx")
+}
+
+/// Запомнить, сколько токенов в окне контекста (из `nest statusline`); пишет только если изменилось.
+pub fn set_context(session: &str, used: u64, size: u64) {
+    if session.is_empty() { return; }
+    let p = ctx_path(session);
+    let line = format!("{used} {size}\n");
+    if fs::read_to_string(&p).ok().as_deref() == Some(line.as_str()) { return; }
+    let _ = fs::create_dir_all(agents_dir());
+    let tmp = p.with_extension("ctx-tmp");
+    if fs::write(&tmp, line).is_ok() {
+        let _ = fs::rename(tmp, p);
+    }
+}
+
+/// Последний известный контекст разговора: (токенов занято, размер окна).
+pub fn context(session: &str) -> Option<(u64, u64)> {
+    if session.is_empty() { return None; }
+    let t = fs::read_to_string(ctx_path(session)).ok()?;
+    let mut it = t.split_whitespace().map(|x| x.parse::<u64>().ok());
+    Some((it.next()??, it.next().flatten().unwrap_or(0)))
+}
+
+/// 180000 → «180K», 1200000 → «1.2M».
+pub fn tokens(n: u64) -> String {
+    match n {
+        n if n >= 1_000_000 => format!("{:.1}M", n as f64 / 1e6).replace(".0M", "M"),
+        n if n >= 1_000 => format!("{}K", (n + 500) / 1000),
+        n => n.to_string(),
+    }
+}
+
 /// Все живые агенты; файлы умерших (claude закрыт без SessionEnd) убираем.
 pub fn all() -> Vec<Agent> {
     let mut out = Vec::new();
@@ -135,6 +173,8 @@ pub fn all() -> Vec<Agent> {
     for e in dir.flatten() {
         let p = e.path();
         if p.extension().and_then(|x| x.to_str()) != Some("json") {
+            let old = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|d| d.as_secs() > 30 * 86400);
+            if old && p.extension().and_then(|x| x.to_str()) == Some("ctx") { let _ = fs::remove_file(&p); }
             continue;
         }
         let parsed = fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
@@ -186,4 +226,15 @@ pub fn touch(a: &mut Agent, st: St) {
         a.since = now();
     }
     a.state = st;
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tokens_short() {
+        assert_eq!(super::tokens(180_400), "180K");
+        assert_eq!(super::tokens(1_000_000), "1M");
+        assert_eq!(super::tokens(1_250_000), "1.2M");
+        assert_eq!(super::tokens(999), "999");
+    }
 }

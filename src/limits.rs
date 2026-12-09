@@ -93,6 +93,9 @@ pub fn statusline(account: &str) {
     let Ok(v) = serde_json::from_str::<Value>(&input) else { return };
     let acc = if account.is_empty() { "claude" } else { account };
     from_claude_status(&v, acc);
+    if let (Some(sid), Some((used, size))) = (v["session_id"].as_str(), context_of(&v)) {
+        crate::state::set_context(sid, used, size);
+    }
     // чьё окно: агент этой сессии (в пространстве nest — тогда можно предложить другой аккаунт)
     let ws = || {
         let sid = v["session_id"].as_str().unwrap_or("");
@@ -117,6 +120,22 @@ pub fn statusline(account: &str) {
         }
     }
     println!("{}", parts.join(" · "));
+}
+
+/// Сколько токенов сейчас в окне контекста (и размер окна) — из `context_window` строки статуса:
+/// current_usage последнего запроса (input + запись и чтение кэша — как used_percentage у Claude Code);
+/// до первого запроса его нет — тогда used_percentage от размера. total_input_tokens не берём: это сумма
+/// за всю сессию, а не то, что перечитывается на каждом ответе.
+pub fn context_of(v: &Value) -> Option<(u64, u64)> {
+    let cw = &v["context_window"];
+    let size = cw["context_window_size"].as_u64().unwrap_or(0);
+    let cu = &cw["current_usage"];
+    let used = if cu.is_object() {
+        ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"].iter().map(|k| cu[*k].as_u64().unwrap_or(0)).sum()
+    } else {
+        (cw["used_percentage"].as_f64()? * size as f64 / 100.0).round() as u64
+    };
+    Some((used, size))
 }
 
 /// Окно лимита аккаунта из файла: имя, %, сброс, когда обновлено.
@@ -258,5 +277,17 @@ mod tests {
         assert!(to_warn(&[w("5 часов", 100.0, 5_000), w("неделя", 90.0, 500)], "", now).is_empty());
         // неделя перешла 80 позже — отдельно от 5 часов
         assert_eq!(to_warn(&[w("неделя", 80.0, 90_000)], "5 часов\t5000\n", now).len(), 1);
+    }
+
+    #[test]
+    fn context_from_statusline() {
+        let v: serde_json::Value = serde_json::from_str(r#"{"session_id":"s","context_window":{"total_input_tokens":900000,
+            "total_output_tokens":5000,"context_window_size":1000000,"used_percentage":18,"remaining_percentage":82,
+            "current_usage":{"input_tokens":400,"output_tokens":900,"cache_creation_input_tokens":5000,"cache_read_input_tokens":174600}}}"#).unwrap();
+        assert_eq!(super::context_of(&v), Some((180_000, 1_000_000)));
+        // до первого запроса current_usage = null — по проценту
+        let v: serde_json::Value = serde_json::from_str(r#"{"context_window":{"context_window_size":200000,"used_percentage":10,"current_usage":null}}"#).unwrap();
+        assert_eq!(super::context_of(&v), Some((20_000, 200_000)));
+        assert_eq!(super::context_of(&serde_json::json!({"model":{}})), None);
     }
 }
