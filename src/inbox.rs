@@ -57,7 +57,12 @@ pub fn add_switch(ws: &str, task: &str, text: &str, account: &str) {
 pub fn append(bot: &str, task: &str, text: &str) {
     if let Some(i) = all().into_iter().find(|i| i.bot == bot && i.task == task) {
         let v = json!({ "bot": bot, "task": task, "text": cap(&format!("{}\n{text}", i.text)), "ts": now() });
-        write_item(&format!("{}.json", i.id), v);
+        // запись без действия (как всегда): action/ws/account прежнего «лимит»-сообщения не должны пережить дописывание
+        // (текст может говорить «запаса нет», а y переключил бы аккаунт); неизвестные будущие ключи сохраняются
+        let p = dir().join(format!("{}.json", i.id));
+        let mut old = crate::util::read_json_value(&p);
+        if let Some(o) = old.as_object_mut() { for k in ["action", "ws", "account"] { o.remove(k); } }
+        let _ = fs::write(&p, crate::util::merge_keep_unknown(&old, v).to_string());
     } else {
         add(bot, task, text);
     }

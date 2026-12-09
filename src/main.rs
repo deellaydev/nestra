@@ -39,8 +39,11 @@ fn main() {
     }
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     // версия данных (schema.rs): хук и строки состояния не мигрируют и молчат на данных новее программы,
-    // остальное приводит данные к SCHEMA, а на данных новее — отказ с кодом 3, ничего не записав
+    // остальное приводит данные к SCHEMA, а на данных новее — отказ с кодом 3, ничего не записав.
+    // daemon сам данных не пишет (каждую команду агента он запускает отдельным `nest …` со своей проверкой), а отказ
+    // зациклил бы его перезапуски; paste-image только читает реестр, пишет в дом агента и при любой неудаче шлёт Ctrl+V
     match a.first() {
+        Some(&("daemon" | "paste-image")) => {}
         Some(&("hook" | "statusline" | "bar" | "dash")) =>
             if let schema::Check::TooNew(_) = schema::check(&util::data_dir()) { std::process::exit(0) },
         _ => if let Err(e) = schema::ensure(&util::data_dir()) { eprintln!("nest: {e}"); std::process::exit(3) },

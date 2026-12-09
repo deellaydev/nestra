@@ -111,7 +111,7 @@ fn with_devices<T>(f: impl FnOnce(&mut Vec<Value>) -> (T, bool)) -> Result<T, St
     let mut v = read_devices();
     let (out, changed) = f(&mut v);
     if changed {
-        crate::boards::write_atomic(&devices_file(), serde_json::to_string_pretty(&v).unwrap_or_default().as_bytes())?;
+        crate::util::write_atomic(&devices_file(), serde_json::to_string_pretty(&v).unwrap_or_default().as_bytes())?;
     }
     Ok(out)
 }
@@ -176,7 +176,7 @@ fn pair_check(code: &str, name: &str, login: &str) -> Result<Value, String> {
         let fails = p["fails"].as_u64().unwrap_or(0) + 1;
         if fails >= PAIR_TRIES { let _ = fs::remove_file(&f); return Err("неверный код; код сгорел — новый: nest mobile pair".into()); }
         p["fails"] = json!(fails);
-        let _ = crate::boards::write_atomic(&f, p.to_string().as_bytes());
+        let _ = crate::util::write_atomic(&f, p.to_string().as_bytes());
         return Err(format!("неверный код (осталось попыток: {})", PAIR_TRIES - fails));
     }
     let _ = fs::remove_file(&f); // одноразовый
@@ -317,7 +317,7 @@ fn vapid_key() -> Result<PathBuf, String> {
     if !f.is_file() {
         ensure_dir()?;
         let pem = openssl(&["ecparam", "-name", "prime256v1", "-genkey", "-noout"], b"")?;
-        crate::boards::write_atomic(&f, &pem)?;
+        crate::util::write_atomic(&f, &pem)?;
     }
     Ok(f)
 }
@@ -387,7 +387,7 @@ fn add_event(ev: Value) {
     let skip = v.len().saturating_sub(30);
     let v: Vec<Value> = v.into_iter().skip(skip).collect();
     let _ = fs::create_dir_all(util::state_dir());
-    let _ = crate::boards::write_atomic(&events_file(), Value::Array(v).to_string().as_bytes());
+    let _ = crate::util::write_atomic(&events_file(), Value::Array(v).to_string().as_bytes());
 }
 
 /// Из хука: агент перешёл в «ждёт тебя» / «готово». Окно открыто (владелец за ПК) — телефон не беспокоим.
@@ -617,7 +617,7 @@ fn pair_cli(name: &str) -> i32 {
     let p = json!({ "ts": util::now(), "code": code, "fails": 0, "name": util::safe_text(name, false) });
     let f = pair_file();
     // файл 600 в $XDG_RUNTIME_DIR (700): код не уходит ни в argv, ни в журнал
-    if let Err(e) = crate::boards::write_atomic(&f, p.to_string().as_bytes()) { eprintln!("nest: {e}"); return 1; }
+    if let Err(e) = crate::util::write_atomic(&f, p.to_string().as_bytes()) { eprintln!("nest: {e}"); return 1; }
     if real_session() {
         let _ = Command::new("systemctl").args(["--user", "enable", "--now", "nest-mobile.socket"])
             .stdout(Stdio::null()).stderr(Stdio::null()).status();

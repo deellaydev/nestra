@@ -136,23 +136,9 @@ fn mtime(p: &Path) -> String {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos().to_string()).unwrap_or_default()
 }
 
-/// Записать атомарно: временный файл рядом (600, только новый — подложенную ссылку не открываем) и rename.
-pub(crate) fn write_atomic(p: &Path, data: &[u8]) -> Result<(), String> {
-    let tmp = p.with_file_name(format!(".{}.tmp-{}-{}", p.file_name().and_then(|s| s.to_str()).unwrap_or("x"),
-                                       std::process::id(), random_hex().unwrap_or_default().get(..8).unwrap_or("0")));
-    let r = (|| {
-        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-        f.write_all(data)?;
-        f.sync_data()?;
-        fs::rename(&tmp, p)
-    })();
-    if r.is_err() { let _ = fs::remove_file(&tmp); }
-    r.map_err(|e| format!("{}: {e}", p.display()))
-}
-
 /// Записать файл доски: в доме агента — от его имени, иначе атомарно от владельца.
 fn put(p: &Path, data: &[u8]) -> Result<(), String> {
-    if agent_side(p) { crate::iso::write(p, data).map_err(|e| format!("{}: {e}", p.display())) } else { write_atomic(p, data) }
+    if agent_side(p) { crate::iso::write(p, data).map_err(|e| format!("{}: {e}", p.display())) } else { util::write_atomic(p, data) }
 }
 
 /// Прочитать файл доски: в доме агента — от его имени (только обычный файл), иначе как обычно.
@@ -250,13 +236,6 @@ extern "C" {
     fn getpid() -> i32;
 }
 
-/// 32 случайных байта hex.
-pub(crate) fn random_hex() -> Result<String, String> {
-    let mut b = [0u8; 32];
-    fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).map_err(|e| e.to_string())?;
-    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
-}
-
 fn rt_dir() -> Result<PathBuf, String> {
     let d = runtime();
     fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
@@ -273,7 +252,7 @@ fn grant(prof: &str) -> Result<(), String> {
     let p = rt_dir()?.join(format!("code-{prof}"));
     let tmp = p.with_file_name(format!(".code-{prof}-{}", std::process::id()));
     fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)
-        .and_then(|mut f| f.write_all(format!("{} {}", util::now(), random_hex().unwrap_or_default()).as_bytes()))
+        .and_then(|mut f| f.write_all(format!("{} {}", util::now(), util::random_hex().unwrap_or_default()).as_bytes()))
         .and_then(|_| fs::rename(&tmp, &p)).map_err(|e| format!("{}: {e}", p.display()))
 }
 
@@ -296,7 +275,7 @@ fn session(prof: &str) -> Result<String, String> {
         let t = t.trim();
         if t.len() == 64 { return Ok(t.to_string()); }
     }
-    let t = random_hex()?;
+    let t = util::random_hex()?;
     let tmp = d.join(format!(".sess-{prof}-{}", std::process::id()));
     fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)
         .and_then(|mut f| f.write_all(t.as_bytes())).map_err(|e| e.to_string())?;
@@ -505,7 +484,7 @@ fn message(pl: &Place, name: &str, note: &str) -> Result<(String, Snap), String>
 fn remember_sent(pl: &Place, name: &str, snap: &Snap) {
     let f = sent_file(pl, name);
     if let Some(d) = f.parent() { let _ = fs::create_dir_all(d); }
-    let _ = write_atomic(&f, serde_json::to_string(snap).unwrap_or_default().as_bytes());
+    let _ = util::write_atomic(&f, serde_json::to_string(snap).unwrap_or_default().as_bytes());
 }
 
 /// Отправить агенту (спит — поднять, дождаться и отправить; в отдельном процессе — сервер не ждёт).

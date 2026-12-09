@@ -1,7 +1,9 @@
 // Общее: пути, цвета темы, время, запуск команд.
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -453,4 +455,25 @@ mod tests {
         super::scrub(&mut b);
         assert_eq!(b.content.iter().map(|c| c.symbol()).collect::<String>(), " \u{fffd}z");
     }
+}
+
+/// Записать атомарно: временный файл рядом (600, только новый — подложенную ссылку не открываем) и rename.
+pub(crate) fn write_atomic(p: &Path, data: &[u8]) -> Result<(), String> {
+    let tmp = p.with_file_name(format!(".{}.tmp-{}-{}", p.file_name().and_then(|s| s.to_str()).unwrap_or("x"),
+                                       std::process::id(), random_hex().unwrap_or_default().get(..8).unwrap_or("0")));
+    let r = (|| {
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_data()?;
+        fs::rename(&tmp, p)
+    })();
+    if r.is_err() { let _ = fs::remove_file(&tmp); }
+    r.map_err(|e| format!("{}: {e}", p.display()))
+}
+
+/// 32 случайных байта hex.
+pub(crate) fn random_hex() -> Result<String, String> {
+    let mut b = [0u8; 32];
+    fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).map_err(|e| e.to_string())?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }

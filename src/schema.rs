@@ -56,7 +56,7 @@ pub fn ensure_with(data: &Path, migs: &[Migration], target: u32) -> Result<(), S
         (m.run)(data).map_err(|e| format!("миграция данных {v}→{}: {e}", v + 1))?;
     }
     // атомарно и только после всех шагов: сбой посередине — повтор с той же версии
-    crate::boards::write_atomic(&data.join("version"), format!("{target}\n").as_bytes())
+    crate::util::write_atomic(&data.join("version"), format!("{target}\n").as_bytes())
 }
 
 fn read(data: &Path) -> Result<Option<u32>, String> {
