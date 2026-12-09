@@ -56,7 +56,7 @@ pub fn event(ws: &str, what: &str) {
     let _ = fs::write(p, format!("{}\t{}", crate::util::now(), what.replace('\n', " ")));
 }
 
-fn tell(bot: &str, line: &str) {
+pub fn tell(bot: &str, line: &str) {
     let agent = state::all().into_iter().find(|a| a.ws.as_deref() == Some(bot));
     match agent {
         Some(a) if tmux::exists(bot) => {

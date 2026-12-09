@@ -104,7 +104,15 @@ pub fn config_cli(args: &[&str]) -> i32 {
             println!("memory-tidy = {val}");
             0
         }
-        _ => { eprintln!("nest config [sleep-after <30m|1h|0>] · [mobile-login|mobile-host <значение|auto>] · [compact-bot|compact-worker <200k|off>] · [memory-tidy <4000|off>]"); 2 }
+        // упавший CI и замечания к MR — сразу воркеру (ci.rs)
+        ["ci-feedback"] => { println!("ci-feedback = {}", if crate::ci::enabled() { "on" } else { "off" }); 0 }
+        ["ci-feedback", v @ ("on" | "off")] => {
+            if let Err(e) = set("ci-feedback", if *v == "on" { "" } else { "off" }) { eprintln!("nest: {e}"); return 1; }
+            crate::ci::kick(); // on — снова следить (off таймер остановит сам)
+            println!("ci-feedback = {v}");
+            0
+        }
+        _ => { eprintln!("nest config [sleep-after <30m|1h|0>] · [mobile-login|mobile-host <значение|auto>] · [compact-bot|compact-worker <200k|off>] · [memory-tidy <4000|off>] · [ci-feedback on|off]"); 2 }
     }
 }
 

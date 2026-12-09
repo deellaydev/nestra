@@ -9,6 +9,7 @@
 //   nest gc [--dry-run]          — убрать отработавшие worktree (gc.rs; ещё таймер и хук)
 //   nest autosleep [--dry-run]   — усыпить простаивающих (autosleep.rs; таймер раз в 5 мин)
 //   nest config sleep-after 30m  — порог автосна (0 — выключен)
+//   nest ci                      — упавший CI и замечания к MR — воркерам (ci.rs; таймер раз в 5 мин)
 //   nest docker [--profile П]    — Docker профилей: демон, контейнеры, память (docker.rs)
 //   nest board [бот/]имя         — доски профиля и ботов: Excalidraw в окне Chrome (boards.rs)
 //   nest sync [status|setup|clone] — профиль между машинами через приватный git (sync.rs)
@@ -23,6 +24,7 @@ mod autosleep;
 mod boards;
 mod bots;
 mod chain;
+mod ci;
 mod dialog;
 mod clip;
 mod docker;
@@ -118,6 +120,8 @@ fn main() {
         ["git", rest @ ..] => iso::git_cli(rest),
         ["autosleep", rest @ ..] => autosleep::cli(rest),
         ["config", rest @ ..] => autosleep::config_cli(rest),
+        // упавший CI и замечания к MR — воркеру (ci.rs; таймер nest-ci раз в 5 мин)
+        ["ci"] => ci::run(),
         ["board", rest @ ..] | ["boards", rest @ ..] => boards::cli(rest),
         ["mobile", rest @ ..] => mobile::cli(rest),
         ["api", rest @ ..] => api::cli(rest),
@@ -373,6 +377,8 @@ fn help() {
   nest bot last <бот> <номер>              итог последнего запуска задачи (тихо / ответ / упал) и ответ
   nest run <бот> <номер|задача>            запустить сейчас без окна (ответ — в журнал и «Нужно тебе»)
   nest inbox                               сообщения ботов («Нужно тебе»)
+  nest ci                                  упавший CI и замечания к MR — воркерам (таймер раз в 5 мин;
+                                          nest config ci-feedback on|off)
   nest side on|off|toggle [--left|--right] <бот>
                                           панели в окне бота (без флага — обе): слева боты и агенты
                                           профиля, справа воркеры, джобы и аккаунт бота. В окне —
@@ -562,7 +568,11 @@ fn new(name: &str, rest: &[&str]) -> i32 {
     // и бот узнаёт о смене его статуса (watch.rs)
     let parent = std::env::var("NEST_WS").ok().filter(|w| reg::load(w).map(|r| r.bot).unwrap_or(false)).unwrap_or_default();
     match ws::create(name, &o.dir, o.wt, &o.prompt, &agents::Kind::parse(&o.agent), &o.profile, &o.account, &parent, &o.model) {
-        Ok(path) => { println!("«{name}» создано: {path}\nоткрыть: nest open {name}"); 0 }
+        Ok(path) => {
+            if !parent.is_empty() { ci::kick(); } // воркер бота — следить за CI/MR его ветки
+            println!("«{name}» создано: {path}\nоткрыть: nest open {name}");
+            0
+        }
         Err(e) => { eprintln!("nest: {e}"); 1 }
     }
 }

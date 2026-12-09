@@ -9,7 +9,7 @@ use crate::reg::Ws;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// Как часто спрашивать MR одного пространства (с).
 pub const MR_EVERY: u64 = 150;
@@ -90,23 +90,33 @@ pub fn fetch(w: &Ws, branch: &str) {
 
 /// Команда в папке воркера с окружением его профиля; не дольше 20 с; без вопросов и проверки обновлений.
 fn cmd(w: &Ws, args: &[&str]) -> Option<Value> {
-    let mut c = Command::new("timeout");
-    // папка агента — не рабочая папка glab/gh владельца (они читали бы его git-настройки); проект и так назван явно
-    let cwd = if crate::iso::under_agent(std::path::Path::new(&w.dir)) { "/" } else { w.dir.as_str() };
-    c.arg("20").args(args).current_dir(cwd).stdin(Stdio::null()).stderr(Stdio::null());
-    c.envs(w.env());
-    c.env("GH_PROMPT_DISABLED", "1").env("GH_NO_UPDATE_NOTIFIER", "1").env("NO_PROMPT", "1").env("GLAB_CHECK_UPDATE", "false");
-    let out = c.output().ok().filter(|o| o.status.success())?;
-    serde_json::from_slice(&out.stdout).ok()
+    let mut a = vec!["20"];
+    a.extend_from_slice(args);
+    serde_json::from_slice(&run(&w.profile_name(), w.env(), &w.dir, "timeout", &a)?).ok()
 }
 
-fn origin(w: &Ws) -> String {
+/// prog с окружением профиля — от имени его агента, если профиль изолирован (iso::command_of: его glab, его
+/// GLAB_CONFIG_DIR); stdout при успехе. Переменные — через env-список: sudo своё окружение сбрасывает.
+pub fn run(profile: &str, mut env: Vec<(String, String)>, dir: &str, prog: &str, args: &[&str]) -> Option<Vec<u8>> {
+    for (k, v) in [("GH_PROMPT_DISABLED", "1"), ("GH_NO_UPDATE_NOTIFIER", "1"), ("NO_PROMPT", "1"), ("GLAB_CHECK_UPDATE", "false")] {
+        env.push((k.into(), v.into()));
+    }
+    let mut c = crate::iso::command_of(profile, prog, &env);
+    // папка агента (или уже удалённая) — не рабочая папка glab/gh владельца (они читали бы его git-настройки);
+    // проект и так назван явно
+    let cwd = if crate::profile::isolated(profile) || crate::iso::under_agent(Path::new(dir)) || !Path::new(dir).is_dir() { "/" } else { dir };
+    c.args(args).current_dir(cwd).stdin(Stdio::null()).stderr(Stdio::null());
+    let out = c.output().ok().filter(|o| o.status.success())?;
+    Some(out.stdout)
+}
+
+pub fn origin(w: &Ws) -> String {
     crate::iso::command(std::path::Path::new(&w.dir), "git", &[]).args(["-C", &w.dir, "remote", "get-url", "origin"]).stdin(Stdio::null()).stderr(Stdio::null())
         .output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
 }
 
 /// Ветка в адресе запроса: всё, кроме букв, цифр и -_.~/, — в %XX.
-fn enc(s: &str) -> String {
+pub fn enc(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~/".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
