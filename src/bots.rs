@@ -49,7 +49,7 @@ fn rules(name: &str, projects: &str) -> String {
 
 ## Проекты
 - `projects.md` — проекты, с которыми ты работаешь (nest показывает их в панели твоего окна). На проект:
-  `## <имя>`, ниже строки `- путь: {projects}/<имя>`, `- remote: <адрес git>`, `- что делаю: <коротко>`.
+  `## <имя>`, ниже строки `- путь: {projects}/<имя>`, `- remote: <адрес git>`, `- что делаю: <2–4 слова>` (одна строка, без подробностей).
 - Владелец описал проект — если папки ещё нет, склонируй его в папку проектов профиля
   (`git clone <remote> {projects}/<имя>`; там git профиля), потом допиши в `projects.md`.
 - Сам код проекта не правь — воркер в отдельной копии: `nest new <имя>-<задача> {projects}/<имя> --wt -- <задача>`.
@@ -114,7 +114,7 @@ pub fn create(name: &str, kind: &Kind, profile: &str, account: &str) -> Result<P
         if !p.exists() { let _ = crate::iso::write(&p, text); }
     };
     write_new("SOUL.md", &format!("# {name}\n\n{STARTER_SOUL}\n"));
-    write_new("projects.md", "# Проекты\n\nНа проект: `## <имя>`, ниже `- путь: …`, `- remote: …`, `- что делаю: …`.\n");
+    write_new("projects.md", "# Проекты\n\nНа проект: `## <имя>`, ниже `- путь: …`, `- remote: …`, `- что делаю: <2–4 слова>`.\n");
     write_new("MEMORY.md", "# Память\n\nОдна строка — один факт, новые сверху. Подробности — memory/<тема>.md.\n");
     let _ = crate::iso::write(&dir.join("AGENTS.md"), rules(name, &crate::profile::get(profile).projects));
     let _ = crate::iso::write(&dir.join("CLAUDE.md"), "@AGENTS.md\n");
