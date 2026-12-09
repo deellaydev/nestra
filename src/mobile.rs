@@ -452,7 +452,7 @@ fn handle(r: &Req, peer_ok: bool, login: &str, host: &str) -> (Resp, bool) {
         let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
         return match pair_check(v["code"].as_str().unwrap_or(""), v["name"].as_str().unwrap_or(""), login) {
             Ok(d) => {
-                util::fire("notify-send", &["-a", "nest", "nest: привязан телефон", &format!("{} ({})", d["name"].as_str().unwrap_or(""), d["id"].as_str().unwrap_or(""))]);
+                util::notify(&util::Note { title: "nest: привязан телефон", body: &format!("{} ({})", d["name"].as_str().unwrap_or(""), d["id"].as_str().unwrap_or("")), urg: None, icon: None, tag: None });
                 let mut x = jresp(200, json!({ "ok": true, "id": d["id"] }));
                 x.headers.push(cookie(d["token"].as_str().unwrap_or(""), DEVICE_SECS));
                 (x, true)

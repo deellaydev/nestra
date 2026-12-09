@@ -244,7 +244,7 @@ pub fn cli(args: &[&str]) -> i32 {
                 Ok(br) => {
                     let msg = format!("убрал worktree {} ({}); {br}", c.dir, c.how);
                     crate::util::log("gc.log", &format!("{}\t{msg}", c.ws));
-                    crate::util::fire("notify-send", &["-a", "nest", "-i", "user-trash", &format!("nest: {}", c.ws), &msg]);
+                    crate::util::notify(&crate::util::Note { title: &format!("nest: {}", c.ws), body: &msg, urg: None, icon: Some("user-trash"), tag: None });
                     done.push(format!("  {:<20} {msg}", c.ws));
                 }
                 Err(e) => {

@@ -555,7 +555,7 @@ fn hold(ws: &str, text: &str) -> String {
 fn deliver(ws: &str, text: &str) -> i32 {
     if !tmux::exists(ws) {
         if let Err(e) = crate::ws::wake(ws) {
-            util::fire("notify-send", &["-a", "nest", "Доска не отправлена", &e]);
+            util::notify(&util::Note { title: "Доска не отправлена", body: &e, urg: None, icon: None, tag: None });
             return 1;
         }
         // ждём, пока агент поднимется (хук SessionStart пишет файл состояния), потом ещё чуть-чуть
@@ -567,7 +567,7 @@ fn deliver(ws: &str, text: &str) -> i32 {
         std::thread::sleep(Duration::from_secs(2));
     }
     if !has_agent(ws) {
-        util::fire("notify-send", &["-a", "nest", "Сообщение не отправлено", &format!("«{ws}»: агент не поднялся")]);
+        util::notify(&util::Note { title: "Сообщение не отправлено", body: &format!("«{ws}»: агент не поднялся"), urg: None, icon: None, tag: None });
         return 1;
     }
     if waiting(ws) { hold(ws, text); return 0; }
@@ -976,7 +976,7 @@ fn opened(r: Result<(), String>) -> i32 {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("nest: {e}");
-            util::fire("notify-send", &["-a", "nest", "Доски не открылись", &e]);
+            util::notify(&util::Note { title: "Доски не открылись", body: &e, urg: None, icon: None, tag: None });
             1
         }
     }

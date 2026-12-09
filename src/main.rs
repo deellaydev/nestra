@@ -139,7 +139,7 @@ fn main() {
             std::thread::sleep(std::time::Duration::from_secs(2)); // агент дописывает свой Stop
             if let Some(r) = ws::apply_pending(ws_name) {
                 let m = r.unwrap_or_else(|e| format!("«{ws_name}»: аккаунт не сменён — {e}"));
-                util::fire("notify-send", &["-a", "nest", "nest: аккаунт воркера", &m]);
+                util::notify(&util::Note { title: "nest: аккаунт воркера", body: &m, urg: None, icon: None, tag: None });
                 hook::bar_refresh();
             }
             0
@@ -380,7 +380,7 @@ fn quick(rest: &[&str]) -> i32 {
     }
     match ws::create(&name, &dir, false, "", &kind, &o.profile, &o.account, "", "") {
         Ok(_) => { ws::open(&name); 0 }
-        Err(e) => { util::fire("notify-send", &["-a", "nest", "nest", &e]); eprintln!("nest: {e}"); 1 }
+        Err(e) => { util::notify(&util::Note { title: "nest", body: &e, urg: None, icon: None, tag: None }); eprintln!("nest: {e}"); 1 }
     }
 }
 
@@ -414,7 +414,7 @@ fn send(name: &str, text: &str) -> i32 {
         watch::keep(name, &match &from { Some(f) => format!("[nest] сообщение от {f}: {}", util::quote(text, 2000)), None => text.to_string() });
         let title = match &from { Some(f) => format!("{name}: сообщение от {f}"), None => format!("{name}: сообщение") };
         let note = "агент получит с твоим следующим сообщением";
-        util::fire("notify-send", &["-a", "nest", "-i", "utilities-terminal", "-u", "normal", &title, &format!("{text}\n{note}")]);
+        util::notify(&util::Note { title: &title, body: &format!("{text}\n{note}"), urg: Some(util::Urg::Normal), icon: Some("utilities-terminal"), tag: None });
         println!("{title} — {note}");
         return 0;
     }

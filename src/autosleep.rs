@@ -168,7 +168,7 @@ pub fn cli(args: &[&str]) -> i32 {
     if !slept.is_empty() {
         let msg = if now_ { format!("усыпил: {}", slept.join(", ")) }
             else { format!("усыпил: {} (простой {}+ мин)", slept.join(", "), limit / 60) };
-        crate::util::fire("notify-send", &["-a", "nest", "-u", "low", "-i", "utilities-terminal", "nest", &msg]);
+        crate::util::notify(&crate::util::Note { title: "nest", body: &msg, urg: Some(crate::util::Urg::Low), icon: Some("utilities-terminal"), tag: None });
         crate::hook::bar_refresh();
         println!("{msg}");
     }

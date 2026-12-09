@@ -1,7 +1,7 @@
 // Рабочие пространства: создать (в папке или в новом git worktree), открыть окно, закрыть.
 use crate::reg::{self, Ws};
 use crate::tmux;
-use crate::util::{expand, fire, now, trust};
+use crate::util::{expand, now, trust};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
@@ -336,7 +336,7 @@ pub fn forget(name: &str) {
 pub fn open(name: &str) {
     if !tmux::exists(name) {
         if let Err(e) = wake(name) {
-            fire("notify-send", &["-a", "nest", "nest", &e]);
+            crate::util::notify(&crate::util::Note { title: "nest", body: &e, urg: None, icon: None, tag: None });
             return;
         }
     }

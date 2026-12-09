@@ -192,7 +192,7 @@ pub fn alert(account: &str, ws: Option<&str>, why: &str) {
     let _ = fs::write(&mark, resets.to_string());
     let when = crate::util::stamp(resets);
     let Some(ws) = ws else {
-        crate::util::fire("notify-send", &["-a", "nest", "-u", "normal", &format!("лимит {account} исчерпан"), &format!("{why}\nсброс ≈ {when}")]);
+        crate::util::notify(&crate::util::Note { title: &format!("лимит {account} исчерпан"), body: &format!("{why}\nсброс ≈ {when}"), urg: Some(crate::util::Urg::Normal), icon: None, tag: None });
         return;
     };
     let Some(w) = crate::reg::load(ws) else { return };
@@ -207,7 +207,7 @@ pub fn alert(account: &str, ws: Option<&str>, why: &str) {
         None => crate::inbox::append(ws, task, &format!("лимит {account} исчерпан (агент: {}; сброс ≈ {when}); других аккаунтов {} с запасом у профиля нет",
             crate::util::quote(why, 120), kind.title())),
     }
-    crate::util::fire("notify-send", &["-a", "nest", "-i", "mail-unread", "-u", "normal", &format!("{ws}: лимит {account} исчерпан"), "nest → «Нужно тебе»"]);
+    crate::util::notify(&crate::util::Note { title: &format!("{ws}: лимит {account} исчерпан"), body: "nest → «Нужно тебе»", urg: Some(crate::util::Urg::Normal), icon: Some("mail-unread"), tag: None });
     crate::hook::bar_refresh();
 }
 
@@ -242,7 +242,7 @@ pub fn warn(account: &str, ws: Option<&str>) {
     let _ = fs::write(&mark, keep.join("\n") + "\n");
     let text = format!("лимит {account}: {} — экономь (nest usage — кто тратит)", text.join(", "));
     crate::inbox::append(ws.unwrap_or(account), "лимит 80%", &text);
-    crate::util::fire("notify-send", &["-a", "nest", "-u", "normal", &format!("лимит {account} ≥ 80%"), &text]);
+    crate::util::notify(&crate::util::Note { title: &format!("лимит {account} ≥ 80%"), body: &text, urg: Some(crate::util::Urg::Normal), icon: None, tag: None });
     crate::hook::bar_refresh();
 }
 

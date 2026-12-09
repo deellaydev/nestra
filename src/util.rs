@@ -82,8 +82,6 @@ pub fn nest_bin() -> String {
 
 /// Запустить и не ждать вывода; ошибки не важны (уведомления, polybar).
 pub fn fire(cmd: &str, args: &[&str]) {
-    if cmd == "notify-send" && !notify_ok() { return; }
-    let args = if cmd == "notify-send" { notify_args(args) } else { args.iter().map(|a| a.to_string()).collect() };
     let _ = Command::new(cmd)
         .args(args)
         .stdin(Stdio::null())
@@ -262,6 +260,28 @@ fn notify_ok() -> bool {
     true
 }
 
+pub enum Urg { Low, Normal, Critical }
+
+/// Уведомление рабочего стола: заголовок, текст, срочность, значок и подсказка (-h, например dunst stack-tag).
+pub struct Note<'a> { pub title: &'a str, pub body: &'a str, pub urg: Option<Urg>, pub icon: Option<&'a str>, pub tag: Option<&'a str> }
+
+/// Аргументы notify-send для Note (уже очищенные, `-a nest` — первые).
+fn note_args(n: &Note) -> Vec<String> {
+    let mut a = vec!["-a", "nest"];
+    if let Some(i) = n.icon { a.extend(["-i", i]); }
+    if let Some(u) = &n.urg { a.extend(["-u", match u { Urg::Low => "low", Urg::Normal => "normal", Urg::Critical => "critical" }]); }
+    if let Some(t) = n.tag { a.extend(["-h", t]); }
+    a.extend([n.title, n.body]);
+    notify_args(&a)
+}
+
+/// Показать уведомление и не ждать: тот же лимит частоты и та же очистка текста, что у notify_cmd.
+pub fn notify(n: &Note) {
+    if !notify_ok() { return; }
+    let _ = Command::new("notify-send").args(note_args(n))
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+}
+
 /// Команда notify-send с очищенными аргументами (для -p: номер уведомления нужен обратно). None — превышена частота.
 pub fn notify_cmd(args: &[&str]) -> Option<Command> {
     notify_ok().then(|| { let mut c = Command::new("notify-send"); c.args(notify_args(args)); c })
@@ -380,6 +400,13 @@ fn ymd(l: i64) -> (i64, i64, i64) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    #[test] fn note_args_match_old() {
+        let n = Note { title: "t", body: "b", urg: Some(Urg::Critical), icon: Some("utilities-terminal"), tag: Some("x:y") };
+        assert_eq!(note_args(&n), ["-a","nest","-i","utilities-terminal","-u","critical","-h","x:y","t","b"]);
+        let m = Note { title: "t", body: "b", urg: None, icon: None, tag: None };
+        assert_eq!(note_args(&m), ["-a","nest","t","b"]);
+    }
     #[test]
     fn nest_bin_order() {
         // NEST_BIN читает только nest_bin — гонки с другими тестами нет

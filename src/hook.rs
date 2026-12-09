@@ -65,7 +65,7 @@ fn notify(a: &mut Agent, title: &str, body: &str, urgent: bool) {
     // body — текст агента: цитатой и коротко (elicitation_dialog раньше уходил целиком)
     let body = &format!("агент: {}", crate::util::quote(body, 300));
     if !urgent {
-        fire("notify-send", &["-a", "nest", "-i", "utilities-terminal", "-u", "normal", "-h", &tag, &t, body]);
+        crate::util::notify(&crate::util::Note { title: &t, body, urg: Some(crate::util::Urg::Normal), icon: Some("utilities-terminal"), tag: Some(&tag) });
         return;
     }
     let Some(mut c) = crate::util::notify_cmd(&["-p", "-a", "nest", "-i", "utilities-terminal", "-u", "critical", "-h", &tag, &t, body]) else { return };

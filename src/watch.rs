@@ -64,8 +64,8 @@ pub fn tell(bot: &str, line: &str) {
             if tmux::attached(bot) {
                 // окно открыто — не печатаем (владелец может набирать текст); отдаст хук
                 // UserPromptSubmit со следующим сообщением владельца
-                crate::util::fire("notify-send", &["-a", "nest", "-i", "utilities-terminal", "-u", "normal",
-                    &format!("{bot}: от воркера"), &format!("{line}\nбот узнает со следующим твоим сообщением")]);
+                crate::util::notify(&crate::util::Note { title: &format!("{bot}: от воркера"), body: &format!("{line}\nбот узнает со следующим твоим сообщением"),
+                    urg: Some(crate::util::Urg::Normal), icon: Some("utilities-terminal"), tag: None });
             } else if a.state != St::Waiting {
                 flush(bot); // окно закрыто и бот не ждёт тебя — можно печатать
             }

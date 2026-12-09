@@ -10,7 +10,7 @@
 // Папка — git-репозиторий: каждое изменение памяти видно и откатывается.
 use crate::agents::Kind;
 use crate::reg::{self, Ws};
-use crate::util::{clip, expand, fire, home, now, trust};
+use crate::util::{clip, expand, home, now, trust};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
@@ -521,7 +521,7 @@ fn run_prompt(w: &Ws, label: &str, prompt: &str, stamp: &str, write: bool) -> Re
     let quiet = answer.is_empty() || answer.contains("[тихо]");
     if !quiet {
         crate::inbox::add(bot, label, &answer);
-        fire("notify-send", &["-a", "nest", "-i", "mail-unread", &format!("{bot}: {}", clip(label, 40)), &format!("ответ бота: {}", crate::util::quote(&answer, 200))]);
+        crate::util::notify(&crate::util::Note { title: &format!("{bot}: {}", clip(label, 40)), body: &format!("ответ бота: {}", crate::util::quote(&answer, 200)), urg: None, icon: Some("mail-unread"), tag: None });
         crate::hook::bar_refresh();
     }
     let st = if !out.status.success() { "fail" } else if quiet { "quiet" } else { "answer" };

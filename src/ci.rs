@@ -263,8 +263,8 @@ fn deliver(name: &str, parent: &str, gone: bool, msg: &str, short: &str) -> bool
         To::Keep => {
             crate::watch::keep(name, msg);
             if attached {
-                crate::util::fire("notify-send", &["-a", "nest", "-u", "normal", &format!("{name}: CI/MR"),
-                    "агент получит с твоим следующим сообщением"]);
+                crate::util::notify(&crate::util::Note { title: &format!("{name}: CI/MR"), body: "агент получит с твоим следующим сообщением",
+                    urg: Some(crate::util::Urg::Normal), icon: None, tag: None });
             }
             true
         }

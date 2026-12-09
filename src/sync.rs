@@ -860,7 +860,7 @@ pub fn sync(p: &str) -> Result<Vec<String>, String> {
     if !conflicts.is_empty() {
         let text = format!("обе версии сохранены, разберись и удали лишнюю:\n{}", conflicts.join("\n"));
         crate::inbox::add("nest-sync", &format!("конфликт синхронизации профиля {p}"), &text);
-        fire("notify-send", &["-a", "nest", "-u", "critical", "nest sync: конфликт", &text]);
+        crate::util::notify(&crate::util::Note { title: "nest sync: конфликт", body: &text, urg: Some(crate::util::Urg::Critical), icon: None, tag: None });
         crate::hook::bar_refresh();
         out.push(format!("КОНФЛИКТ — {text}"));
     }
@@ -1035,7 +1035,7 @@ fn bot_check(bot: &str) {
     if n > 0 {
         let m = format!("на remote память бота «{bot}» новее ({n} комм. с другой машины) — сначала nest sync, иначе получится развилка");
         crate::util::log("sync.log", &m);
-        fire("notify-send", &["-a", "nest", "-u", "critical", "nest sync", &m]);
+        crate::util::notify(&crate::util::Note { title: "nest sync", body: &m, urg: Some(crate::util::Urg::Critical), icon: None, tag: None });
     }
 }
 
@@ -1056,7 +1056,7 @@ fn remind() {
         if s.local + s.ahead > 0 {
             let m = format!("профиль {p} не отправлен: {} файл. изменено, {} коммитов не отправлено — nest sync", s.local, s.ahead);
             crate::util::log("sync.log", &m);
-            fire("notify-send", &["-a", "nest", "nest sync", &m]);
+            crate::util::notify(&crate::util::Note { title: "nest sync", body: &m, urg: None, icon: None, tag: None });
         }
     }
 }

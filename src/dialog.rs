@@ -221,7 +221,7 @@ pub fn cli_answer(ws: &str, fp: &str, ans: &str, text: &str, from: &str) -> i32 
     let verb = match (d.kind, no) { ("permission", false) => "разрешено", ("permission", true) => "отказано", (_, true) => "вопрос отменён", _ => "ответ" };
     let summary = util::clip(&format!("{ws}: {verb} «{label}» — {}", util::safe_text(&what, false)), 200);
     util::log("answers.log", &format!("{}\t{summary}", util::safe_text(from, false)));
-    util::fire("notify-send", &["-a", "nest", &format!("с {} {verb}", util::clip(&util::safe_text(from, false), 60)), &summary]);
+    util::notify(&util::Note { title: &format!("с {} {verb}", util::clip(&util::safe_text(from, false), 60)), body: &summary, urg: None, icon: None, tag: None });
     if !gone { return out(4, json!({ "error": "нажато, но запрос не ушёл", "pressed": key })); }
     // «нет»/Esc: Claude хуков не шлёт — статус снимаем сами («да» снимет его PostToolUse)
     if no { if let Some(mut a) = agent(ws) { if a.state == St::Waiting { idle(&mut a, ws); } } }
