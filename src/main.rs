@@ -16,49 +16,8 @@
 //   nest host add|rm|list        — другие машины (Tailscale): их агенты видны здесь как имя@машина (remote.rs)
 //   nest api …                   — JSON для приложения на телефоне (api.rs, по SSH)
 //   nest bar                     — строка для polybar
-mod access;
-mod accinfo;
-mod agents;
-mod api;
-mod atlas;
-mod autosleep;
-mod boards;
-mod bots;
-mod chain;
-mod ci;
-mod dialog;
-mod clip;
-mod docker;
-mod gc;
-mod inbox;
-mod iso;
-mod limits;
-mod mcp;
-mod mcpsync;
-mod migrate;
-mod mobile;
-mod nav;
-mod gitinfo;
-mod history;
-mod hook;
-mod profile;
-mod reg;
-mod remote;
-mod review;
-mod rules;
-mod settings;
-mod skills;
-mod side;
-mod state;
-mod style;
-mod sync;
-mod tmux;
-mod tui;
-mod usage;
-mod util;
-mod watch;
-mod ws;
 
+use nest::*;
 use serde_json::{json, Value};
 use state::St;
 use util::{age, clip, home, Colors};
@@ -503,39 +462,6 @@ fn toggle() {
     toggle_window("nest", &[]);
 }
 
-/// Окно nest по классу: нет — открыть (alacritty с `nest <args>`), открыто и в фокусе — закрыть,
-/// открыто не в фокусе — перейти к нему. Экран nest (Win+O) и nest atlas (Win+Alt+O).
-pub fn toggle_window(class: &str, args: &[&str]) {
-    let tree = std::process::Command::new("i3-msg").args(["-t", "get_tree"]).output()
-        .ok().and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok());
-    // (есть окно, оно в фокусе)
-    fn find(n: &Value, class: &str) -> Option<bool> {
-        if n["window_properties"]["class"].as_str() == Some(class) {
-            return Some(n["focused"].as_bool().unwrap_or(false));
-        }
-        for key in ["nodes", "floating_nodes"] {
-            for c in n[key].as_array().into_iter().flatten() {
-                if let Some(r) = find(c, class) {
-                    return Some(r);
-                }
-            }
-        }
-        None
-    }
-    let i3 = |cmd: &str| { let _ = std::process::Command::new("i3-msg").args(["-q", cmd]).status(); };
-    match tree.as_ref().and_then(|t| find(t, class)) {
-        Some(true) => i3(&format!("[class=\"^{class}$\"] kill")),
-        Some(false) => i3(&format!("[class=\"^{class}$\"] focus")),
-        None => {
-            let exe = crate::util::nest_bin();
-            let title = if args.is_empty() { "nest".to_string() } else { format!("nest {}", args.join(" ")) };
-            let mut a: Vec<&str> = vec!["-f", "alacritty", "--class", class, "--title", &title, "-e", &exe];
-            a.extend_from_slice(args);
-            util::fire("setsid", &a);
-        }
-    }
-}
-
 /// Общие ключи команд: папка, --wt, --agent, --profile, --account, -- задача.
 /// Профиль по умолчанию — того агента, который вызвал nest (NEST_PROFILE), иначе deellay.
 struct Opts { dir: String, wt: bool, prompt: String, agent: String, profile: String, account: String, on: String, model: String }
@@ -579,18 +505,6 @@ fn new(name: &str, rest: &[&str]) -> i32 {
         }
         Err(e) => { eprintln!("nest: {e}"); 1 }
     }
-}
-
-/// Аргументы `nest new` для другой машины (там свои папки: пустая — проекты профиля там).
-pub fn new_args(name: &str, dir: &str, wt: bool, agent: &str, profile: &str, account: &str, model: &str, prompt: &str) -> Vec<String> {
-    let mut a: Vec<String> = vec!["new".into(), name.into()];
-    if !dir.is_empty() { a.push(dir.into()); }
-    if wt { a.push("--wt".into()); }
-    for (k, v) in [("--agent", agent), ("--profile", profile), ("--account", account), ("--model", model)] {
-        if !v.is_empty() { a.push(k.into()); a.push(v.into()); }
-    }
-    if !prompt.trim().is_empty() { a.push("--".into()); a.push(prompt.into()); }
-    a
 }
 
 /// Не exec: после detach (Ctrl+B D) в терминале может остаться оболочка — фон терминала вернуть (OSC 111).
