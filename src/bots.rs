@@ -439,6 +439,7 @@ fn agent_args(kind: &Kind, prompt: &str, write: bool) -> Option<(&'static str, V
 /// Запуск агента бота без окна с готовым заданием; label — заголовок в журнале и «Нужно тебе».
 fn run_prompt(w: &Ws, label: &str, prompt: &str, stamp: &str, write: bool) -> Result<(&'static str, String), String> {
     let bot = w.name.as_str();
+    #[cfg(feature = "delyos")]
     crate::sync::bot_check_bg(bot); // на remote память бота новее — предупредить (в фоне)
     let kind = Kind::parse(&w.agent);
     // Аккаунт — свой у бота (предпочтительный), если у него есть вход и не кончился лимит; иначе — аккаунт

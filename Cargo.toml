@@ -9,6 +9,10 @@ ratatui = "0.29"
 serde_json = "1"
 
 [features]
+# DelyOS (по умолчанию; install.sh собирает так): изоляция ag-*, Docker профилей, телефон, другие машины, sync,
+# atlas, буфер ag-*. Без неё (--no-default-features) — сборка «для людей»: iso заменяет iso_plain.rs.
+default = ["delyos"]
+delyos = []
 # Только для тестов песочницы от пользователя агента (ag-*): без клиентского режима службы — nest работает от этого
 # uid с его файлами (прав это не даёт: их даёт uid). install.sh собирает без неё.
 sandbox = []

@@ -8,7 +8,7 @@
 //   СПИСОК: `nest ls --json` там → кэш $XDG_RUNTIME_DIR/nest-remote/<машина>.json; опрос — фоном, не чаще
 //     раза в 5 с и только пока открыт экран nest или панель бота (они зовут poll), таймаут 3 с.
 use crate::agents::sh_quote;
-use crate::style::{self, Mark};
+pub use crate::lsjson::{key_of, Item, MARKS};
 use crate::util::now;
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
@@ -196,42 +196,7 @@ pub fn poll() {
     }
 }
 
-/// Пространство на другой машине (из её `nest ls --json`).
-#[derive(Clone, Debug, Default)]
-pub struct Item {
-    pub host: String,
-    pub name: String,
-    pub title: String,
-    pub profile: String,
-    pub account: String,
-    pub agent: String,
-    pub bot: bool,
-    pub parent: String,
-    pub dir: String,
-    pub st: String, // ключ статуса — MARKS
-    pub since: u64,
-    pub task: String,
-    pub msg: String,
-}
-
-/// Статусы `ls --json`: ключ ↔ значок nest. Ранг — как в панелях (side::status): срочное — меньше.
-pub const MARKS: [(&str, Mark, u8); 8] = [
-    ("waiting", style::WAITING, 0), ("crashed", style::CRASHED, 0), ("working", style::WORKING, 1),
-    ("done", style::DONE, 2), ("idle", style::IDLE, 3), ("closed", style::CLOSED, 4), ("start", style::START, 4),
-    ("sleep", style::SLEEP, 5),
-];
-
-pub fn key_of(m: &Mark) -> &'static str {
-    MARKS.iter().find(|(_, x, _)| x.label == m.label).map(|(k, _, _)| *k).unwrap_or("idle")
-}
-
 impl Item {
-    pub fn mark(&self) -> Mark {
-        MARKS.iter().find(|(k, _, _)| *k == self.st).map(|(_, m, _)| *m).unwrap_or(style::IDLE)
-    }
-    pub fn rank(&self) -> u8 {
-        MARKS.iter().find(|(k, _, _)| *k == self.st).map(|(_, _, r)| *r).unwrap_or(3)
-    }
     fn from(host: &str, v: &Value) -> Option<Item> {
         let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
         let name = s("name");
@@ -346,10 +311,5 @@ mod tests {
         // команда от службы (агент профиля) — с пометкой, которую ставит этот nest; без службы — как была
         assert_eq!(nest_cmd(&marked(None, &["ls"])), "nest 'ls'");
         assert_eq!(nest_cmd(&marked(Some("neorbia"), &["send", "w", "x"])), "nest '--as-agent' 'neorbia' 'send' 'w' 'x'");
-    }
-
-    #[test]
-    fn marks() {
-        for (k, m, _) in MARKS { assert_eq!(key_of(&m), k); }
     }
 }

@@ -33,12 +33,20 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // пользователь агентов ag-<профиль>: всё — через службу nest владельца (iso.rs)
     // сборка --features sandbox (тесты под ag-*) — без клиентского режима
+    #[cfg(feature = "delyos")]
     if let Some(p) = iso::client_profile().filter(|_| !cfg!(feature = "sandbox")) {
         std::process::exit(iso::client(&p, &args));
     }
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     let code = match a.as_slice() {
+        // сборка без DelyOS (--no-default-features): команды DelyOS — коротким отказом
+        #[cfg(not(feature = "delyos"))]
+        [cmd @ ("daemon" | "host" | "hosts" | "atlas" | "docker" | "migrate" | "mobile" | "api" | "paste-image" | "sync"), ..] => {
+            eprintln!("nest: {cmd} есть только в сборке DelyOS");
+            1
+        }
         // команда агента профиля с другой машины (ssh её nest'а владельца) — первой, до всего остального
+        #[cfg(feature = "delyos")]
         ["--as-agent", p, rest @ ..] => iso::from_remote(p, &rest.iter().map(|s| s.to_string()).collect::<Vec<_>>()),
         [] => match tui::run() {
             Ok(()) => 0,
@@ -47,6 +55,7 @@ fn main() {
         ["hook"] => { hook::run("claude", ""); 0 }
         ["hook", kind] => { hook::run(kind, ""); 0 }
         ["hook", kind, "--account", acc] => { hook::run(kind, acc); 0 }
+        #[cfg(feature = "delyos")]
         ["daemon"] => iso::daemon(),
         ["bar"] => { bar(); 0 }
         ["dash"] => { dash(); 0 }
@@ -54,6 +63,7 @@ fn main() {
         ["ls", "--json"] => { ls_json(); 0 }
         ["ls", "--on", h] => remote::cli(h, &["ls"], 15),
         ["ls", "--json", "--on", h] => remote::cli(h, &["ls", "--json"], 15),
+        #[cfg(feature = "delyos")]
         ["host", rest @ ..] | ["hosts", rest @ ..] => remote::host_cli(rest),
         // окно агента (и с другой машины: ssh -t … nest attach <имя>): спящее — поднять, потом tmux attach
         ["attach", name] => attach(name),
@@ -71,11 +81,14 @@ fn main() {
         }
         ["rules", rest @ ..] => rules::cli(rest),
         ["mcp", rest @ ..] => mcp::cli(rest),
+        #[cfg(feature = "delyos")]
         ["atlas", rest @ ..] => atlas::cli(rest),
         ["skills", rest @ ..] => skills::cli(rest),
         ["settings", rest @ ..] => settings::cli(rest),
+        #[cfg(feature = "delyos")]
         ["docker", rest @ ..] => docker::cli(rest),
         ["gc", rest @ ..] => gc::cli(rest),
+        #[cfg(feature = "delyos")]
         ["migrate", rest @ ..] => migrate::cli(rest),
         ["git", rest @ ..] => iso::git_cli(rest),
         ["autosleep", rest @ ..] => autosleep::cli(rest),
@@ -83,13 +96,17 @@ fn main() {
         // упавший CI и замечания к MR — воркеру (ci.rs; таймер nest-ci раз в 5 мин)
         ["ci"] => ci::run(),
         ["board", rest @ ..] | ["boards", rest @ ..] => boards::cli(rest),
+        #[cfg(feature = "delyos")]
         ["mobile", rest @ ..] => mobile::cli(rest),
+        #[cfg(feature = "delyos")]
         ["api", rest @ ..] => api::cli(rest),
         ["plugins", rest @ ..] => skills::plugins_cli(rest),
         ["side", rest @ ..] => side::cli(rest),
         ["usage", rest @ ..] => usage::cli(rest),
         // Ctrl+V в панели агента (привязка tmux.conf): картинка из буфера владельца — путём к файлу, иначе обычный Ctrl+V
+        #[cfg(feature = "delyos")]
         ["paste-image", pane, session, client] => clip::paste_image(pane, session, client),
+        #[cfg(feature = "delyos")]
         ["sync", rest @ ..] => sync::cli(rest),
         ["setup"] => setup(false),
         ["setup", "--remove"] => setup(true),
@@ -633,6 +650,7 @@ fn setup(remove: bool) -> i32 {
         code |= setup_account(&acc, remove);
     }
     // свой rootless Docker у каждого профиля (сокет-юнит, подсети, лимит); --remove его не трогает
+    #[cfg(feature = "delyos")]
     if !remove {
         for p in profile::all() {
             match docker::enable(&p.name) {
@@ -722,12 +740,19 @@ fn profile_list() {
             (None, false) => format!("{} — файла нет", p.ssh_config),
             (None, true) => "общий (~/.ssh)".into(),
         };
-        let mem = docker::mem_of(&p.name);
-        println!("{:<12} {:<8} проекты {}  боты {}  доски {}  {}\n             ssh: {}\n             docker: {} · лимит {}\n             аккаунты: {}", p.name, p.color, p.projects, p.bots, boards::dir_spec(&p.name), git, ssh,
-                 util::tilde(&docker::sock(&p.name)), if mem.is_empty() { "по умолчанию".into() } else { mem },
-                 if mine.is_empty() { "—".into() } else { mine.join(", ") });
+        println!("{:<12} {:<8} проекты {}  боты {}  доски {}  {}\n             ssh: {}{}\n             аккаунты: {}", p.name, p.color, p.projects, p.bots, boards::dir_spec(&p.name), git, ssh,
+                 docker_line(&p.name), if mine.is_empty() { "—".into() } else { mine.join(", ") });
     }
 }
+
+/// Строка Docker профиля в nest profile list.
+#[cfg(feature = "delyos")]
+fn docker_line(name: &str) -> String {
+    let mem = docker::mem_of(name);
+    format!("\n             docker: {} · лимит {}", util::tilde(&docker::sock(name)), if mem.is_empty() { "по умолчанию".into() } else { mem })
+}
+#[cfg(not(feature = "delyos"))]
+fn docker_line(_name: &str) -> String { String::new() } // Docker профилей — только в DelyOS
 
 /// nest profile glab <имя> [хост] — `glab auth login` в папке glab профиля (токен вводит владелец; nest
 /// его не видит). С окружением агента профиля: ssh и git профиля — для git-операций glab.
@@ -773,6 +798,7 @@ fn profile_set(name: &str, rest: &[&str], create: bool) -> i32 {
     if create {
         p.color = profile::next_color();
     }
+    #[cfg(feature = "delyos")]
     let mut docker_mem: Option<String> = None;
     let mut boards_dir: Option<String> = None;
     let mut i = 0;
@@ -795,6 +821,7 @@ fn profile_set(name: &str, rest: &[&str], create: bool) -> i32 {
                 }
                 boards_dir = Some(v);
             }
+            #[cfg(feature = "delyos")]
             "--docker-mem" => {
                 let v = if v == "-" || v == "default" { String::new() } else { v };
                 if !v.is_empty() && docker::parse_mem(&v).is_none() {
@@ -819,6 +846,7 @@ fn profile_set(name: &str, rest: &[&str], create: bool) -> i32 {
                 if let Err(e) = profile::set_field(name, "boards", &b) { eprintln!("nest: {e}"); return 1; }
                 println!("доски: {}", boards::dir_spec(name));
             }
+            #[cfg(feature = "delyos")]
             if let Some(m) = docker_mem {
                 let r = profile::set_field(name, "docker_mem", &m).and_then(|_| docker::apply_mem(name));
                 match r {
@@ -826,6 +854,7 @@ fn profile_set(name: &str, rest: &[&str], create: bool) -> i32 {
                     Err(e) => { eprintln!("nest: {e}"); return 1; }
                 }
             }
+            #[cfg(feature = "delyos")]
             if create {
                 println!("Docker профиля: DOCKER_HOST=unix://{} (свой rootless dockerd, поднимется при первой команде)", docker::sock(name).display());
             }

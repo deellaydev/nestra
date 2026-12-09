@@ -202,6 +202,7 @@ pub fn wake(name: &str) -> Result<(), String> {
     // уснул, так и не дождавшись смены аккаунта вслед за ботом (switch_with_workers) — сменить сейчас
     if let Some(acc) = take_pending(name) { let _ = switch_account(name, &acc); }
     let mut w = reg::load(name).ok_or(format!("нет пространства «{name}»"))?;
+    #[cfg(feature = "delyos")]
     if w.bot { crate::sync::bot_check_bg(name); } // память бота на remote новее — предупредить (в фоне)
     // Разговор мог уйти дальше под новым id (/background у Claude — chain.rs), а реестр — отстать:
     // поднимаем самое свежее продолжение, а не исходный разговор (иначе часть чата пропадает)

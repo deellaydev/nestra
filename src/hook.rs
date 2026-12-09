@@ -307,6 +307,7 @@ pub fn run(kind_arg: &str, account: &str) {
             if let Some(what) = crate::watch::describe(ws, a.state, &a.msg) {
                 crate::watch::report(ws, &what);
             }
+            #[cfg(feature = "delyos")]
             crate::mobile::on_state(ws, a.state); // телефон: «ждёт тебя» / «готово» (без текста)
         }
     }

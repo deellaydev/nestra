@@ -658,6 +658,7 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                 app.status.clear();
             }
             KeyCode::Char('?') => app.mode = Mode::Help,
+            #[cfg(feature = "delyos")]
             KeyCode::Char('A') | KeyCode::Char('Ф') => {
                 // карта настроек агентов — своё окно на весь экран; экран nest прячем (он плавает поверх)
                 crate::atlas::open();
@@ -1753,6 +1754,7 @@ fn draw_profiles(f: &mut Frame, app: &App, sel: usize, confirm: bool, acc: usize
             else { vec![Span::raw(style::cut(&format!("{rn} строк · {rf}"), vw)), Span::styled("   r — править", muted)] })));
         rows.push((i, field("скиллы", vec![Span::raw(style::cut(&crate::skills::summary(&p.name), vw))])));
         rows.push((i, field("MCP", vec![Span::raw(style::cut(&crate::mcpsync::summary(&p.name).trim_start_matches("MCP: "), vw)), Span::styled("   m — подробно", muted)])));
+        #[cfg(feature = "delyos")]
         rows.push((i, field("синхр.", vec![Span::raw(style::cut(&crate::sync::summary_cached(&p.name), vw)), Span::styled("   S — синхронизировать", muted)])));
         rows.push((i, Line::from(style::bar(c, true))));
         if mine.is_empty() {

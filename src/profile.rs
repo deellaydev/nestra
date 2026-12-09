@@ -215,6 +215,7 @@ pub fn store(p: &Profile, create: bool) -> Result<Vec<String>, String> {
     save(p)?;
     if create {
         // свой rootless Docker профиля: сокет слушает systemd, dockerd — по первому обращению
+        #[cfg(feature = "delyos")]
         if let Err(e) = crate::docker::enable(&p.name) { warn.push(e); }
     }
     Ok(warn)
@@ -258,7 +259,10 @@ pub fn remove(name: &str) -> Result<String, String> {
         return Err(format!("у «{name}» есть пространства ({ws}) и боты ({bots}) — сначала удали их (x → d)"));
     }
     let p = get(name);
+    #[cfg(feature = "delyos")]
     let docker = crate::docker::disable(name); // данные остаются
+    #[cfg(not(feature = "delyos"))]
+    let docker = String::new(); // Docker профилей — только в DelyOS
     unset_include(&p.projects);
     for f in [format!("{name}.json"), format!("{name}.git.conf"), format!("{name}.gitconfig")] {
         let _ = fs::remove_file(profiles_dir().join(f));
@@ -661,6 +665,7 @@ pub fn env(profile: &str, account: Option<&Account>) -> Vec<(String, String)> {
     if let Some(g) = glab_env(&p) {
         out.push(("GLAB_CONFIG_DIR".into(), g));
     }
+    #[cfg(feature = "delyos")]
     out.extend(crate::docker::env(&p.name)); // DOCKER_HOST, DOCKER_CONFIG профиля
     // каталог доступов: свежая копия агентам (с секретами — не раздаётся, владельцу — «Нужно тебе»)
     if crate::access::file(&p.name).is_file() {

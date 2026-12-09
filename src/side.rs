@@ -339,6 +339,7 @@ fn load(bot: &str) -> Data {
         d.limits = i.limits;
     }
     // Docker профиля: спящий демон не будим (systemctl show), у работающего — список контейнеров по API
+    #[cfg(feature = "delyos")]
     if let Some(dk) = crate::docker::status(&[w.profile_name()], false).pop() {
         d.docker = (crate::docker::short(&dk), dk.running());
     }
@@ -355,6 +356,7 @@ fn files_of(bot: &str) -> Vec<PathBuf> {
     if let Some(w) = reg::load(bot) {
         let d = Path::new(&w.dir);
         v.extend([d.join("jobs"), d.join("MEMORY.md"), d.join(".mcp.json"), d.join(".claude/settings.local.json"), d.join(".codex/config.toml"), d.join("projects.md")]);
+        #[cfg(feature = "delyos")]
         v.push(crate::docker::pidfile(&w.profile_name())); // dockerd профиля поднялся / ушёл
         if let Some(a) = w.account() {
             v.push(a.claude_json());
