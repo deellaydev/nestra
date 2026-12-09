@@ -45,9 +45,13 @@ use crate::agents::{sh_quote, Kind};
 /// prompt — первое сообщение агенту (для своей команды — не нужен).
 /// profile — чьё пространство; account — аккаунт агента (пусто — подходящий из профиля);
 /// dir пусто — папка проектов профиля. parent — бот-хозяин (пусто — ничей).
-pub fn create(name: &str, dir: &str, use_worktree: bool, prompt: &str, kind: &Kind, profile: &str, account: &str, parent: &str) -> Result<String, String> {
+/// model — модель агента (пусто — по умолчанию у агента); запоминается в реестре для wake.
+pub fn create(name: &str, dir: &str, use_worktree: bool, prompt: &str, kind: &Kind, profile: &str, account: &str, parent: &str, model: &str) -> Result<String, String> {
     if !crate::profile::exists(profile) {
         return Err(format!("нет профиля «{profile}»"));
+    }
+    if !model.is_empty() && !crate::agents::valid_model(model, Some(kind)) {
+        return Err(format!("модель «{}»: у Claude — opus, sonnet, haiku, fable или claude-…, у Codex — gpt-…", crate::util::clip(model, 70)));
     }
     let acc = crate::profile::pick(profile, kind, account)?;
     let dir = if dir.trim().is_empty() { crate::profile::get(profile).projects } else { dir.to_string() };
@@ -78,12 +82,13 @@ pub fn create(name: &str, dir: &str, use_worktree: bool, prompt: &str, kind: &Ki
     };
     // папку (и новый worktree) Claude аккаунта должен знать как доверенную — иначе воркер стоит на вопросе
     if let Some(a) = &acc { trust(&dir, a); let _ = crate::profile::share_history(a); }
-    let cmd = format!("{setup}{}; exec bash", kind.start(prompt, !parent.is_empty(), &dir));
+    let cmd = format!("{setup}{}; exec bash", kind.start(prompt, !parent.is_empty(), &dir, model));
     tmux::new_session(name, &dir, &cmd, &crate::profile::env(profile, acc.as_ref()))?;
     let task = if matches!(kind, Kind::Cmd(_)) { String::new() } else { prompt.trim().to_string() };
     reg::save(&Ws { name: name.into(), dir: dir.clone(), created: now(), agent: kind.key(), session: String::new(),
                     task, touched: now(), title: String::new(), bot: false, profile: profile.into(),
                     account: acc.map(|a| a.name).unwrap_or_default(), parent: parent.into(), asked: now(), side_off: false });
+    if !model.is_empty() { reg::set_text(name, "model", model); }
     Ok(dir)
 }
 
@@ -135,12 +140,14 @@ pub fn wake(name: &str) -> Result<(), String> {
     if let Some(a) = &acc { trust(&w.dir, a); let _ = crate::profile::share_history(a); }
     // воркер бота (parent) — в auto mode и после пробуждения
     let auto = !w.parent.is_empty();
-    let cmd = match kind.resume(&w.session, auto, &w.dir) {
+    // модель — та же, что при nest new (запись могли поправить руками — проверяем снова)
+    let model = Some(reg::text(name, "model")).filter(|m| crate::agents::valid_model(m, Some(&kind))).unwrap_or_default();
+    let cmd = match kind.resume(&w.session, auto, &w.dir, &model) {
         // большая история грузится заметно долго — сразу сказать, что происходит
         Some(resume) => format!("printf '\\n  Поднимаю разговор «%s»… большая история загружается несколько секунд.\\n' {}; \
                  {resume}; exec bash", sh_quote(name)),
         // разговор неизвестен (агент так и не ответил) или своя команда — запустить заново
-        None => format!("{}; exec bash", kind.start("", auto, &w.dir)),
+        None => format!("{}; exec bash", kind.start("", auto, &w.dir, &model)),
     };
     tmux::new_session(name, &w.dir, &cmd, &w.env())
 }

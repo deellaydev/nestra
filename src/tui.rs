@@ -518,7 +518,7 @@ fn host_go(app: &mut App, sel: usize, then: Then) -> bool {
             // папка — этой машины; там своя: та же, если это папка проектов профиля, иначе как набрана
             let d = if app.profiles.get(profile).is_some_and(|p| p.projects == dir) { String::new() } else { dir.clone() };
             let first = if kind.has_hooks() { prompt.clone() } else { String::new() };
-            let args = crate::new_args(name.trim(), &d, wt, &kind.key(), &pname, &acc, &first);
+            let args = crate::new_args(name.trim(), &d, wt, &kind.key(), &pname, &acc, "", &first);
             let o = crate::remote::run(&h, &args.iter().map(String::as_str).collect::<Vec<_>>(), 90);
             if o.code == 0 {
                 app.status = format!("«{}» создано на «{h}» — Enter на «{}@{h}», чтобы открыть", name.trim(), name.trim());
@@ -1121,7 +1121,7 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                     // своя команда — текст последнего поля и есть команда; иначе это первое сообщение
                     let first = if kind.has_hooks() { prompt.as_str() } else { "" };
                     let acc = accs.get(*account).cloned().unwrap_or_default();
-                    match ws::create(name.trim(), dir, *wt, first, &kind, &pname, &acc, "") {
+                    match ws::create(name.trim(), dir, *wt, first, &kind, &pname, &acc, "", "") {
                         Ok(path) => {
                             app.status = format!("«{}» создано в {path} — Enter, чтобы открыть", name.trim());
                             let n = name.trim().to_string();

@@ -268,6 +268,7 @@ struct Item {
     rec: Ws,      // запись реестра — для запроса MR (папка, окружение профиля)
     branch: Option<String>,
     mr: Option<crate::gitinfo::Mr>,
+    model: String, // nest new --model; пусто — по умолчанию
 }
 
 struct Job {
@@ -301,6 +302,7 @@ fn load(bot: &str) -> Data {
         Item {
             name: if x.title.is_empty() { x.name.clone() } else { x.title.clone() },
             st: status(&x, &agents, &live),
+            model: crate::util::safe_text(&reg::text(&x.name, "model"), false),
             ws: x.name.clone(),
             rec: x,
             branch,
@@ -682,7 +684,13 @@ fn draw(f: &mut Frame, app: &mut App) {
         let mut right = Vec::new();
         if mr_w > 0 && w >= name_w + mr_w + 6 { right.extend(mr); right.push(Span::raw(" ")); }
         right.push(time);
-        let room = w.saturating_sub(name_w + style::width(&right) + 3);
+        let mut room = w.saturating_sub(name_w + style::width(&right) + 3);
+        // модель воркера (если задана) — перед веткой, уходит последней
+        if !it.model.is_empty() && room >= 6 {
+            let m = style::cut(&it.model, room - 2);
+            room = room.saturating_sub(m.chars().count() + 2);
+            left.push(Span::styled(format!("  {m}"), muted));
+        }
         if let Some(b) = it.branch.as_ref().filter(|_| room >= 6) {
             left.push(Span::styled(format!("  {}", style::cut(b, room)), muted));
         }

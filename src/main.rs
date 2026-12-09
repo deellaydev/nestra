@@ -51,6 +51,7 @@ mod style;
 mod sync;
 mod tmux;
 mod tui;
+mod usage;
 mod util;
 mod watch;
 mod ws;
@@ -122,6 +123,7 @@ fn main() {
         ["api", rest @ ..] => api::cli(rest),
         ["plugins", rest @ ..] => skills::plugins_cli(rest),
         ["side", rest @ ..] => side::cli(rest),
+        ["usage", rest @ ..] => usage::cli(rest),
         // Ctrl+V в панели агента (привязка tmux.conf): картинка из буфера владельца — путём к файлу, иначе обычный Ctrl+V
         ["paste-image", pane, session, client] => clip::paste_image(pane, session, client),
         ["sync", rest @ ..] => sync::cli(rest),
@@ -258,8 +260,9 @@ fn help() {
   nest toggle                       Win+O: показать экран / спрятать, если он уже в фокусе
   nest quick [--agent codex] [--profile П] [папка]
                                     Win+C: агент сразу пространством nest, имя по времени
-  nest new <имя> [папка] [--wt] [--agent claude|codex|«команда»] [--profile П] [--account А] [--on машина] [-- задача]
+  nest new <имя> [папка] [--wt] [--agent claude|codex|«команда»] [--profile П] [--account А] [--model М] [--on машина] [-- задача]
                                     новое пространство: агент в tmux-сессии (по умолчанию Claude);
+                                    --model — Claude: opus|sonnet|haiku|fable|claude-…, Codex: gpt-… (и при пробуждении);
                                     --wt — в отдельном git worktree (ветка nest/<имя>);
                                     папка по умолчанию — папка проектов профиля;
                                     --on — запустить на другой машине (живёт и тратит ресурсы там)
@@ -271,6 +274,9 @@ fn help() {
                                     убрать отработавшие worktree: агент не занят, всё закоммичено и
                                     отправлено, ветка влита (или её MR слит); остальное — «осталось: причина»
   nest ls [--json] [--on машина]    список и статусы (--json — для других машин; --on — той машины)
+  nest usage [--profile П] [--bot Б | --ws имя] [--days N] [--by bot|ws|repo|day|model]
+                                    расход токенов из журналов агентов: ответы, кэш, input/output, контекст,
+                                    оценка по ценам API (у подписки — эквивалент); по умолчанию 7 дней, по пространству
   nest daemon                       служба владельца для изолированных профилей (агенты — ag-<профиль>)
   nest setup [--remove]             подключить/убрать хуки статуса (у каждого аккаунта Claude и Codex)
 
@@ -391,7 +397,7 @@ fn quick(rest: &[&str]) -> i32 {
         name = format!("{base}-{n}");
         n += 1;
     }
-    match ws::create(&name, &dir, false, "", &kind, &o.profile, &o.account, "") {
+    match ws::create(&name, &dir, false, "", &kind, &o.profile, &o.account, "", "") {
         Ok(_) => { ws::open(&name); 0 }
         Err(e) => { util::fire("notify-send", &["-a", "nest", "nest", &e]); eprintln!("nest: {e}"); 1 }
     }
@@ -510,12 +516,12 @@ pub fn toggle_window(class: &str, args: &[&str]) {
 
 /// Общие ключи команд: папка, --wt, --agent, --profile, --account, -- задача.
 /// Профиль по умолчанию — того агента, который вызвал nest (NEST_PROFILE), иначе deellay.
-struct Opts { dir: String, wt: bool, prompt: String, agent: String, profile: String, account: String, on: String }
+struct Opts { dir: String, wt: bool, prompt: String, agent: String, profile: String, account: String, on: String, model: String }
 
 impl Opts {
     fn parse(rest: &[&str]) -> Opts {
         let mut o = Opts { dir: String::new(), wt: false, prompt: String::new(), agent: "claude".into(),
-                           profile: profile::current(), account: String::new(), on: String::new() };
+                           profile: profile::current(), account: String::new(), on: String::new(), model: String::new() };
         let mut i = 0;
         while i < rest.len() {
             let next = rest.get(i + 1).map(|s| s.to_string());
@@ -525,6 +531,7 @@ impl Opts {
                 ("--profile", Some(v)) => { o.profile = v; i += 1; }
                 ("--account", Some(v)) => { o.account = v; i += 1; }
                 ("--on", Some(v)) => { o.on = v; i += 1; }
+                ("--model", Some(v)) => { o.model = v; i += 1; }
                 ("--", _) => { o.prompt = rest[i + 1..].join(" "); break; }
                 (d, _) => o.dir = d.to_string(),
             }
@@ -537,23 +544,23 @@ impl Opts {
 fn new(name: &str, rest: &[&str]) -> i32 {
     let o = Opts::parse(rest);
     if !o.on.is_empty() {
-        return remote::cli(&o.on, &new_args(name, &o.dir, o.wt, &o.agent, &o.profile, &o.account, &o.prompt).iter().map(String::as_str).collect::<Vec<_>>(), 90);
+        return remote::cli(&o.on, &new_args(name, &o.dir, o.wt, &o.agent, &o.profile, &o.account, &o.model, &o.prompt).iter().map(String::as_str).collect::<Vec<_>>(), 90);
     }
     // из сессии бота (NEST_WS = бот) — это его агент: полноценное пространство, но в списке под ботом,
     // и бот узнаёт о смене его статуса (watch.rs)
     let parent = std::env::var("NEST_WS").ok().filter(|w| reg::load(w).map(|r| r.bot).unwrap_or(false)).unwrap_or_default();
-    match ws::create(name, &o.dir, o.wt, &o.prompt, &agents::Kind::parse(&o.agent), &o.profile, &o.account, &parent) {
+    match ws::create(name, &o.dir, o.wt, &o.prompt, &agents::Kind::parse(&o.agent), &o.profile, &o.account, &parent, &o.model) {
         Ok(path) => { println!("«{name}» создано: {path}\nоткрыть: nest open {name}"); 0 }
         Err(e) => { eprintln!("nest: {e}"); 1 }
     }
 }
 
 /// Аргументы `nest new` для другой машины (там свои папки: пустая — проекты профиля там).
-pub fn new_args(name: &str, dir: &str, wt: bool, agent: &str, profile: &str, account: &str, prompt: &str) -> Vec<String> {
+pub fn new_args(name: &str, dir: &str, wt: bool, agent: &str, profile: &str, account: &str, model: &str, prompt: &str) -> Vec<String> {
     let mut a: Vec<String> = vec!["new".into(), name.into()];
     if !dir.is_empty() { a.push(dir.into()); }
     if wt { a.push("--wt".into()); }
-    for (k, v) in [("--agent", agent), ("--profile", profile), ("--account", account)] {
+    for (k, v) in [("--agent", agent), ("--profile", profile), ("--account", account), ("--model", model)] {
         if !v.is_empty() { a.push(k.into()); a.push(v.into()); }
     }
     if !prompt.trim().is_empty() { a.push("--".into()); a.push(prompt.into()); }
@@ -589,9 +596,15 @@ fn ls_json() {
         json!({"name": w.name, "title": w.title, "profile": w.profile_name(), "account": w.account_name(), "agent": w.agent,
                "bot": side::is_bot(w), "parent": w.parent, "dir": w.dir, "st": remote::key_of(&mark), "since": st.since,
                "task": a.map(|a| a.task.as_str()).filter(|t| !t.is_empty()).unwrap_or(&w.task),
-               "msg": a.map(|a| a.msg.as_str()).unwrap_or("")})
+               "msg": a.map(|a| a.msg.as_str()).unwrap_or(""), "model": reg::text(&w.name, "model")})
     }).collect();
     println!("{}", Value::Array(v));
+}
+
+/// « [opus]» — модель пространства, если задана (nest new --model).
+fn model_tag(name: &str) -> String {
+    let m = reg::text(name, "model");
+    if m.is_empty() { m } else { format!(" [{}]", util::safe_text(&clip(&m, 40), false)) }
 }
 
 fn ls() {
@@ -603,10 +616,10 @@ fn ls() {
         let since = a.map(|a| a.since).unwrap_or(s.created);
         let prof = reg::load(&s.name).map(|w| w.profile_name()).unwrap_or_else(|| profile::DEFAULT.into());
         if !iso::shown(&prof) { continue; }
-        println!("{:<20} {:<10} {:<10} {:>4}  {}", s.name, clip(&prof, 10), st, age(since), clip(&s.path, 60));
+        println!("{:<20} {:<10} {:<10} {:>4}  {}{}", s.name, clip(&prof, 10), st, age(since), clip(&s.path, 60), model_tag(&s.name));
     }
     for w in reg::all().iter().filter(|w| !sessions.iter().any(|s| s.name == w.name) && iso::shown(&w.profile_name())) {
-        println!("{:<20} {:<10} {:<10} {:>4}  {}", w.name, clip(&w.profile_name(), 10), "спит", age(w.touched.max(w.created)), clip(&w.dir, 60));
+        println!("{:<20} {:<10} {:<10} {:>4}  {}{}", w.name, clip(&w.profile_name(), 10), "спит", age(w.touched.max(w.created)), clip(&w.dir, 60), model_tag(&w.name));
     }
     for a in agents.iter().filter(|a| a.ws.as_ref().map(|w| !sessions.iter().any(|s| &s.name == w)).unwrap_or(true) && iso::shown(&a.profile())) {
         println!("{:<20} {:<10} {:<10} {:>4}  {} (обычный терминал)", clip(&a.name(), 20), clip(&a.profile(), 10), a.state.label(), age(a.since), clip(&a.cwd, 60));

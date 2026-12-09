@@ -133,7 +133,7 @@ pub fn create(name: &str, kind: &Kind, profile: &str, account: &str) -> Result<P
                  profile: profile.into(), account: acc.name.clone(), parent: String::new(), asked: now(), side_off: false };
     reg::save(&w);
     // первый разговор: бот здоровается и спрашивает, чем будет заниматься (см. AGENTS.md)
-    let cmd = format!("{}; exec bash", kind.start("Ты только что создан. Поздоровайся и спроси, чем будешь заниматься.", false, &d));
+    let cmd = format!("{}; exec bash", kind.start("Ты только что создан. Поздоровайся и спроси, чем будешь заниматься.", false, &d, ""));
     crate::tmux::new_session(name, &d, &cmd, &w.env())?;
     Ok(dir)
 }

@@ -357,7 +357,18 @@ pub fn stamp(t: u64) -> String {
     let (l, n) = (local(t), local(now()));
     let hm = format!("{:02}:{:02}", l.rem_euclid(86400) / 3600, l.rem_euclid(86400) % 3600 / 60);
     if l.div_euclid(86400) == n.div_euclid(86400) { return hm; }
-    // дата из числа дней (civil_from_days)
+    let (_, m, d) = ymd(l);
+    format!("{d:02}.{m:02} {hm}")
+}
+
+/// Местная дата момента: «2026-12-09».
+pub fn day(t: u64) -> String {
+    let (y, m, d) = ymd(t as i64 + tz_offset());
+    format!("{y}-{m:02}-{d:02}")
+}
+
+/// Год, месяц, день из местного времени в секундах (civil_from_days).
+fn ymd(l: i64) -> (i64, i64, i64) {
     let z = l.div_euclid(86400) + 719468;
     let era = z.div_euclid(146097);
     let doe = z - era * 146097;
@@ -366,7 +377,7 @@ pub fn stamp(t: u64) -> String {
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    format!("{d:02}.{m:02} {hm}")
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
 #[cfg(test)]

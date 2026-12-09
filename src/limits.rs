@@ -93,12 +93,16 @@ pub fn statusline(account: &str) {
     let Ok(v) = serde_json::from_str::<Value>(&input) else { return };
     let acc = if account.is_empty() { "claude" } else { account };
     from_claude_status(&v, acc);
-    if let Some(w) = exhausted(acc) {
-        // чьё окно: агент этой сессии (в пространстве nest — тогда можно предложить другой аккаунт)
+    // чьё окно: агент этой сессии (в пространстве nest — тогда можно предложить другой аккаунт)
+    let ws = || {
         let sid = v["session_id"].as_str().unwrap_or("");
         // чужой агент (команда от службы с подложенным session_id) — без пространства
-        let ws = crate::state::load(sid).filter(|a| crate::iso::forced().is_none_or(|f| a.profile() == f)).and_then(|a| a.ws);
-        alert(acc, ws.as_deref(), &format!("{} {:.0}%", w.name, w.used));
+        crate::state::load(sid).filter(|a| crate::iso::forced().is_none_or(|f| a.profile() == f)).and_then(|a| a.ws)
+    };
+    if let Some(w) = exhausted(acc) {
+        alert(acc, ws().as_deref(), &format!("{} {:.0}%", w.name, w.used));
+    } else {
+        warn(acc, ws().as_deref());
     }
     let mut parts = Vec::new();
     if let Some(m) = v.pointer("/model/display_name").and_then(Value::as_str) {
@@ -188,6 +192,41 @@ pub fn alert(account: &str, ws: Option<&str>, why: &str) {
     crate::hook::bar_refresh();
 }
 
+/// Порог предупреждения: израсходовано столько процентов окна (решение владельца 9 декабря).
+const WARN: f64 = 80.0;
+
+/// Окна, о которых пора предупредить: ≥ WARN, но < 100 (там — alert), сброс не прошёл, и по этому окну
+/// (имя, пока не наступил его сброс) ещё не предупреждали. marks — строки «окно⇥до какого момента молчим».
+fn to_warn<'a>(wins: &'a [Seen], marks: &str, now: u64) -> Vec<&'a Seen> {
+    wins.iter().filter(|w| w.used >= WARN && w.used < 100.0 && (w.resets == 0 || w.resets > now))
+        .filter(|w| !marks.lines().any(|l| l.split_once('\t').is_some_and(|(n, t)| n == w.name && t.parse::<u64>().unwrap_or(0) > now)))
+        .collect()
+}
+
+/// Лимит аккаунта перешёл 80 %: один раз на окно — уведомление и строка в «Нужно тебе» (от пространства,
+/// если знаем его, иначе от аккаунта). Помним до сброса окна (нет сброса — час) в
+/// ~/.local/state/nest/limit-alerts/<аккаунт>.80.
+pub fn warn(account: &str, ws: Option<&str>) {
+    let mark = state_dir().join("limit-alerts").join(format!("{account}.80"));
+    let marks = fs::read_to_string(&mark).unwrap_or_default();
+    let wins = of(account);
+    let fresh = to_warn(&wins, &marks, now());
+    if fresh.is_empty() { return; }
+    let mut keep: Vec<String> = marks.lines().filter(|l| l.split_once('\t').is_some_and(|(_, t)| t.parse::<u64>().unwrap_or(0) > now()))
+        .map(str::to_string).collect();
+    let mut text = Vec::new();
+    for w in &fresh {
+        keep.push(format!("{}\t{}", w.name, if w.resets > now() { w.resets } else { now() + 3600 }));
+        text.push(format!("{} {:.0}% (сброс ≈ {})", w.name, w.used, crate::util::stamp(w.resets)));
+    }
+    let _ = fs::create_dir_all(mark.parent().unwrap());
+    let _ = fs::write(&mark, keep.join("\n") + "\n");
+    let text = format!("лимит {account}: {} — экономь (nest usage — кто тратит)", text.join(", "));
+    crate::inbox::append(ws.unwrap_or(account), "лимит 80%", &text);
+    crate::util::fire("notify-send", &["-a", "nest", "-u", "normal", &format!("лимит {account} ≥ 80%"), &text]);
+    crate::hook::bar_refresh();
+}
+
 /// Аккаунт профиля для агента с наибольшим остатком лимита: с входом и не исчерпанный; без данных о
 /// лимитах — после тех, у кого остаток известен (кроме except). None — подходящих нет.
 pub fn best(profile: &str, kind: &crate::agents::Kind, except: Option<&str>) -> Option<String> {
@@ -198,4 +237,26 @@ pub fn best(profile: &str, kind: &crate::agents::Kind, except: Option<&str>) -> 
         .collect();
     list.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
     list.into_iter().next().map(|(_, n)| n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{to_warn, Seen};
+    #[test]
+    fn warn_once_per_window() {
+        let w = |name: &str, used: f64, resets: u64| Seen { name: name.into(), used, resets, updated: 0 };
+        let now = 1_000;
+        let wins = [w("5 часов", 81.0, 5_000), w("неделя", 79.9, 90_000)];
+        // перешли 80 % — предупредить про 5 часов, неделю — нет
+        assert_eq!(to_warn(&wins, "", now).iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["5 часов"]);
+        // уже предупреждали про это окно — молчим, пока не сброс
+        assert!(to_warn(&wins, "5 часов\t5000\n", now).is_empty());
+        assert!(to_warn(&[w("5 часов", 95.0, 5_000)], "5 часов\t5000\n", 4_999).is_empty());
+        // новое окно после сброса — снова
+        assert_eq!(to_warn(&[w("5 часов", 85.0, 23_000)], "5 часов\t5000\n", 6_000).len(), 1);
+        // исчерпан (≥ 100 — это alert) и прошедший сброс — не сюда
+        assert!(to_warn(&[w("5 часов", 100.0, 5_000), w("неделя", 90.0, 500)], "", now).is_empty());
+        // неделя перешла 80 позже — отдельно от 5 часов
+        assert_eq!(to_warn(&[w("неделя", 80.0, 90_000)], "5 часов\t5000\n", now).len(), 1);
+    }
 }

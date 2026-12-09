@@ -35,7 +35,7 @@ const WRITE_FOR: Duration = Duration::from_secs(10);
 const PASS_ENV: [&str; 5] = ["NEST_WS", "NEST_ACCOUNT", "NEST_PROFILE", "CLAUDE_CODE_SESSION_KIND", "CLAUDE_PROJECT_DIR"];
 /// Окно, экран или редактор — только у владельца.
 const INTERACTIVE: [&str; 8] = ["open", "attach", "toggle", "atlas", "side", "board", "boards", "rules"];
-const ALLOWED: &str = "hook, statusline, ls, new, send, wait, last, kill, sleep, wake, gc, bot every|jobs|off|last|list";
+const ALLOWED: &str = "hook, statusline, ls, new, send, wait, last, kill, sleep, wake, gc, usage, bot every|jobs|off|last|list";
 
 /// Папка сокетов службы: /run/nest (tmpfiles.d из install.sh), NEST_RUN — подмена для проверок.
 pub fn run_dir() -> PathBuf {
@@ -539,11 +539,13 @@ pub fn check(c: &Ctx, argv: &[String], env: &[(String, String)], stdin: &str) ->
                     // своя команда (Kind::Cmd) — сырая строка в панели мимо ccs/cxs: агентам — только Claude и Codex
                     "--agent" if !matches!(crate::agents::Kind::parse(val()?), crate::agents::Kind::Claude | crate::agents::Kind::Codex) =>
                         return Err("агент — только claude или codex".into()),
-                    "--agent" | "--profile" | "--account" => {}
+                    // модель — тот же белый список, что у nest new (agents::valid_model); агент — проверит create
+                    "--model" if !crate::agents::valid_model(val()?, None) => return Err("модель — opus|sonnet|haiku|fable, claude-… или gpt-…".into()),
+                    "--agent" | "--profile" | "--account" | "--model" => {}
                     "--" => { out.extend(rest[i..].iter().map(|s| s.to_string())); break; }
                     d => { out.push(if on { d.to_string() } else { c.inside(d)? }); dir = true; i += 1; continue; }
                 }
-                if matches!(rest[i], "--agent" | "--profile" | "--account" | "--on") {
+                if matches!(rest[i], "--agent" | "--profile" | "--account" | "--model" | "--on") {
                     out.extend([rest[i].to_string(), val()?.to_string()]);
                     i += 1;
                 }
@@ -560,6 +562,21 @@ pub fn check(c: &Ctx, argv: &[String], env: &[(String, String)], stdin: &str) ->
                     "--only" => c.own_ws(it.next().ok_or("--only без имени")?)?,
                     "--profile" if it.next() == Some(&c.prof) => prof = true,
                     _ => return Err(format!("nest gc [--dry-run] [--only <имя>] (профиль — только «{}»)", c.prof)),
+                }
+            }
+            if !prof { out.extend(["--profile".into(), c.prof.to_string()]); }
+        }
+        // расход токенов — только своего профиля (и своих ботов/пространств)
+        ["usage", rest @ ..] => {
+            let mut it = rest.iter();
+            let mut prof = false;
+            while let Some(x) = it.next() {
+                match *x {
+                    "--profile" if it.next() == Some(&c.prof) => prof = true,
+                    "--bot" | "--ws" => c.own_ws(it.next().ok_or("--bot/--ws без имени")?)?,
+                    "--days" if it.next().is_some_and(|d| d.parse::<u32>().is_ok()) => {}
+                    "--by" if matches!(it.next(), Some(&("bot" | "ws" | "repo" | "day" | "model"))) => {}
+                    _ => return Err(format!("nest usage [--bot Б | --ws имя] [--days N] [--by bot|ws|repo|day|model] (профиль — только «{}»)", c.prof)),
                 }
             }
             if !prof { out.extend(["--profile".into(), c.prof.to_string()]); }
@@ -925,9 +942,15 @@ mod tests {
         for ok in [&["ls"][..], &["ls", "--json"], &["send", "mine", "привет"], &["wait", "mine", "--timeout", "5"],
                    &["last", "mine"], &["kill", "mine"], &["sleep", "mine"], &["wake", "mine"], &["bot", "jobs", "mybot"],
                    &["bot", "every", "mybot", "будни 09:00", "сводка"], &["bot", "off", "mybot", "1"], &["bot", "list"],
-                   &["hook", "claude", "--account", "n-claude"], &["statusline", "--account", "n-claude"], &["new", "w"]] {
+                   &["hook", "claude", "--account", "n-claude"], &["statusline", "--account", "n-claude"], &["new", "w"],
+                   &["new", "w", "--model", "opus"], &["new", "w", "--agent", "codex", "--model", "gpt-6.2-sol"],
+                   &["usage"], &["usage", "--bot", "mybot", "--days", "30", "--by", "day"], &["usage", "--ws", "mine", "--profile", "neorbia"]] {
             assert!(run(ok, &[]).is_ok(), "{ok:?}: {:?}", run(ok, &[]));
         }
+        // модель — дальше как есть; usage — всегда со своим профилем
+        assert_eq!(run(&["new", "w", "--model", "claude-sonnet-5-5", "--", "x"], &[]).unwrap().0,
+                   v(&["new", "w", "--model", "claude-sonnet-5-5", "--", "x"]));
+        assert_eq!(run(&["usage", "--by", "model"], &[]).unwrap().0, v(&["usage", "--by", "model", "--profile", "neorbia"]));
         for bad in [&[][..], &["open", "mine"], &["attach", "mine"], &["atlas"], &["rules"], &["setup"], &["profile", "list"],
                     &["mcp", "run", "x"], &["run", "mybot", "1"], &["account", "use", "mine", "x"], &["sync"], &["docker"]] {
             assert!(run(bad, &[]).is_err(), "{bad:?}");
@@ -944,7 +967,10 @@ mod tests {
                     &["gc", "--only", "w@pc"], &["ls", "--on", "a b"], &["--as-agent", "neorbia", "ls"],
                     &["--as-agent", "deellay", "send", "his", "x"],
                     &["new", "w", "/home/ag-neorbia-x"], &["gc", "--profile", "deellay"], &["gc", "--only", "his"], &["last", "../x"],
-                    &["new", "w", "--agent", "sh -c 'nmcli'"], &["new", "w", "--agent", "cmd:bash"], &["new", "w", "--agent"]] {
+                    &["new", "w", "--agent", "sh -c 'nmcli'"], &["new", "w", "--agent", "cmd:bash"], &["new", "w", "--agent"],
+                    &["new", "w", "--model"], &["new", "w", "--model", "opus; id"], &["new", "w", "--model", "--dangerously-skip-permissions"],
+                    &["new", "w", "--model", "o3"], &["usage", "--profile", "deellay"], &["usage", "--profile"], &["usage", "--bot", "hisbot"],
+                    &["usage", "--ws", "his"], &["usage", "--days", "x"], &["usage", "--by", "account"], &["usage", "--json"]] {
             let r = run(bad, &[]);
             assert!(r.is_err(), "{bad:?}: {r:?}");
         }

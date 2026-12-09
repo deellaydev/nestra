@@ -92,9 +92,23 @@ pub fn flag(name: &str, key: &str) -> bool {
 }
 
 pub fn set_flag(name: &str, key: &str, on: bool) {
+    set(name, key, json!(on));
+}
+
+/// Строковое поле вне Ws (как flag): model — модель агента (nest new --model), её же берёт wake.
+pub fn text(name: &str, key: &str) -> String {
+    fs::read_to_string(path(name)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.get(key).and_then(Value::as_str).map(String::from)).unwrap_or_default()
+}
+
+pub fn set_text(name: &str, key: &str, val: &str) {
+    set(name, key, json!(val));
+}
+
+fn set(name: &str, key: &str, x: Value) {
     let p = path(name);
     let Some(mut v) = fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).filter(Value::is_object) else { return };
-    v[key] = json!(on);
+    v[key] = x;
     let tmp = p.with_extension("tmp");
     if fs::write(&tmp, v.to_string()).is_ok() {
         let _ = fs::rename(tmp, p);

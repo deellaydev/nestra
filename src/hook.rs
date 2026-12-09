@@ -263,6 +263,8 @@ pub fn run(kind_arg: &str, account: &str) {
             if kind == crate::agents::Kind::Codex {
                 if let Some(w) = crate::limits::exhausted(&account) {
                     crate::limits::alert(&account, a.ws.as_deref(), &format!("{} {:.0}%", w.name, w.used));
+                } else {
+                    crate::limits::warn(&account, a.ws.as_deref());
                 }
             }
             // агент в фоне (окно закрыто) — сообщить, что готово

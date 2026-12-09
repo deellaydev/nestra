@@ -65,7 +65,13 @@ impl Kind {
     /// одобрение по запросу и проверяющий auto_review вместо человека (= «Approve for me» в /status;
     /// документированный аналог auto mode, codex 0.174). Пропуск разрешений (bypassPermissions,
     /// --dangerously-bypass-…, --yolo, approval never) — никогда.
-    fn flags(&self, auto: bool, dir: &str) -> String {
+    fn flags(&self, auto: bool, dir: &str, model: &str) -> String {
+        // модель (nest new --model): проверена valid_model, кавычки — на всякий случай
+        let m = if model.is_empty() { String::new() } else { format!(" --model {}", sh_quote(model)) };
+        let f = self.flags_mode(auto, dir);
+        if matches!(self, Kind::Cmd(_)) { f } else { f + &m }
+    }
+    fn flags_mode(&self, auto: bool, dir: &str) -> String {
         match self {
             Kind::Claude if auto => " --permission-mode auto".into(),
             Kind::Codex => {
@@ -91,8 +97,8 @@ impl Kind {
     }
     /// Команда для нового разговора в папке dir; prompt — первое сообщение (для своей команды не нужен);
     /// auto — в auto mode (воркер бота).
-    pub fn start(&self, prompt: &str, auto: bool, dir: &str) -> String {
-        let flags = self.flags(auto, dir);
+    pub fn start(&self, prompt: &str, auto: bool, dir: &str, model: &str) -> String {
+        let flags = self.flags(auto, dir, model);
         let with = |bin: &str| {
             if prompt.trim().is_empty() { format!("{bin}{flags}") } else { format!("{bin}{flags} {}", sh_quote(prompt.trim())) }
         };
@@ -104,15 +110,29 @@ impl Kind {
     }
     /// Команда, чтобы продолжить тот же разговор; None — продолжить нельзя (своя команда).
     /// Режим разрешений при --resume не наследуется — у воркера его надо передать снова.
-    pub fn resume(&self, session: &str, auto: bool, dir: &str) -> Option<String> {
+    pub fn resume(&self, session: &str, auto: bool, dir: &str, model: &str) -> Option<String> {
         let safe = !session.is_empty() && session.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
-        let flags = self.flags(auto, dir);
+        let flags = self.flags(auto, dir, model);
         match self {
             Kind::Claude if safe => Some(format!("ccs{flags} --resume {session}")),
             // cxs resume … → codex resume --no-daemon …: флаги — после resume
             Kind::Codex if safe => Some(format!("cxs resume{flags} {session}")),
             _ => None,
         }
+    }
+}
+
+/// Модель агента (nest new --model): Claude — alias (opus, sonnet, haiku, fable) или полный id claude-*,
+/// Codex — gpt-*. kind None — любой из этих (служба iso проверяет до того, как узнает агента).
+pub fn valid_model(m: &str, kind: Option<&Kind>) -> bool {
+    let id = |p: &str| m.strip_prefix(p).is_some_and(|r| !r.is_empty() && m.len() <= 64
+        && r.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.'));
+    let claude = ["opus", "sonnet", "haiku", "fable"].contains(&m) || id("claude-");
+    match kind {
+        Some(Kind::Claude) => claude,
+        Some(Kind::Codex) => id("gpt-"),
+        Some(Kind::Cmd(_)) => false,
+        None => claude || id("gpt-"),
     }
 }
 
@@ -127,16 +147,35 @@ mod tests {
     #[test]
     fn codex_trust_and_auto() {
         let d = "/nonexistent/a.wt/x\"y";
-        let s = Kind::Codex.start("", false, d);
+        let s = Kind::Codex.start("", false, d, "");
         assert_eq!(s, r#"cxs -c 'projects={"/nonexistent/a.wt/x\"y"={trust_level="trusted"}}'"#);
-        let r = Kind::Codex.resume("abc-1", true, "/p").unwrap();
+        let r = Kind::Codex.resume("abc-1", true, "/p", "").unwrap();
         assert_eq!(r, "cxs resume -c 'projects={\"/p\"={trust_level=\"trusted\"}}' --sandbox workspace-write \
                        --ask-for-approval on-request -c approvals_reviewer=auto_review abc-1");
         // Claude: доверие — util::trust, флагов без auto нет
-        assert_eq!(Kind::Claude.start("", false, "/p"), "ccs");
-        assert_eq!(Kind::Claude.resume("a", true, "/p").unwrap(), "ccs --permission-mode auto --resume a");
+        assert_eq!(Kind::Claude.start("", false, "/p", ""), "ccs");
+        assert_eq!(Kind::Claude.resume("a", true, "/p", "").unwrap(), "ccs --permission-mode auto --resume a");
         for f in ["bypass", "dangerously", "yolo", "never", "danger-full-access"] {
             assert!(!r.contains(f));
         }
+    }
+
+    #[test]
+    fn model_flags() {
+        use super::valid_model;
+        // Claude: --model перед задачей и перед --resume; Codex: после resume, перед id
+        assert_eq!(Kind::Claude.start("hi", true, "/p", "opus"), "ccs --permission-mode auto --model 'opus' 'hi'");
+        assert_eq!(Kind::Claude.resume("a", false, "/p", "claude-sonnet-5-5").unwrap(), "ccs --model 'claude-sonnet-5-5' --resume a");
+        assert!(Kind::Codex.resume("b", false, "/p", "gpt-6.2-sol").unwrap().ends_with(" --model 'gpt-6.2-sol' b"));
+        assert_eq!(Kind::Cmd("htop".into()).start("", false, "/p", "opus"), "htop");
+        for ok in ["opus", "sonnet", "haiku", "fable", "claude-opus-5-5", "claude-haiku-4-5-20251001"] {
+            assert!(valid_model(ok, Some(&Kind::Claude)) && valid_model(ok, None), "{ok}");
+        }
+        assert!(valid_model("gpt-6.2-sol", Some(&Kind::Codex)) && valid_model("gpt-5", None));
+        for bad in ["", "gpt", "claude-", "Opus", "opus;id", "claude-x y", "claude-$(id)", "o3", "../x", "claude-a'b"] {
+            assert!(!valid_model(bad, None), "{bad}");
+        }
+        assert!(!valid_model("opus", Some(&Kind::Codex)) && !valid_model("gpt-5", Some(&Kind::Claude)));
+        assert!(!valid_model(&format!("claude-{}", "a".repeat(60)), None));
     }
 }
