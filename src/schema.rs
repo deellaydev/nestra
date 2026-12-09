@@ -1,6 +1,6 @@
 // Версия данных nest (<data>/version) и миграции N → N+1 (docs/nest-app-design.md «Данные и миграции»).
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const SCHEMA: u32 = 1;
@@ -45,8 +45,9 @@ pub fn ensure_with(data: &Path, migs: &[Migration], target: u32) -> Result<(), S
         Some(v) if v == target => return Ok(()),
         Some(v) if v > target => return Err(too_new(v, target)),
         Some(v) => v,
-        // первый запуск (в папке ничего, кроме нашей блокировки) — мигрировать нечего
-        None if fs::read_dir(data).map_err(|e| e.to_string())?.flatten().all(|e| e.file_name() == "version.lock") => target,
+        // первый запуск (в папке ничего, кроме блокировки и брошенного tmp версии) — мигрировать нечего
+        None if fs::read_dir(data).map_err(|e| e.to_string())?.flatten()
+            .all(|e| e.file_name() == "version.lock" || e.file_name().to_string_lossy().starts_with(".version.tmp-")) => target,
         None => 0,
     };
     for v in start..target {
@@ -55,15 +56,13 @@ pub fn ensure_with(data: &Path, migs: &[Migration], target: u32) -> Result<(), S
         (m.run)(data).map_err(|e| format!("миграция данных {v}→{}: {e}", v + 1))?;
     }
     // атомарно и только после всех шагов: сбой посередине — повтор с той же версии
-    let tmp = data.join("version.tmp");
-    fs::write(&tmp, format!("{target}\n")).and_then(|_| fs::rename(&tmp, data.join("version")))
-        .map_err(|e| { let _ = fs::remove_file(&tmp); format!("{}/version: {e}", data.display()) })
+    crate::boards::write_atomic(&data.join("version"), format!("{target}\n").as_bytes())
 }
 
 fn read(data: &Path) -> Result<Option<u32>, String> {
     let p = data.join("version");
     match fs::read_to_string(&p) {
-        Ok(s) => s.trim().parse().map(Some).map_err(|_| format!("{}: не число — испорчен файл версии данных", p.display())),
+        Ok(s) => s.trim().parse().map(Some).map_err(|_| format!("{}: не число — испорчен файл версии данных; если nest не обновлялся — удали его", p.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("{}: {e}", p.display())),
     }
@@ -73,48 +72,52 @@ fn too_new(v: u32, schema: u32) -> String {
     format!("данные nest версии {v}, а эта программа знает только до {schema} — обнови nest (ничего не записано)")
 }
 
-/// <data>/version.lock: один мигрирующий nest; занято — ждём до 30 с, старше 10 мин — брошен. Снимается в Drop.
-struct Lock(PathBuf);
+/// <data>/version.lock под flock: один мигрирующий nest, занято — ждём до 30 с. Файл не удаляем; замок снимает
+/// закрытие файла (Drop) или смерть процесса — брошенных замков не бывает.
+struct Lock { _f: fs::File }
 
 impl Lock {
     fn take(data: &Path) -> Result<Lock, String> {
         let p = data.join("version.lock");
+        let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         let until = Instant::now() + Duration::from_secs(30);
         loop {
-            match fs::OpenOptions::new().write(true).create_new(true).open(&p) {
-                Ok(_) => return Ok(Lock(p)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let old = fs::metadata(&p).and_then(|m| m.modified()).ok()
-                        .and_then(|t| t.elapsed().ok()).is_some_and(|a| a > Duration::from_secs(600));
-                    if old { let _ = fs::remove_file(&p); continue; }
-                    if Instant::now() > until {
-                        return Err(format!("{} занят больше 30 с — другой nest обновляет данные; если его нет, удали файл", p.display()));
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                Err(e) => return Err(format!("{}: {e}", p.display())),
+            match f.try_lock() {
+                Ok(()) => return Ok(Lock { _f: f }),
+                Err(fs::TryLockError::WouldBlock) if Instant::now() < until => std::thread::sleep(Duration::from_millis(100)),
+                Err(fs::TryLockError::WouldBlock) => return Err(format!("{} занят больше 30 с — другой nest обновляет данные", p.display())),
+                Err(fs::TryLockError::Error(e)) => return Err(format!("{}: {e}", p.display())),
             }
         }
     }
 }
 
-impl Drop for Lock {
-    fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
-}
-
-/// Секреты в backup не копируем: accounts, glab, *credential*, *token*; и ничего вне папки данных.
+/// Секреты в backup не копируем: accounts, glab, secrets, keys, mobile; *credential*, *token*, *secret*, *.pem, id_*;
+/// и ничего вне папки данных.
 fn secret(p: &Path) -> bool {
     p.components().any(|c| match c {
         Component::Normal(n) => {
             let n = n.to_string_lossy().to_lowercase();
-            n == "accounts" || n == "glab" || n.contains("credential") || n.contains("token")
+            ["accounts", "glab", "secrets", "keys", "mobile"].contains(&n.as_str())
+                || ["credential", "token", "secret"].iter().any(|w| n.contains(w)) || n.ends_with(".pem") || n.starts_with("id_")
         }
         _ => true, // /, .., . — не путь внутри данных
     })
 }
 
+/// Путь из `touches`, который нельзя копировать: секрет, пустой, `.` или сам backup.
+fn bad_touch(t: &str) -> bool {
+    let p = Path::new(t);
+    secret(p) || p.components().next().is_none_or(|c| c.as_os_str() == "backup")
+}
+
+fn mkdir(p: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(p)
+}
+
 fn backup(data: &Path, m: &Migration) -> Result<(), String> {
-    if let Some(t) = m.touches.iter().find(|t| secret(Path::new(t))) {
+    if let Some(t) = m.touches.iter().find(|t| bad_touch(t)) {
         return Err(format!("миграция данных {}→{}: «{t}» нельзя копировать в backup (секреты)", m.from, m.from + 1));
     }
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -129,13 +132,13 @@ fn backup(data: &Path, m: &Migration) -> Result<(), String> {
 fn copy(src: &Path, dst: &Path) -> std::io::Result<()> {
     let Ok(md) = fs::symlink_metadata(src) else { return Ok(()) }; // нет пути — нечего копировать
     if md.is_dir() {
-        fs::create_dir_all(dst)?;
+        mkdir(dst)?;
         for e in fs::read_dir(src)? {
             let n = e?.file_name();
             if !secret(Path::new(&n)) { copy(&src.join(&n), &dst.join(&n))?; }
         }
     } else if md.is_file() {
-        if let Some(d) = dst.parent() { fs::create_dir_all(d)?; }
+        if let Some(d) = dst.parent() { mkdir(d)?; }
         fs::copy(src, dst)?;
     }
     Ok(())
@@ -145,6 +148,7 @@ fn copy(src: &Path, dst: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn tmp(name: &str) -> PathBuf {
@@ -168,10 +172,11 @@ mod tests {
         let d = tmp("fresh");
         ensure(&d).unwrap();
         assert_eq!(version(&d), format!("{SCHEMA}\n"));
-        assert!(!d.join("backup").exists() && !d.join("version.lock").exists());
+        assert!(!d.join("backup").exists());
         // пустая существующая папка — так же
         let e = tmp("fresh-empty");
         fs::create_dir_all(&e).unwrap();
+        fs::write(e.join("version.lock"), "").unwrap(); // от прошлого запуска: не данные
         static N: AtomicUsize = AtomicUsize::new(0);
         let migs = [Migration { from: 0, touches: &[], run: |_| { N.fetch_add(1, Ordering::SeqCst); Ok(()) } }];
         ensure_with(&e, &migs, 1).unwrap();
@@ -215,7 +220,8 @@ mod tests {
         // испорченный version — тоже отказ, а не миграция с нуля
         fs::write(d.join("version"), "мусор").unwrap();
         assert!(matches!(check(&d), Check::TooNew(_)));
-        assert!(ensure(&d).is_err());
+        let e = ensure(&d).unwrap_err();
+        assert!(e.contains("удали"), "{e}");
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -233,7 +239,7 @@ mod tests {
         let e = ensure_with(&d, &migs, 2).unwrap_err();
         assert!(e.contains("нет места"), "{e}");
         assert_eq!(version(&d), "", "version не записан");
-        assert!(!d.join("version.lock").exists() && !d.join("version.tmp").exists());
+        assert!(fs::read_dir(&d).unwrap().flatten().all(|e| e.file_name() != "version" && !e.file_name().to_string_lossy().contains("tmp")));
         // с версии 1: сбой — остаётся 1, повтор после починки — с той же версии
         fs::write(d.join("version"), "1\n").unwrap();
         assert!(ensure_with(&d, &migs, 2).is_err());
@@ -248,26 +254,31 @@ mod tests {
     #[test]
     fn backup_never_holds_secrets() {
         for m in MIGRATIONS {
-            for t in m.touches { assert!(!secret(Path::new(t)), "миграция {}: {t} нельзя копировать в backup", m.from); }
+            for t in m.touches { assert!(!bad_touch(t), "миграция {}: {t} нельзя копировать в backup", m.from); }
         }
         for t in ["accounts", "accounts/a/x.json", "profiles/p/glab", "profiles/p/glab/config.yml", "x/.credentials.json",
-                  "profiles/p/TOKEN", "a/oauth_token.json", "/etc/passwd", "../x"] {
-            assert!(secret(Path::new(t)), "{t}");
+                  "profiles/p/TOKEN", "a/oauth_token.json", "profiles/p/secrets", "profiles/p/secrets/x", "sync/keys/id_ed25519",
+                  "sync/id_rsa", "mobile", "mobile/devices.json", "mobile/vapid.pem", "x/client-Secret.json", "a.PEM",
+                  "/etc/passwd", "../x", "", ".", "./", "backup", "backup/0-1/x"] {
+            assert!(bad_touch(t), "{t:?}");
         }
-        assert!(!secret(Path::new("profiles/p.json")));
+        for t in ["profiles", "profiles/p.json", "workspaces", "inbox/1.json"] { assert!(!bad_touch(t), "{t}"); }
         // миграция с запрещённым путём — отказ, ничего не скопировано и не выполнено
         let d = tmp("secret");
         fs::create_dir_all(d.join("accounts/a")).unwrap();
         fs::write(d.join("accounts/a/.credentials.json"), "s").unwrap();
         static RAN: AtomicUsize = AtomicUsize::new(0);
-        let bad = [Migration { from: 0, touches: &["accounts"], run: |_| { RAN.fetch_add(1, Ordering::SeqCst); Ok(()) } }];
-        assert!(ensure_with(&d, &bad, 1).is_err());
+        for t in [&["accounts"][..], &["backup"], &[""], &["workspaces", "sync/keys"]] {
+            let bad = [Migration { from: 0, touches: t, run: |_| { RAN.fetch_add(1, Ordering::SeqCst); Ok(()) } }];
+            assert!(ensure_with(&d, &bad, 1).is_err(), "{t:?}");
+        }
         assert_eq!((RAN.load(Ordering::SeqCst), d.join("backup").exists(), version(&d)), (0, false, String::new()));
-        // разрешённая папка: секреты внутри и ссылки наружу не копируются
-        fs::create_dir_all(d.join("profiles/p/glab")).unwrap();
-        fs::write(d.join("profiles/p.json"), "{}").unwrap();
-        fs::write(d.join("profiles/p/glab/config.yml"), "s").unwrap();
-        fs::write(d.join("profiles/p/api-token"), "s").unwrap();
+        // разрешённая папка profiles: секреты внутри и ссылки наружу не копируются
+        for f in ["profiles/p.json", "profiles/p/glab/config.yml", "profiles/p/api-token", "profiles/p/secrets/mcp-x",
+                  "profiles/p/keys/k", "profiles/p/id_ed25519", "profiles/p/x.pem", "profiles/p/rules.md"] {
+            fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+            fs::write(d.join(f), "s").unwrap();
+        }
         std::os::unix::fs::symlink(d.join("accounts"), d.join("profiles/p/acc")).unwrap();
         let ok = [Migration { from: 0, touches: &["profiles", "nothing-here"], run: |_| Ok(()) }];
         ensure_with(&d, &ok, 1).unwrap();
@@ -275,7 +286,11 @@ mod tests {
         assert_eq!(b.len(), 1);
         assert!(b[0].file_name().unwrap().to_str().unwrap().starts_with("0-"));
         let got: Vec<String> = snap(&b[0]).keys().map(|p| p.strip_prefix(&b[0]).unwrap().display().to_string()).collect();
-        assert_eq!(got, ["profiles", "profiles/p", "profiles/p.json"]);
+        assert_eq!(got, ["profiles", "profiles/p", "profiles/p/rules.md", "profiles/p.json"]);
+        use std::os::unix::fs::PermissionsExt;
+        for p in [d.join("backup"), b[0].clone(), b[0].join("profiles/p")] {
+            assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o700, "{}", p.display());
+        }
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -293,21 +308,22 @@ mod tests {
         let ts: Vec<_> = (0..2).map(|_| { let d = d.clone(); std::thread::spawn(move || ensure_with(&d, &MIGS, 1)) }).collect();
         for t in ts { t.join().unwrap().unwrap(); }
         assert_eq!((N.load(Ordering::SeqCst), version(&d)), (1, "1\n".into()));
-        assert!(!d.join("version.lock").exists());
         let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
-    fn stale_lock_removed() {
-        let d = tmp("stale");
+    fn held_lock_waits() {
+        let d = tmp("held");
         fs::create_dir_all(&d).unwrap();
         fs::write(d.join("a"), "x").unwrap();
-        let f = fs::File::create(d.join("version.lock")).unwrap();
-        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(11 * 60)).unwrap();
-        drop(f);
-        ensure_with(&d, &[Migration { from: 0, touches: &[], run: |_| Ok(()) }], 1).unwrap();
+        let held = fs::OpenOptions::new().create(true).truncate(false).write(true).open(d.join("version.lock")).unwrap();
+        held.lock().unwrap();
+        let t = { let d = d.clone(); std::thread::spawn(move || ensure_with(&d, &[Migration { from: 0, touches: &[], run: |_| Ok(()) }], 1)) };
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert_eq!(version(&d), "", "ждёт, пока занято");
+        drop(held); // как смерть процесса: ядро снимает flock
+        t.join().unwrap().unwrap();
         assert_eq!(version(&d), "1\n");
-        assert!(!d.join("version.lock").exists());
         let _ = fs::remove_dir_all(&d);
     }
 }
