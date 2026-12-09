@@ -10,7 +10,7 @@ serde_json = "1"
 
 [features]
 # DelyOS (по умолчанию; install.sh собирает так): изоляция ag-*, Docker профилей, телефон, другие машины, sync,
-# atlas, буфер ag-*. Без неё (--no-default-features) — сборка «для людей»: iso заменяет iso_plain.rs.
+# atlas, буфер ag-*. Без неё (--no-default-features) — сборка «для людей»: iso заменяется на iso_plain.rs.
 default = ["delyos"]
 delyos = []
 # Только для тестов песочницы от пользователя агента (ag-*): без клиентского режима службы — nest работает от этого

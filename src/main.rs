@@ -41,7 +41,7 @@ fn main() {
     let code = match a.as_slice() {
         // сборка без DelyOS (--no-default-features): команды DelyOS — коротким отказом
         #[cfg(not(feature = "delyos"))]
-        [cmd @ ("daemon" | "host" | "hosts" | "atlas" | "docker" | "migrate" | "mobile" | "api" | "paste-image" | "sync"), ..] => {
+        [cmd @ ("daemon" | "host" | "hosts" | "atlas" | "docker" | "migrate" | "mobile" | "api" | "sync"), ..] => {
             eprintln!("nest: {cmd} есть только в сборке DelyOS");
             1
         }
@@ -106,6 +106,9 @@ fn main() {
         // Ctrl+V в панели агента (привязка tmux.conf): картинка из буфера владельца — путём к файлу, иначе обычный Ctrl+V
         #[cfg(feature = "delyos")]
         ["paste-image", pane, session, client] => clip::paste_image(pane, session, client),
+        // без DelyOS картинок агентам нет — Ctrl+V в панель как есть (запасной путь clip::paste_image)
+        #[cfg(not(feature = "delyos"))]
+        ["paste-image", pane, _session, _client] => { let _ = tmux::run(&["send-keys", "-t", pane, "C-v"]); 0 }
         #[cfg(feature = "delyos")]
         ["sync", rest @ ..] => sync::cli(rest),
         ["setup"] => setup(false),
