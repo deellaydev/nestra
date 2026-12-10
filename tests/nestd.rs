@@ -7,18 +7,29 @@ use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_nestra");
 
-fn root(name: &str) -> PathBuf {
+/// Папка теста; убирается в конце (объявлять до служб: Drop идёт в обратном порядке — сначала службы).
+struct Root(PathBuf);
+impl std::ops::Deref for Root {
+    type Target = Path;
+    fn deref(&self) -> &Path { &self.0 }
+}
+impl Drop for Root {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+}
+
+fn root(name: &str) -> Root {
     let t = std::env::temp_dir().join(format!("nestd-test-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&t);
     for d in ["run", "home", "data", "state", "conf"] {
         std::fs::create_dir_all(t.join(d)).unwrap();
     }
-    t
+    Root(t)
 }
 
 fn cmd(root: &Path, args: &[&str]) -> Command {
-    let mut c = Command::new(BIN);
-    c.args(args).env("HOME", root.join("home")).env("XDG_RUNTIME_DIR", root.join("run"))
+    // «-f …» — через setsid: свой процесс без предков-агентов (тест может идти внутри Claude Code)
+    let mut c = if args.first() == Some(&"-f") { let mut c = Command::new("setsid"); c.arg("-f"); c } else { Command::new(BIN) };
+    c.args(args).env_remove("NEST_WS").env_remove("NESTRA_WS").env("TMUX_TMPDIR", root.join("run")).env("HOME", root.join("home")).env("XDG_RUNTIME_DIR", root.join("run"))
         .env("XDG_DATA_HOME", root.join("data")).env("XDG_STATE_HOME", root.join("state"))
         .env("XDG_CONFIG_HOME", root.join("conf")).env("NEST_BIN", BIN).stdin(Stdio::null());
     c
@@ -155,4 +166,54 @@ fn restart_no_double() {
     let n = lines(&f).len();
     kill_pids(&f);
     assert_eq!(n, 1, "после перезапуска службы задача пошла снова");
+}
+
+/// `nest serve watch` в фоне: строки событий — в канал.
+fn watch(root: &Path) -> (Child, std::sync::mpsc::Receiver<Value>) {
+    let mut c = cmd(root, &["serve", "watch"]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let out = c.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for l in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+            if let Ok(v) = serde_json::from_str(&l) { if tx.send(v).is_err() { break; } }
+        }
+    });
+    (c, rx)
+}
+
+#[test]
+fn subscribe_gets_snapshot() {
+    let r = root("watch");
+    let _s = serve(&r, &json!([]));
+    let (mut w, rx) = watch(&r);
+    let v = rx.recv_timeout(Duration::from_secs(3)).expect("снимок сразу после подписки");
+    let _ = w.kill();
+    assert_eq!((v["v"].as_u64(), v["ev"].as_str()), (Some(1), Some("agents")), "{v}");
+    assert!(v["list"].is_array(), "{v}");
+}
+
+#[test]
+fn state_change_pushed() {
+    let r = root("push");
+    let reg = r.join("data").join(nest::util::NAME).join("workspaces");
+    std::fs::create_dir_all(&reg).unwrap();
+    std::fs::write(reg.join("w1.json"), json!({"name": "w1", "dir": "/", "agent": "claude"}).to_string()).unwrap();
+    let _s = serve(&r, &json!([]));
+    let (mut w, rx) = watch(&r);
+    let st = |v: &Value| v["list"].as_array().and_then(|l| l.iter().find(|i| i["name"] == "w1")).map(|i| i["st"].clone());
+    let first = rx.recv_timeout(Duration::from_secs(3)).expect("снимок");
+    assert_eq!(st(&first), Some(json!("sleep")), "{first}");
+    // агент «claude» пространства w1 (своя сессия: над ним нет агентов — хук не примет его за вложенного)
+    // шлёт SessionStart тем же nest hook, что из хуков Claude Code
+    let bin = r.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let claude = bin.join("claude");
+    std::fs::write(&claude, format!("#!/bin/sh\necho '{{\"session_id\":\"s-push\",\"hook_event_name\":\"SessionStart\",\"cwd\":\"/\"}}' | {BIN} hook claude\nsleep 20\n")).unwrap();
+    std::fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    cmd(&r, &["-f", claude.to_str().unwrap()]).env(nest::util::WS_VAR, "w1").status().unwrap();
+    let got = (0..10).find_map(|_| rx.recv_timeout(Duration::from_secs(1)).ok().filter(|v| st(v) == Some(json!("idle"))));
+    let _ = w.kill();
+    let _ = Command::new("pkill").args(["-f", claude.to_str().unwrap()]).status();
+    assert!(got.is_some(), "смена состояния не пришла");
 }

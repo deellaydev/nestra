@@ -116,6 +116,7 @@ fn main() {
         ["serve"] => nestd::serve(),
         ["serve", "status"] => nestd::status_cli(false),
         ["serve", "status", "--json"] => nestd::status_cli(true),
+        ["serve", "watch"] => nestd::watch_cli(),
         // как r на джобе в панели бота (скрытая: тесты и отладка)
         ["serve", "run", bot, n] => match n.parse().map_err(|_| "номер задачи — число".to_string()).and_then(|n| sched::run_now(bot, n)) {
             Ok(()) => 0,
@@ -579,18 +580,7 @@ fn attach(name: &str) -> i32 {
 
 /// Для других машин (remote::poll): пространства nest этой машины — JSON-массивом. Статус — как в панелях.
 fn ls_json() {
-    let agents = state::all();
-    let live: Vec<String> = pty::list().into_iter().map(|s| s.name).collect();
-    let v: Vec<Value> = reg::all().iter().filter(|w| iso::shown(&w.profile_name())).map(|w| {
-        let st = side::status(w, &agents, &live);
-        let a = agents.iter().find(|a| a.ws.as_deref() == Some(w.name.as_str()));
-        let mark = style::Mark { icon: st.icon, label: st.label, color: st.color };
-        json!({"name": w.name, "title": w.title, "profile": w.profile_name(), "account": w.account_name(), "agent": w.agent,
-               "bot": side::is_bot(w), "parent": w.parent, "dir": w.dir, "st": remote::key_of(&mark), "since": st.since,
-               "task": a.map(|a| a.task.as_str()).filter(|t| !t.is_empty()).unwrap_or(&w.task),
-               "msg": a.map(|a| a.msg.as_str()).unwrap_or(""), "model": reg::text(&w.name, "model")})
-    }).collect();
-    println!("{}", Value::Array(v));
+    println!("{}", lsjson::snapshot());
 }
 
 /// « [opus]» — модель пространства, если задана (nest new --model).

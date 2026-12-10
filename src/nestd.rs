@@ -226,10 +226,13 @@ pub fn serve() -> i32 {
         .and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let st = Arc::new(Mutex::new(St { tasks: load_tasks(), last, running: HashMap::new(), started: now() as i64 }));
     let s2 = st.clone();
+    let bus = Bus::default();
+    let b2 = bus.clone();
+    std::thread::spawn(move || bus_loop(b2));
     std::thread::spawn(move || {
         for c in listener.incoming().flatten() {
-            let s = s2.clone();
-            std::thread::spawn(move || conn(&s, c));
+            let (s, b) = (s2.clone(), bus.clone());
+            std::thread::spawn(move || conn(&s, &b, c));
         }
     });
     let mut loaded = Instant::now();
@@ -248,6 +251,47 @@ pub fn serve() -> i32 {
     }
 }
 
+// ---------- шина событий ----------
+
+/// Подписчики: у каждого свой поток записи и короткая очередь — медленный не задерживает остальных.
+type Bus = Arc<Mutex<Vec<std::sync::mpsc::SyncSender<String>>>>;
+
+/// Подписать соединение: сначала строка first, потом всё, что придёт в publish. Не принял строку за 5 с —
+/// отключается (его поток закрывает соединение, publish убирает его из списка).
+fn subscribe(bus: &Bus, c: UnixStream, first: String) {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<String>(8);
+    let _ = tx.try_send(first);
+    lk(bus).push(tx);
+    std::thread::spawn(move || {
+        let _ = c.set_write_timeout(Some(Duration::from_secs(5)));
+        for line in rx {
+            if (&c).write_all(line.as_bytes()).is_err() { break; }
+        }
+        let _ = c.shutdown(std::net::Shutdown::Both);
+    });
+}
+
+fn publish(bus: &Bus, line: &str) {
+    use std::sync::mpsc::TrySendError;
+    // очередь полна — подписчик стоит: эту строку он пропустит, а по таймауту записи отключится
+    lk(bus).retain(|tx| !matches!(tx.try_send(line.to_string()), Err(TrySendError::Disconnected(_))));
+}
+
+fn agents_line() -> String {
+    format!("{}\n", json!({"v": 1, "ev": "agents", "list": crate::lsjson::snapshot()}))
+}
+
+/// Раз в 2 с, только пока есть подписчики: снимок агентов изменился — разослать.
+fn bus_loop(bus: Bus) {
+    let mut last = String::new();
+    loop {
+        std::thread::sleep(Duration::from_secs(2));
+        if lk(&bus).is_empty() { last.clear(); continue; }
+        let l = agents_line();
+        if l != last { publish(&bus, &l); last = l; }
+    }
+}
+
 fn status_json(st: &St) -> Value {
     let (now, tz) = (now() as i64, TimeZone::system());
     let tasks: Vec<Value> = st.tasks.iter().map(|t| json!({
@@ -257,7 +301,7 @@ fn status_json(st: &St) -> Value {
     json!({"v": 1, "ok": true, "pid": std::process::id(), "started": st.started, "tasks": tasks})
 }
 
-fn conn(st: &Mutex<St>, c: UnixStream) {
+fn conn(st: &Mutex<St>, bus: &Bus, c: UnixStream) {
     let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = c.set_write_timeout(Some(Duration::from_secs(5)));
     let mut line = String::new();
@@ -269,6 +313,8 @@ fn conn(st: &Mutex<St>, c: UnixStream) {
     } else {
         match req["cmd"].as_str() {
             Some("status") => status_json(&lk(st)),
+            // ответа нет: первая строка — сам снимок, дальше — изменения
+            Some("subscribe") => return subscribe(bus, c, agents_line()),
             Some("run") => {
                 let id = format!("bot:{}:{}", req["bot"].as_str().unwrap_or(""), req["n"].as_u64().unwrap_or(0));
                 match launch(&mut lk(st), &id) { Ok(()) => json!({"v": 1, "ok": true}), Err(e) => err(e) }
@@ -312,6 +358,20 @@ pub fn ensure() {
 /// Просьба службе запустить задачу бота сейчас.
 pub fn run_now(bot: &str, n: u32) -> Result<(), String> {
     request(json!({"v": 1, "cmd": "run", "bot": bot, "n": n})).map(|_| ())
+}
+
+/// `nest serve watch`: печатать события (отладка, тесты).
+pub fn watch_cli() -> i32 {
+    let c = match UnixStream::connect(sock_path()) {
+        Ok(c) => c,
+        Err(_) => { eprintln!("{NAME} serve не запущена"); return 1; }
+    };
+    if (&c).write_all(format!("{}\n", json!({"v": 1, "cmd": "subscribe"})).as_bytes()).is_err() { return 1; }
+    let mut out = std::io::stdout();
+    for l in BufReader::new(&c).lines().map_while(Result::ok) {
+        if writeln!(out, "{l}").and_then(|_| out.flush()).is_err() { return 0; }
+    }
+    0
 }
 
 /// `nest serve status [--json]`
@@ -370,6 +430,33 @@ mod tests {
         assert_eq!(due(&ts, &mut HashMap::new(), &none(), now - 300, now, &tz()), ["t"]);
         let mut last = HashMap::from([("t".to_string(), now - 100)]);
         assert!(due(&ts, &mut last, &none(), now - 9999, now, &tz()).is_empty());
+    }
+
+    #[test]
+    fn slow_subscriber_dropped() {
+        use std::io::Read;
+        let bus = Bus::default();
+        // медленный: буфер сокета уже полон — запись встанет
+        let (slow, mut slow_peer) = UnixStream::pair().unwrap();
+        slow.set_nonblocking(true).unwrap();
+        while (&slow).write(&[b'.'; 4096]).is_ok() {}
+        slow.set_nonblocking(false).unwrap();
+        subscribe(&bus, slow, "first\n".into());
+        let (fast, fast_peer) = UnixStream::pair().unwrap();
+        subscribe(&bus, fast, "first\n".into());
+        publish(&bus, "ev1\n");
+        fast_peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut r = BufReader::new(&fast_peer);
+        let line = |r: &mut BufReader<&UnixStream>| { let mut l = String::new(); r.read_line(&mut l).unwrap(); l };
+        assert_eq!((line(&mut r), line(&mut r)), ("first\n".to_string(), "ev1\n".to_string()), "быстрому мешает медленный");
+        std::thread::sleep(Duration::from_secs(6));
+        publish(&bus, "ev2\n");
+        assert_eq!(line(&mut r), "ev2\n");
+        assert_eq!(lk(&bus).len(), 1, "медленный не отключён");
+        // у медленного после накопленного — конец потока
+        slow_peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut all = vec![];
+        assert!(slow_peer.read_to_end(&mut all).is_ok(), "соединение медленного не закрыто");
     }
 
     #[test]
