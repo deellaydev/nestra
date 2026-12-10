@@ -94,8 +94,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn sh(script: &str) -> CommandBuilder {
-        let mut c = CommandBuilder::new("sh");
+        // полный путь и своя папка: PATH и HOME процесса теста меняют тесты с песочницей
+        let mut c = CommandBuilder::new("/bin/sh");
         c.args(["-c", script]);
+        c.cwd("/");
         c
     }
 

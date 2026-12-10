@@ -1,6 +1,7 @@
 // Окно Nestra (Tauri 2): слева дерево агентов, справа терминал выбранного, внизу лимит, контекст и цена.
 // Логика — библиотека nest (сборка для людей, имя nestra); здесь только команды окна и события.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod act;
 mod data;
 mod term;
 
@@ -56,6 +57,51 @@ fn term_close(terms: State<term::Terms>) {
     terms.close();
 }
 
+// действия: тяжёлые (git, tmux, ожидание агента) — async, чтобы не держать главный поток окна
+
+#[tauri::command]
+async fn new_worker(name: String, dir: String, task: String, agent: String) -> R<String> {
+    act::new_worker(&name, &dir, &task, &agent)
+}
+
+/// Системный выбор папки нового воркера.
+#[tauri::command]
+async fn pick_dir(app: tauri::AppHandle) -> Option<String> {
+    use tauri_plugin_dialog::DialogExt;
+    app.dialog().file().blocking_pick_folder().and_then(|p| p.into_path().ok()).map(|p| p.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+async fn send(ws: String, text: String) -> R<()> {
+    act::send(&ws, &text)
+}
+
+#[tauri::command]
+async fn wake(ws: String) -> R<()> {
+    nest::ws::wake(&ws)
+}
+
+#[tauri::command]
+async fn sleep(ws: String) {
+    nest::ws::sleep(&ws);
+}
+
+/// Как `nestra kill`: агент закрыт, из списка убран; папка и worktree остаются.
+#[tauri::command]
+async fn kill(ws: String) {
+    nest::ws::forget(&ws);
+}
+
+#[tauri::command]
+async fn dialog(ws: String) -> R<serde_json::Value> {
+    act::dialog(&ws)
+}
+
+#[tauri::command]
+async fn answer(ws: String, fp: String, n: u32) -> R<()> {
+    act::answer(&ws, &fp, n)
+}
+
 /// Тема при запуске (снимки окна в tests/nestra-app.sh); иначе — выбор владельца в localStorage.
 #[tauri::command]
 fn theme_override() -> Option<String> {
@@ -95,7 +141,8 @@ fn main() {
             }));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![agents, needs, needs_done, footer, theme_override, term_open, term_input, term_resize, term_close])
+        .invoke_handler(tauri::generate_handler![agents, needs, needs_done, footer, theme_override, term_open, term_input, term_resize, term_close,
+            new_worker, pick_dir, send, wake, sleep, kill, dialog, answer])
         .run(tauri::generate_context!())
         .expect("окно Nestra не запустилось");
 }

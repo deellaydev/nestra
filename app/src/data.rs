@@ -131,19 +131,27 @@ pub mod tests {
 
     static ENV: Mutex<()> = Mutex::new(());
 
-    /// Своя пустая песочница (HOME, XDG_*) на время теста; тесты с окружением идут по одному.
-    pub fn sandbox() -> (MutexGuard<'static, ()>, std::path::PathBuf) {
+    /// Своя пустая песочница (HOME, XDG_*, сокет tmux) на время теста в /var/tmp; тесты с окружением идут по одному.
+    pub struct Sandbox { _g: MutexGuard<'static, ()>, pub dir: std::path::PathBuf }
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("tmux").args(["-L", &std::env::var("NEST_TMUX").unwrap_or_default(), "kill-server"])
+                .stderr(std::process::Stdio::null()).status();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+    pub fn sandbox() -> Sandbox {
         let g = ENV.lock().unwrap_or_else(|e| e.into_inner());
-        let t = std::env::temp_dir().join(format!("nestra-app-test-{}-{:?}", std::process::id(), Instant::now()));
-        std::fs::create_dir_all(&t).unwrap();
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let t = std::path::PathBuf::from(format!("/var/tmp/nestra-app-test-{}-{n}", std::process::id()));
         for (k, d) in [("HOME", ""), ("XDG_CONFIG_HOME", ".config"), ("XDG_DATA_HOME", ".local/share"),
                        ("XDG_STATE_HOME", ".local/state"), ("XDG_CACHE_HOME", ".cache"), ("XDG_RUNTIME_DIR", "run")] {
             let p = t.join(d);
             std::fs::create_dir_all(&p).unwrap();
             std::env::set_var(k, &p);
         }
-        std::env::set_var("NEST_TMUX", format!("nestra-app-test-{}", std::process::id())); // свой сервер tmux, не владельца
-        (g, t)
+        std::env::set_var("NEST_TMUX", format!("nestra-app-test-{}-{}", std::process::id(), n % 1_000_000)); // не сервер владельца
+        Sandbox { _g: g, dir: t }
     }
 
     #[test]
@@ -174,7 +182,7 @@ pub mod tests {
 
     #[test]
     fn feed_falls_back() {
-        let (_g, _t) = sandbox();
+        let _s = sandbox();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || feed(Duration::from_millis(30), Duration::from_millis(150),
                                         &mut |v, s| tx.send((v, s)).is_ok()));
@@ -194,5 +202,11 @@ pub mod tests {
         drop(l);
         let _ = std::fs::remove_file(nestd::sock_path());
         assert_eq!(next(), (json!([]), Src::Poll));
+        // остановить опрос до уборки песочницы: снимок меняется → emit → получателя нет → feed выходит
+        drop(rx);
+        let d = nest::util::data_dir().join("workspaces");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("stop.json"), r#"{"name":"stop","dir":"/tmp","agent":"claude"}"#).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
     }
 }

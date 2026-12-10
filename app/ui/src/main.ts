@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { render, type Group, type Need, type Agent } from "./tree";
 import * as term from "./term";
+import { initActions } from "./dialogs";
 
 const $ = (id: string) => document.getElementById(id)!;
 export const state = { groups: [] as Group[], needs: [] as Need[], sel: null as string | null };
@@ -103,6 +104,7 @@ $("tree").addEventListener("click", async (e) => {
 document.querySelectorAll<HTMLButtonElement>(".theme button").forEach((b) => (b.onclick = () => setTheme(b.dataset.theme!)));
 
 async function start() {
+  initActions();
   const forced: string | null = await invoke("theme_override");
   setTheme(forced || localStorage.getItem("theme") || "dark");
   state.groups = await invoke("agents");
