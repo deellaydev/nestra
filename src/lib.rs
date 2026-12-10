@@ -36,6 +36,7 @@ pub mod mobile;
 pub mod nav;
 pub mod gitinfo;
 pub mod history;
+pub mod holdproto;
 pub mod hook;
 pub mod procinfo;
 pub mod profile;
