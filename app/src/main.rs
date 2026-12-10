@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod act;
 mod data;
+mod review;
 mod term;
 
 use std::path::PathBuf;
@@ -102,6 +103,27 @@ async fn answer(ws: String, fp: String, n: u32) -> R<()> {
     act::answer(&ws, &fp, n)
 }
 
+#[tauri::command]
+async fn diff(ws: String) -> R<serde_json::Value> {
+    review::diff(&ws)
+}
+
+/// Замечания к строкам — одним сообщением агенту (как `s` в ревью TUI).
+#[tauri::command]
+async fn review_send(ws: String, notes: Vec<review::NoteIn>) -> R<()> {
+    act::send(&ws, &review::review_message(&ws, &notes)?)
+}
+
+#[tauri::command]
+fn notes_get(ws: String) -> R<String> {
+    review::notes_get(&ws)
+}
+
+#[tauri::command]
+fn notes_set(ws: String, text: String) -> R<()> {
+    review::notes_set(&ws, &text)
+}
+
 /// Тема при запуске (снимки окна в tests/nestra-app.sh); иначе — выбор владельца в localStorage.
 #[tauri::command]
 fn theme_override() -> Option<String> {
@@ -142,7 +164,8 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![agents, needs, needs_done, footer, theme_override, term_open, term_input, term_resize, term_close,
-            new_worker, pick_dir, send, wake, sleep, kill, dialog, answer])
+            new_worker, pick_dir, send, wake, sleep, kill, dialog, answer,
+            diff, review_send, notes_get, notes_set])
         .run(tauri::generate_context!())
         .expect("окно Nestra не запустилось");
 }

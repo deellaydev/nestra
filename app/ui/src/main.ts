@@ -5,6 +5,8 @@ import { listen } from "@tauri-apps/api/event";
 import { render, type Group, type Need, type Agent } from "./tree";
 import * as term from "./term";
 import { initActions } from "./dialogs";
+import * as diff from "./diff";
+import * as notes from "./notes";
 
 const $ = (id: string) => document.getElementById(id)!;
 export const state = { groups: [] as Group[], needs: [] as Need[], sel: null as string | null };
@@ -105,6 +107,10 @@ document.querySelectorAll<HTMLButtonElement>(".theme button").forEach((b) => (b.
 
 async function start() {
   initActions();
+  onTab.push((t, ws) => {
+    if (t === "diff") diff.show($("pane-diff"), ws);
+    if (t === "notes") notes.show($("pane-notes"), ws);
+  });
   const forced: string | null = await invoke("theme_override");
   setTheme(forced || localStorage.getItem("theme") || "dark");
   state.groups = await invoke("agents");

@@ -1,0 +1,21 @@
+/* изменения и заметки */
+.diff-bar { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--border); position: sticky; top: 0; background: var(--panel); backdrop-filter: var(--blur); z-index: 1; }
+.diff-bar button[disabled] { opacity: .4; cursor: default; }
+.diff-file h4 { margin: 0; padding: 6px 10px; font: 600 12px/1.4 system-ui, sans-serif; color: var(--accent); border-bottom: 1px solid var(--border); }
+.dl { display: grid; grid-template-columns: 44px 1fr; font: 12px/1.5 "DejaVu Sans Mono", "Noto Sans Mono", monospace; }
+.dl code { white-space: pre-wrap; word-break: break-all; padding-right: 8px; }
+.dl .num { color: var(--muted); text-align: right; padding-right: 8px; user-select: none; }
+.dl.can { cursor: pointer; }
+.dl.can:hover { background: var(--hover); }
+.dl-add { background: rgba(123,201,143,0.10); }
+.dl-add code { color: var(--green); }
+.dl-del { background: rgba(240,106,106,0.10); }
+.dl-del code { color: var(--red); }
+.dl-hunk code { color: var(--magenta); }
+.note, .note-edit { margin: 2px 10px 4px 52px; padding: 4px 8px; border-left: 2px solid var(--yellow); background: rgba(229,192,123,0.08); }
+.note .x { color: var(--muted); }
+.note-edit input { width: 100%; }
+.notes { display: flex; flex-direction: column; height: 100%; }
+.notes textarea { flex: 1; margin: 10px; resize: none; font: 13px/1.5 system-ui, sans-serif; }
+.notes .diff-bar { border: 0; border-top: 1px solid var(--border); position: static; }
+.saved { color: var(--muted); font-size: 12px; }
