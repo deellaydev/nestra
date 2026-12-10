@@ -116,6 +116,11 @@ fn main() {
         ["serve"] => nestd::serve(),
         ["serve", "status"] => nestd::status_cli(false),
         ["serve", "status", "--json"] => nestd::status_cli(true),
+        // как r на джобе в панели бота (скрытая: тесты и отладка)
+        ["serve", "run", bot, n] => match n.parse().map_err(|_| "номер задачи — число".to_string()).and_then(|n| sched::run_now(bot, n)) {
+            Ok(()) => 0,
+            Err(e) => { eprintln!("{}: {e}", util::NAME); 1 }
+        },
         ["board", rest @ ..] | ["boards", rest @ ..] => boards::cli(rest),
         #[cfg(feature = "delyos")]
         ["mobile", rest @ ..] => mobile::cli(rest),
@@ -225,7 +230,11 @@ fn main() {
         ["bot", "jobs", bot] => {
             let j = bots::jobs(bot);
             if j.is_empty() { println!("у «{bot}» нет задач по расписанию"); }
-            for (n, spec, task) in j { println!("{n}. {spec} — {task}"); }
+            let next = sched::next_runs(bot, &j.iter().map(|x| x.0).collect::<Vec<_>>());
+            for (n, spec, task) in j {
+                let nx = next.get(&n).map(|t| format!(" · следующий {}", util::stamp(*t))).unwrap_or_default();
+                println!("{n}. {spec} — {task}{nx}");
+            }
             0
         }
         ["bot", "last", bot, n] => match n.parse::<u32>() {

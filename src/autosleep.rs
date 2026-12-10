@@ -119,7 +119,16 @@ pub fn config_cli(args: &[&str]) -> i32 {
             println!("pty = {v} (для новых и разбуженных воркеров; боты — в tmux)");
             0
         }
-        _ => { eprintln!("nest config [sleep-after <30m|1h|0>] · [mobile-login|mobile-host <значение|auto>] · [compact-bot|compact-worker <200k|off>] · [memory-tidy <4000|off>] · [ci-feedback on|off] · [pty holder|tmux]"); 2 }
+        // кто запускает задачи по расписанию (sched.rs): таймеры systemd или служба nest serve (nestd.rs)
+        ["scheduler"] => { println!("scheduler = {}", crate::sched::mode_name(crate::sched::mode())); 0 }
+        ["scheduler", v @ ("systemd" | "nestd")] => {
+            if let Err(e) = set("scheduler", v) { eprintln!("{}: {e}", crate::util::NAME); return 1; }
+            let to = if *v == "nestd" { crate::sched::Mode::Nestd } else { crate::sched::Mode::Systemd };
+            for l in crate::sched::switch(to) { println!("{l}"); }
+            println!("scheduler = {v}");
+            0
+        }
+        _ => { eprintln!("nest config [sleep-after <30m|1h|0>] · [mobile-login|mobile-host <значение|auto>] · [compact-bot|compact-worker <200k|off>] · [memory-tidy <4000|off>] · [ci-feedback on|off] · [pty holder|tmux] · [scheduler systemd|nestd]"); 2 }
     }
 }
 

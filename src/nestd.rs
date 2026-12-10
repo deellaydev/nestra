@@ -20,7 +20,7 @@ pub struct Task {
     pub id: String,
     pub when: When,
     pub argv: Vec<String>,
-    /// МБ: MemoryHigh, MemoryMax
+    /// МБ: MemoryHigh, MemoryMax (0 — без MemoryMax)
     pub mem: (u32, u32),
     pub limit: Duration,
 }
@@ -73,7 +73,27 @@ fn load_tasks() -> Vec<Task> {
     if let Ok(t) = std::env::var("NEST_SERVE_TEST_TASKS") {
         return test_tasks(&t);
     }
-    vec![]
+    if crate::sched::mode() != crate::sched::Mode::Nestd { return vec![]; }
+    let exe = crate::util::nest_bin();
+    let min = |m: u64| Duration::from_secs(m * 60);
+    let mut v = vec![];
+    // задачи ботов — как службы таймеров (sched::install): nest run, 2G/2400M, 30 мин
+    for w in crate::reg::all().into_iter().filter(|w| w.bot) {
+        for (n, spec, _) in crate::bots::jobs(&w.name) {
+            let Ok(s) = cal::parse(&spec) else { continue };
+            v.push(Task { id: format!("bot:{}:{n}", w.name), when: When::Cal(s), argv: vec![exe.clone(), "run".into(), w.name.clone(), n.to_string()],
+                          mem: (2048, 2400), limit: min(30) });
+        }
+    }
+    // служебные — как юниты files/systemd-user DelyOS (nest-{autosleep,ci,gc,memtidy}); 0 — без MemoryMax
+    let svc = |id: &str, when: When, args: &[&str], mem: (u32, u32), limit: Duration| Task {
+        id: format!("svc:{id}"), when, argv: std::iter::once(exe.clone()).chain(args.iter().map(|a| a.to_string())).collect(), mem, limit };
+    v.push(svc("autosleep", When::Every(min(5)), &["autosleep"], (100, 0), min(30)));
+    if crate::ci::enabled() { v.push(svc("ci", When::Every(min(5)), &["ci"], (200, 0), min(10))); }
+    v.push(svc("gc", When::Every(min(60)), &["gc"], (200, 0), min(30)));
+    // tidy --all идёт по всем ботам по очереди — предел как у nest-memtidy.service (3 ч)
+    v.push(svc("tidy", When::Cal(cal::parse("*-*-* 04:30").expect("04:30")), &["bot", "tidy", "--all"], (2048, 2400), min(180)));
+    v
 }
 
 fn test_tasks(text: &str) -> Vec<Task> {
@@ -117,7 +137,7 @@ fn save_last(last: &HashMap<String, i64>) {
     if std::fs::write(&tmp, json!(last).to_string()).is_ok() { let _ = std::fs::rename(&tmp, &p); }
 }
 
-fn under_systemd() -> bool {
+pub(crate) fn under_systemd() -> bool {
     std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|r| PathBuf::from(r).join("systemd/private").exists())
 }
 
@@ -130,8 +150,9 @@ fn launch(st: &mut St, id: &str) -> Result<(), String> {
     save_last(&st.last);
     let mut c = if under_systemd() {
         let mut c = Command::new("systemd-run");
-        c.args(["--user", "--scope", "--quiet", "--collect", "-p", &format!("MemoryHigh={}M", t.mem.0),
-                "-p", &format!("MemoryMax={}M", t.mem.1), "--"]).args(&t.argv);
+        c.args(["--user", "--scope", "--quiet", "--collect", "-p", &format!("MemoryHigh={}M", t.mem.0)]);
+        if t.mem.1 > 0 { c.args(["-p", &format!("MemoryMax={}M", t.mem.1)]); }
+        c.arg("--").args(&t.argv);
         c
     } else {
         let mut c = Command::new(&t.argv[0]);

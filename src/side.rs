@@ -30,7 +30,6 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Сколько колонок должно остаться чату: с правой панелью и с обеими (левая уходит первой).
@@ -448,14 +447,9 @@ fn show_job(bot: &str, n: u32) {
     });
 }
 
-/// r на джобе: запустить сейчас — той же службой systemd, что и по таймеру (с её лимитом памяти);
-/// службы нет — `nest run` отдельным процессом. Итог появится в панели (jobs/<n>.last).
+/// r на джобе: запустить сейчас так же, как по расписанию (sched::run_now). Итог появится в панели (jobs/<n>.last).
 fn start_job(bot: &str, n: u32) {
-    if crate::sched::run_now(bot, n) { return; }
-    let exe = crate::util::nest_bin();
-    let _ = Command::new("setsid").args([exe.as_str(), "run", bot, &n.to_string()])
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-        .spawn();
+    let _ = crate::sched::run_now(bot, n);
 }
 
 struct App {

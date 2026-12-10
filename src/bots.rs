@@ -327,6 +327,8 @@ pub fn every(bot: &str, when: &str, task: &str) -> Result<String, String> {
 /// Таймеры по jobs/<n>.txt (джобы пришли с другой машины — nest sync): нет таймера или другое время —
 /// поставить; таймер есть, а задачи нет — убрать. Возвращает, что сделано.
 pub fn sync_timers(bot: &str) -> Vec<String> {
+    // nestd: таймеров нет — задачи из файлов служба перечитывает сама
+    if crate::sched::mode() == crate::sched::Mode::Nestd { return vec![]; }
     let mut out = vec![];
     let have = jobs(bot);
     for (n, spec, _) in &have {

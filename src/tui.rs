@@ -429,6 +429,8 @@ impl App {
 }
 
 pub fn run() -> std::io::Result<()> {
+    // расписание без таймеров — служба nest serve должна работать (под systemd её держит юнит)
+    if crate::sched::mode() == crate::sched::Mode::Nestd { crate::nestd::ensure(); }
     let mut app = App { rows: vec![], sel: 0, screen: String::new(), mode: Mode::List, status: String::new(), c: Colors::load(),
                         filter: String::new(), profiles: vec![], view: None, stat: None, nav: Nav::default(),
                         keep: std::cell::Cell::new(0) };
