@@ -11,6 +11,7 @@ pub mod atlas;
 pub mod autosleep;
 pub mod boards;
 pub mod bots;
+pub mod cal;
 pub mod chain;
 pub mod ci;
 pub mod dialog;
