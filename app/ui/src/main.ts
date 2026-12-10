@@ -26,6 +26,7 @@ export function agent(name: string | null): Agent | undefined {
 function setTheme(t: string) {
   document.body.className = t;
   localStorage.setItem("theme", t);
+  term.theme(t);
   document.querySelectorAll<HTMLButtonElement>(".theme button").forEach((b) => b.classList.toggle("on", b.dataset.theme === t));
 }
 
@@ -72,6 +73,7 @@ function openTerm() {
 
 function showTab(t: string) {
   tab = t;
+  document.body.dataset.tab = t;
   document.querySelectorAll<HTMLElement>(".tabs [data-tab]").forEach((b) => b.classList.toggle("on", b.dataset.tab === t));
   document.querySelectorAll<HTMLElement>(".pane").forEach((p) => p.classList.toggle("on", p.id === `pane-${t}`));
   if (t === "term") openTerm(); else term.close(); // подключён только видимый терминал
@@ -111,12 +113,14 @@ async function start() {
     if (t === "diff") diff.show($("pane-diff"), ws);
     if (t === "notes") notes.show($("pane-notes"), ws);
   });
-  const forced: string | null = await invoke("theme_override");
-  setTheme(forced || localStorage.getItem("theme") || "dark");
+  const opts: { theme: string | null; select: string | null; tab: string | null } = await invoke("start_opts");
+  if (opts.tab && ["term", "diff", "notes"].includes(opts.tab)) tab = opts.tab;
+  setTheme(opts.theme || localStorage.getItem("theme") || "dark");
   state.groups = await invoke("agents");
   await refreshNeeds();
   footer();
   term.init($("term"));
+  if (opts.select && agent(opts.select)) select(opts.select);
   await listen<Group[]>("agents", (e) => {
     const before = agent(state.sel)?.st;
     state.groups = e.payload;

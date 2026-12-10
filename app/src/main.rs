@@ -124,10 +124,13 @@ fn notes_set(ws: String, text: String) -> R<()> {
     review::notes_set(&ws, &text)
 }
 
-/// Тема при запуске (снимки окна в tests/nestra-app.sh); иначе — выбор владельца в localStorage.
+/// Тема, выбранный агент и вкладка при запуске — только для снимков окна (tests/nestra-app.sh); иначе тема — выбор владельца
+/// (localStorage), агент не выбран.
 #[tauri::command]
-fn theme_override() -> Option<String> {
-    std::env::var("NESTRA_APP_THEME").ok().filter(|t| t == "dark" || t == "glass")
+fn start_opts() -> serde_json::Value {
+    let theme = std::env::var("NESTRA_APP_THEME").ok().filter(|t| t == "dark" || t == "glass");
+    let var = |k: &str| std::env::var(k).ok();
+    serde_json::json!({"theme": theme, "select": var("NESTRA_APP_SELECT"), "tab": var("NESTRA_APP_TAB")})
 }
 
 /// Программа nestra: её зовут хуки агентов, служба, `attach` — путь должен пережить окно.
@@ -139,7 +142,33 @@ fn nestra_bin() -> Option<PathBuf> {
     near.into_iter().chain(path).chain([nest::util::home().join(".cargo/bin/nestra")]).find(|p| p.is_file())
 }
 
+/// Аргументы systemd-run: окно заново в своём scope с пределом памяти (`nestra config app-memory <МБ>`); MemoryHigh —
+/// 90 % (дальше ядро ужимает кэши, а не убивает сразу).
+fn scope_args(mb: u64, exe: &str, args: &[String]) -> Vec<String> {
+    let mut a: Vec<String> = ["--user", "--scope", "--quiet", "--collect", "-p"].map(String::from).into();
+    a.extend([format!("MemoryMax={mb}M"), "-p".into(), format!("MemoryHigh={}M", mb * 9 / 10), "--".into(), exe.into()]);
+    a.extend(args.iter().cloned());
+    a
+}
+
+/// Задан предел памяти — перезапустить себя под systemd-run (метка в окружении — без второго перезапуска);
+/// без systemd окно работает без предела.
+fn memory_limit() {
+    use std::os::unix::process::CommandExt;
+    if std::env::var_os("NESTRA_APP_SCOPED").is_some() { return; }
+    let Some(mb) = nest::autosleep::app_memory() else { return };
+    if !nest::nestd::under_systemd() {
+        eprintln!("nestra-app: ограничение памяти недоступно (нет systemd), окно — без предела");
+        return;
+    }
+    let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "nestra-app".into());
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let e = std::process::Command::new("systemd-run").args(scope_args(mb, &exe, &args)).env("NESTRA_APP_SCOPED", "1").exec();
+    eprintln!("nestra-app: ограничение памяти недоступно ({e}), окно — без предела");
+}
+
 fn main() {
+    memory_limit();
     // пустое окно WebKitGTK на NVIDIA/Wayland (docs/nest-app-design.md, «Проверено»)
     if std::env::var_os("__NV_DISABLE_EXPLICIT_SYNC").is_none() { std::env::set_var("__NV_DISABLE_EXPLICIT_SYNC", "1"); }
     match nestra_bin() {
@@ -163,9 +192,19 @@ fn main() {
             }));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![agents, needs, needs_done, footer, theme_override, term_open, term_input, term_resize, term_close,
+        .invoke_handler(tauri::generate_handler![agents, needs, needs_done, footer, start_opts, term_open, term_input, term_resize, term_close,
             new_worker, pick_dir, send, wake, sleep, kill, dialog, answer,
             diff, review_send, notes_get, notes_set])
         .run(tauri::generate_context!())
         .expect("окно Nestra не запустилось");
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn scope_args() {
+        assert_eq!(super::scope_args(600, "/usr/bin/nestra-app", &["x".into()]),
+                   ["--user", "--scope", "--quiet", "--collect", "-p", "MemoryMax=600M", "-p", "MemoryHigh=540M",
+                    "--", "/usr/bin/nestra-app", "x"]);
+    }
 }

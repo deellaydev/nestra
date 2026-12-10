@@ -63,6 +63,22 @@ fn human(s: u64) -> String {
     }
 }
 
+/// Предел памяти окна Nestra (nestra-app): `<МБ>` (не меньше 200) или `off` → None (по умолчанию — выключено).
+pub fn parse_app_memory(v: &str) -> Result<Option<u64>, String> {
+    match v.trim() {
+        "off" => Ok(None),
+        n => match n.parse::<u64>() {
+            Ok(mb) if (200..=1_000_000).contains(&mb) => Ok(Some(mb)),
+            _ => Err("app-memory — мегабайты окна Nestra (не меньше 200, например 600) или off".into()),
+        },
+    }
+}
+
+/// Предел памяти окна из настройки; нет или непонятно — None.
+pub fn app_memory() -> Option<u64> {
+    get("app-memory").and_then(|v| parse_app_memory(&v).ok().flatten())
+}
+
 /// nest config [sleep-after [значение]]
 pub fn config_cli(args: &[&str]) -> i32 {
     match args {
@@ -120,6 +136,17 @@ pub fn config_cli(args: &[&str]) -> i32 {
             println!("pty = {v} (для новых и разбуженных воркеров; боты — в tmux)");
             0
         }
+        // предел памяти окна Nestra (nestra-app перезапускает себя в scope systemd с MemoryMax); по умолчанию выключено
+        #[cfg(not(feature = "delyos"))] // окно — только у сборки для людей; DelyOS выводит прежнее
+        ["app-memory"] => { println!("app-memory = {}", app_memory().map(|m| m.to_string()).unwrap_or_else(|| "off".into())); 0 }
+        #[cfg(not(feature = "delyos"))]
+        ["app-memory", v] => {
+            let mb = match parse_app_memory(v) { Ok(m) => m, Err(e) => { eprintln!("{NAME}: {e}"); return 2; } };
+            let val = mb.map(|m| m.to_string()).unwrap_or_default();
+            if let Err(e) = set("app-memory", &val) { eprintln!("{NAME}: {e}"); return 1; }
+            println!("app-memory = {} (со следующего запуска окна)", if val.is_empty() { "off" } else { &val });
+            0
+        }
         // кто запускает задачи по расписанию (sched.rs): таймеры systemd или служба nest serve (nestd.rs)
         ["scheduler"] => { println!("scheduler = {}", crate::sched::mode_name(crate::sched::mode())); 0 }
         ["scheduler", v @ ("systemd" | "nestd")] => {
@@ -134,7 +161,8 @@ pub fn config_cli(args: &[&str]) -> i32 {
             println!("scheduler = {v}");
             0
         }
-        _ => { eprintln!("{NAME} config [sleep-after <30m|1h|0>] · [mobile-login|mobile-host <значение|auto>] · [compact-bot|compact-worker <200k|off>] · [memory-tidy <4000|off>] · [ci-feedback on|off] · [pty holder|tmux] · [scheduler systemd|nestd]"); 2 }
+        _ => { eprintln!("{NAME} config [sleep-after <30m|1h|0>] · [mobile-login|mobile-host <значение|auto>] · [compact-bot|compact-worker <200k|off>] · [memory-tidy <4000|off>] · [ci-feedback on|off] · [pty holder|tmux] · [scheduler systemd|nestd]{}",
+            if cfg!(feature = "delyos") { "" } else { " · [app-memory <МБ>|off]" }); 2 }
     }
 }
 
@@ -209,5 +237,15 @@ mod tests {
         assert_eq!(super::parse("off"), Some(0));
         assert_eq!(super::parse("x"), None);
         assert_eq!(super::human(1800), "30m");
+    }
+
+    #[test]
+    fn app_memory_value() {
+        assert_eq!(super::parse_app_memory("512"), Ok(Some(512)));
+        assert_eq!(super::parse_app_memory(" 1500 "), Ok(Some(1500)));
+        assert_eq!(super::parse_app_memory("off"), Ok(None));
+        for bad in ["", "мусор", "512M", "-1", "100", "99999999999999999999"] {
+            assert!(super::parse_app_memory(bad).is_err(), "«{bad}» принят");
+        }
     }
 }

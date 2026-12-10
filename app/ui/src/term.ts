@@ -15,9 +15,9 @@ const send = (data: number[]) => openWs && invoke("term_input", { data }).catch(
 export function init(el: HTMLElement) {
   term = new Terminal({
     fontFamily: '"DejaVu Sans Mono", "Noto Sans Mono", "Liberation Mono", monospace',
-    fontSize: 13, scrollback: 5000, cursorBlink: true, allowTransparency: true,
-    theme: { background: "#00000000", foreground: "#d7dae0", cursor: "#5b9cff", selectionBackground: "#5b9cff55" },
+    fontSize: 13, scrollback: 5000, cursorBlink: true,
   });
+  theme(document.body.className);
   fit = new FitAddon();
   term.loadAddon(fit);
   term.open(el);
@@ -26,6 +26,13 @@ export function init(el: HTMLElement) {
   term.onResize(({ cols, rows }) => openWs && invoke("term_resize", { cols, rows }).catch(() => {}));
   new ResizeObserver(() => el.offsetParent && fit.fit()).observe(el);
   listen<{ ws: string }>("term_closed", (e) => { if (e.payload.ws === openWs) openWs = null; });
+}
+
+/** Цвета терминала под тему окна (фон — как у панели терминала в style.css). */
+export function theme(t: string) {
+  if (!term) return;
+  const bg = t === "glass" ? "#17162b" : "#0b0d10";
+  term.options.theme = { background: bg, foreground: "#d7dae0", cursor: "#5b9cff", selectionBackground: "#5b9cff55" };
 }
 
 /** Подключиться к агенту (прошлый терминал бэкенд закроет сам). */

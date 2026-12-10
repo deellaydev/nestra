@@ -69,11 +69,12 @@ main { grid-area: main; display: flex; flex-direction: column; min-width: 0; min
 .pane { display: none; flex: 1; min-height: 0; overflow: auto; }
 .pane.on { display: block; }
 #pane-term { position: relative; overflow: hidden; background: #0b0d10; }
-body.glass #pane-term { background: rgba(0,0,0,0.35); }
+body.glass #pane-term { background: #17162b; } /* = фон xterm (term.ts) */
 #term { position: absolute; inset: 6px 4px 4px 8px; }
 .empty { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); }
 #say { display: flex; gap: 6px; padding: 6px 8px; border-top: 1px solid var(--border); flex: none; }
 #say input { flex: 1; }
+body[data-tab="notes"] #say { display: none; } /* у заметок своя кнопка «→ агенту» */
 input, textarea, select {
   font: inherit; color: var(--fg); background: rgba(0,0,0,0.25); border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px;
 }

@@ -140,7 +140,7 @@ fn save_last(last: &HashMap<String, i64>) {
     if std::fs::write(&tmp, json!(last).to_string()).is_ok() { let _ = std::fs::rename(&tmp, &p); }
 }
 
-pub(crate) fn under_systemd() -> bool {
+pub fn under_systemd() -> bool {
     std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|r| PathBuf::from(r).join("systemd/private").exists())
 }
 

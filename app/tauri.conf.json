@@ -6,11 +6,21 @@
   "identifier": "dev.dely.nestra",
   "build": {
     "frontendDist": "ui/dist",
-    "beforeBuildCommand": "cd ui && npm ci && node build.mjs"
+    "beforeBuildCommand": {
+      "script": "node build.mjs",
+      "cwd": "ui"
+    }
   },
   "app": {
     "windows": [
-      { "label": "main", "title": "Nestra", "width": 1280, "height": 800, "minWidth": 720, "minHeight": 420 }
+      {
+        "label": "main",
+        "title": "Nestra",
+        "width": 1280,
+        "height": 800,
+        "minWidth": 720,
+        "minHeight": 420
+      }
     ],
     "security": {
       "csp": "default-src 'self' ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
@@ -18,9 +28,18 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["deb", "appimage"],
+    "targets": [
+      "deb",
+      "appimage"
+    ],
     "category": "DeveloperTool",
     "shortDescription": "Агенты Claude Code и Codex в одном окне",
-    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.png"]
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png"
+    ],
+    "longDescription": "Окно Nestra: агенты Claude Code и Codex — дерево проектов и воркеров, терминал агента, изменения и заметки. Нужна программа nestra (cargo install --git https://github.com/deellaydev/nestra nestra)."
   }
 }

@@ -11,7 +11,7 @@
 Нужны Rust (cargo), tmux и сам агент — `claude` (Claude Code) и/или `codex`.
 
 ```sh
-cargo install --git https://github.com/deellaydev/nestra
+cargo install --git https://github.com/deellaydev/nestra nestra
 nestra setup   # хуки статуса в ~/.claude/settings.json (и ~/.codex/hooks.json, если Codex есть)
 nestra         # экран агентов
 ```
@@ -43,6 +43,27 @@ tmux-сессия с одной панелью `nestra attach`. Боты — в�
 systemd` — задачи ботов на таймерах systemd, служба выключена.
 `nestra serve status` — задачи, последний и следующий запуск; `nestra serve watch` — события (снимок агентов при каждом
 изменении, JSON-строки).
+
+## Окно (Linux, пробно)
+
+`nestra-app` — окно Nestra (Tauri 2): слева дерево (проекты → воркеры со статусом, боты, «Нужно тебе»), справа
+терминал выбранного агента и вкладки «изменения» (diff воркера, замечания к строкам — одним сообщением агенту) и
+«заметки»; внизу — лимит недели аккаунта, контекст и цена разговора. Действия: новый воркер (в своём git worktree),
+сообщение агенту, разбудить/усыпить/убить, ответ на вопрос агента. Две темы — строгая тёмная и «стекло».
+Окну нужна программа `nestra` (ищет рядом с собой, в PATH и в `~/.cargo/bin`): терминал — это `nestra attach`,
+данные и служба — те же, что у экрана в терминале.
+
+Сборка (пакеты системы: `libwebkit2gtk-4.1-dev libxdo-dev libssl-dev librsvg2-dev build-essential`, и Node.js):
+
+```sh
+cd app/ui && npm ci && cd ..
+ui/node_modules/.bin/tauri build --bundles deb,appimage   # пакеты — target/release/bundle/{deb,appimage}
+# или без пакетов: (cd ui && node build.mjs) && cargo build --release -p nestra-app
+```
+
+`cargo build` и `cargo install` в корне окно не собирают (это отдельный пакет workspace).
+Память: `nestra config app-memory 600` — окно перезапускает себя в scope systemd с `MemoryMax=600M`
+(`MemoryHigh` — 90 %); `off` — без предела (по умолчанию). Без systemd предел недоступен — окно работает без него.
 
 ## Сборка DelyOS
 
