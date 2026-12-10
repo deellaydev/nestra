@@ -1,0 +1,72 @@
+// Окно Nestra (Tauri 2): слева дерево агентов, справа терминал выбранного, внизу лимит, контекст и цена.
+// Логика — библиотека nest (сборка для людей, имя nestra); здесь только команды окна и события.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod data;
+
+use std::path::PathBuf;
+use std::time::Duration;
+use tauri::Emitter;
+
+
+#[tauri::command]
+fn agents() -> Vec<data::Group> {
+    data::agents()
+}
+
+#[tauri::command]
+fn needs() -> Vec<data::Need> {
+    data::needs()
+}
+
+#[tauri::command]
+fn needs_done(id: String) {
+    nest::inbox::remove(&id);
+}
+
+#[tauri::command]
+fn footer(ws: Option<String>) -> data::Footer {
+    data::footer(ws.as_deref())
+}
+
+/// Тема при запуске (снимки окна в tests/nestra-app.sh); иначе — выбор владельца в localStorage.
+#[tauri::command]
+fn theme_override() -> Option<String> {
+    std::env::var("NESTRA_APP_THEME").ok().filter(|t| t == "dark" || t == "glass")
+}
+
+/// Программа nestra: её зовут хуки агентов, служба, `attach` — путь должен пережить окно.
+/// NEST_BIN (тесты) → рядом с окном → PATH → ~/.cargo/bin (cargo install; ярлык рабочего стола PATH оболочки не видит).
+fn nestra_bin() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("NEST_BIN").filter(|p| !p.is_empty()) { return Some(p.into()); }
+    let near = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("nestra")));
+    let path = std::env::var_os("PATH").into_iter().flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).map(|d| d.join("nestra"));
+    near.into_iter().chain(path).chain([nest::util::home().join(".cargo/bin/nestra")]).find(|p| p.is_file())
+}
+
+fn main() {
+    // пустое окно WebKitGTK на NVIDIA/Wayland (docs/nest-app-design.md, «Проверено»)
+    if std::env::var_os("__NV_DISABLE_EXPLICIT_SYNC").is_none() { std::env::set_var("__NV_DISABLE_EXPLICIT_SYNC", "1"); }
+    match nestra_bin() {
+        // библиотека пишет путь к программе в хуки, конфиг tmux, запуски службы (util::nest_bin) — не путь окна
+        Some(p) => std::env::set_var("NEST_BIN", p),
+        None => eprintln!("nestra-app: не найдена программа nestra (cargo install --git https://github.com/deellaydev/nestra nestra)"),
+    }
+    if let Err(e) = nest::schema::ensure(&nest::util::data_dir()) {
+        eprintln!("nestra-app: {e}");
+        std::process::exit(3);
+    }
+    if nest::sched::mode() == nest::sched::Mode::Nestd { nest::nestd::ensure(); }
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let h = app.handle().clone();
+            std::thread::spawn(move || data::feed(Duration::from_secs(2), Duration::from_secs(10), &mut |list, _| {
+                let _ = h.emit("agents", &data::groups(&list));
+                true
+            }));
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![agents, needs, needs_done, footer, theme_override])
+        .run(tauri::generate_context!())
+        .expect("окно Nestra не запустилось");
+}

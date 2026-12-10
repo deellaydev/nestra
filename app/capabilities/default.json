@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Окно Nestra: только свои команды (invoke) и события",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Nestra</title>
+  <link rel="stylesheet" href="main.css">
+  <script type="module" src="main.js"></script>
+</head>
+<body class="dark">
+  <header>
+    <span class="brand">Nestra</span>
+    <span class="grow"></span>
+    <button id="new-worker" class="btn">+ воркер</button>
+    <div class="theme" role="group" aria-label="Тема">
+      <button data-theme="dark">строгая</button><button data-theme="glass">стекло</button>
+    </div>
+  </header>
+  <aside id="tree" aria-label="Агенты"></aside>
+  <main id="main">
+    <div id="ask"></div>
+    <nav class="tabs" role="tablist">
+      <button data-tab="term" class="on">терминал</button><button data-tab="diff">изменения</button><button data-tab="notes">заметки</button>
+      <span class="grow"></span><span id="agent-title"></span><span id="agent-menu"></span>
+    </nav>
+    <section id="pane-term" class="pane on"><div id="term"></div><div id="term-empty" class="empty">Выбери агента слева</div></section>
+    <section id="pane-diff" class="pane"></section>
+    <section id="pane-notes" class="pane"></section>
+    <form id="say"><input id="say-text" placeholder="сообщение агенту — Enter" autocomplete="off"><button class="btn">→ агенту</button></form>
+  </main>
+  <footer id="foot"></footer>
+  <div id="toast" role="status"></div>
+</body>
+</html>

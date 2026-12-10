@@ -1,0 +1,22 @@
+[package]
+name = "nestra-app"
+version = "0.1.0"
+edition = "2021"
+description = "Окно Nestra: агенты, их терминалы, изменения и заметки"
+publish = false
+
+[[bin]]
+name = "nestra-app"
+path = "src/main.rs"
+
+[dependencies]
+nestra = { path = ".." } # библиотека nest (сборка для людей: без delyos — свои папки и имя nestra)
+portable-pty = "0.9.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+# выбор папки нового воркера (системный диалог); тот же автор, что tauri
+tauri-plugin-dialog = "2"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }

@@ -1,0 +1,198 @@
+// Данные окна: дерево агентов, «Нужно тебе», футер. Всё — из библиотеки nest, своей логики здесь нет.
+// Список агентов приходит событиями: подписка на службу (nestd), без неё — опрос (feed).
+use nest::{inbox, limits, lsjson, nestd, reg, state, usage};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
+
+/// Группа дерева: проект (основное дерево репозитория) с его воркерами, или «Боты».
+#[derive(Serialize, Debug, PartialEq)]
+pub struct Group {
+    pub title: String,
+    pub dir: String,
+    pub bot: bool,
+    pub items: Vec<Value>,
+}
+
+/// Проект воркера: «<repo>.wt/<имя>» → «<repo>», иначе сама папка.
+fn project_of(dir: &str) -> String {
+    match dir.find(".wt/") {
+        Some(i) => dir[..i].to_string(),
+        None => dir.trim_end_matches('/').to_string(),
+    }
+}
+
+/// Снимок (`nestra ls --json`) → группы: проекты по алфавиту, «Боты» последней.
+pub fn groups(list: &Value) -> Vec<Group> {
+    let mut out: Vec<Group> = Vec::new();
+    let mut bots = Group { title: "Боты".into(), dir: String::new(), bot: true, items: vec![] };
+    for it in list.as_array().into_iter().flatten() {
+        if it["bot"] == true { bots.items.push(it.clone()); continue; }
+        let dir = project_of(it["dir"].as_str().unwrap_or(""));
+        match out.iter_mut().find(|g| g.dir == dir) {
+            Some(g) => g.items.push(it.clone()),
+            None => {
+                let title = std::path::Path::new(&dir).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.clone());
+                out.push(Group { title, dir, bot: false, items: vec![it.clone()] });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+    if !bots.items.is_empty() { out.push(bots); }
+    out
+}
+
+pub fn agents() -> Vec<Group> {
+    groups(&lsjson::snapshot())
+}
+
+#[derive(Serialize, Debug)]
+pub struct Need {
+    pub id: String,
+    pub from: String,
+    pub task: String,
+    pub text: String,
+    pub ts: u64,
+}
+
+pub fn needs() -> Vec<Need> {
+    inbox::all().into_iter().map(|i| Need { id: i.id, from: i.bot, task: i.task, text: i.text, ts: i.ts }).collect()
+}
+
+/// Низ окна у выбранного агента: лимит недели его аккаунта, контекст и цена разговора (эквивалент API).
+#[derive(Serialize, Debug, Default, PartialEq)]
+pub struct Footer {
+    pub week_pct: Option<f64>,
+    pub week_reset: Option<u64>,
+    pub ctx: Option<(u64, u64)>,
+    pub cost: Option<f64>,
+}
+
+pub fn footer(ws: Option<&str>) -> Footer {
+    let Some(w) = ws.and_then(reg::load) else { return Footer::default() };
+    let account = w.account_name();
+    let week = limits::of(&account).into_iter().find(|s| s.name == "неделя");
+    let session = state::all().into_iter().find(|a| a.ws.as_deref() == Some(w.name.as_str()))
+        .map(|a| a.session).unwrap_or(w.session.clone());
+    Footer {
+        week_pct: week.as_ref().map(|s| s.used),
+        week_reset: week.map(|s| s.resets).filter(|r| *r > 0),
+        ctx: state::context(&session),
+        cost: if w.agent == "codex" { None } else { w.account().and_then(|a| cost(&a.config_dir(), &session)) },
+    }
+}
+
+/// Цена разговора Claude по ценам API: `<аккаунт>/projects/*/<id>.jsonl` (usage.rs считает так же).
+fn cost(config_dir: &std::path::Path, session: &str) -> Option<f64> {
+    if session.is_empty() || session.contains('/') { return None; }
+    let file = std::fs::read_dir(config_dir.join("projects")).ok()?.flatten()
+        .map(|d| d.path().join(format!("{session}.jsonl"))).find(|p| p.is_file())?;
+    let p = usage::parse_claude(&std::fs::read_to_string(file).ok()?, session);
+    let costs: Vec<f64> = p.recs.iter().filter_map(|r| r.cost()).collect();
+    (!costs.is_empty()).then(|| costs.iter().sum())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Src { Sub, Poll }
+
+/// Источник списка агентов: подписка на службу; её нет или связь оборвалась — опрос раз в `poll` (только изменения),
+/// раз в `retry` — снова попытка подписаться. `emit` вернул false — конец.
+pub fn feed(poll: Duration, retry: Duration, emit: &mut dyn FnMut(Value, Src) -> bool) {
+    let mut last: Option<Value> = None;
+    loop {
+        if let Ok(c) = UnixStream::connect(nestd::sock_path()) {
+            if (&c).write_all(format!("{}\n", json!({"v": 1, "cmd": "subscribe"})).as_bytes()).is_ok() {
+                for l in BufReader::new(&c).lines().map_while(Result::ok) {
+                    let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
+                    if v["ev"] != "agents" { continue; }
+                    last = Some(v["list"].clone());
+                    if !emit(v["list"].clone(), Src::Sub) { return; }
+                }
+            }
+        }
+        let until = Instant::now() + retry;
+        while Instant::now() < until {
+            let v = lsjson::snapshot();
+            if last.as_ref() != Some(&v) {
+                last = Some(v.clone());
+                if !emit(v, Src::Poll) { return; }
+            }
+            std::thread::sleep(poll);
+        }
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    static ENV: Mutex<()> = Mutex::new(());
+
+    /// Своя пустая песочница (HOME, XDG_*) на время теста; тесты с окружением идут по одному.
+    pub fn sandbox() -> (MutexGuard<'static, ()>, std::path::PathBuf) {
+        let g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let t = std::env::temp_dir().join(format!("nestra-app-test-{}-{:?}", std::process::id(), Instant::now()));
+        std::fs::create_dir_all(&t).unwrap();
+        for (k, d) in [("HOME", ""), ("XDG_CONFIG_HOME", ".config"), ("XDG_DATA_HOME", ".local/share"),
+                       ("XDG_STATE_HOME", ".local/state"), ("XDG_CACHE_HOME", ".cache"), ("XDG_RUNTIME_DIR", "run")] {
+            let p = t.join(d);
+            std::fs::create_dir_all(&p).unwrap();
+            std::env::set_var(k, &p);
+        }
+        std::env::set_var("NEST_TMUX", format!("nestra-app-test-{}", std::process::id())); // свой сервер tmux, не владельца
+        (g, t)
+    }
+
+    #[test]
+    fn groups_by_project() {
+        let snap = json!([
+            {"name": "a", "dir": "/h/p/delyos.wt/a", "bot": false},
+            {"name": "b", "dir": "/h/p/delyos", "bot": false},
+            {"name": "DelyOS", "dir": "/h/bots/DelyOS", "bot": true},
+        ]);
+        let g = groups(&snap);
+        assert_eq!(g.len(), 2);
+        assert_eq!((g[0].title.as_str(), g[0].dir.as_str(), g[0].items.len()), ("delyos", "/h/p/delyos", 2));
+        assert!(g[1].bot);
+        assert_eq!(g[1].items[0]["name"], "DelyOS");
+    }
+
+    #[test]
+    fn footer_no_data() {
+        let _s = sandbox();
+        assert_eq!(footer(None), Footer::default());
+        assert_eq!(footer(Some("нет-такого")), Footer::default());
+        let d = nest::util::data_dir().join("workspaces");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("w.json"), r#"{"name":"w","dir":"/tmp","agent":"claude","session":"s1"}"#).unwrap();
+        assert!(reg::load("w").is_some());
+        assert_eq!(footer(Some("w")), Footer::default()); // нет лимитов, контекста, журнала — всё None, без ошибки
+    }
+
+    #[test]
+    fn feed_falls_back() {
+        let (_g, _t) = sandbox();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || feed(Duration::from_millis(30), Duration::from_millis(150),
+                                        &mut |v, s| tx.send((v, s)).is_ok()));
+        let next = || rx.recv_timeout(Duration::from_secs(5)).expect("событие");
+        // службы нет — опрос: пустой снимок
+        assert_eq!(next(), (json!([]), Src::Poll));
+        // служба появилась — подписка (в пределах retry)
+        let l = std::os::unix::net::UnixListener::bind(nestd::sock_path()).unwrap();
+        let (c, _) = l.accept().unwrap();
+        let mut req = String::new();
+        BufReader::new(&c).read_line(&mut req).unwrap();
+        assert!(req.contains("\"subscribe\""));
+        (&c).write_all(b"{\"v\":1,\"ev\":\"agents\",\"list\":[{\"name\":\"x\"}]}\n").unwrap();
+        assert_eq!(next(), (json!([{"name": "x"}]), Src::Sub));
+        // служба упала — снова опрос (снимок отличается от последнего события)
+        drop(c);
+        drop(l);
+        let _ = std::fs::remove_file(nestd::sock_path());
+        assert_eq!(next(), (json!([]), Src::Poll));
+    }
+}
