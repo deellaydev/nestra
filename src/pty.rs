@@ -43,6 +43,9 @@ pub fn list() -> Vec<Session> {
 
 /// Запустить агента: держатель (настройка pty holder, не бот) или tmux-сессия.
 pub fn spawn(ws: &str, dir: &str, cmd: &str, env: &[(String, String)], bot: bool) -> Result<(), String> {
+    // переменная пространства другой сборки, унаследованная от запустившего (агент nest вызвал `nestra new`), —
+    // у агента пустая: иначе хук своей сборки его пропустит, а хук другой — запишет в чужое пространство
+    let env = &[env, &[(crate::util::FOREIGN_WS_VAR.to_string(), String::new())]].concat();
     if bot || !holder_on() {
         return tmux::new_session(ws, dir, cmd, env);
     }
