@@ -10,6 +10,7 @@
 //   nest autosleep [--dry-run]   — усыпить простаивающих (autosleep.rs; таймер раз в 5 мин)
 //   nest config sleep-after 30m  — порог автосна (0 — выключен)
 //   nest config pty holder|tmux  — воркеры в своём держателе (holder.rs, pty.rs) или в tmux (по умолчанию)
+//   nest serve [status [--json]] — служба nestd: расписание задач без systemd-таймеров (nestd.rs, cal.rs)
 //   nest ci                      — упавший CI и замечания к MR — воркерам (ci.rs; таймер раз в 5 мин)
 //   nest docker [--profile П]    — Docker профилей: демон, контейнеры, память (docker.rs)
 //   nest board [бот/]имя         — доски профиля и ботов: Excalidraw в окне Chrome (boards.rs)
@@ -45,7 +46,8 @@ fn main() {
     // зациклил бы его перезапуски; paste-image только читает реестр, пишет в дом агента и при любой неудаче шлёт Ctrl+V
     match a.first() {
         // держатель агента данных не пишет и должен стартовать всегда (pty-screen — только читает его сокет)
-        Some(&("daemon" | "paste-image" | "pty-hold" | "pty-screen")) => {}
+        // nest serve (nestd) — служба с Restart=on-failure, как daemon: её задачи — отдельные `nest …` со своей проверкой
+        Some(&("daemon" | "paste-image" | "pty-hold" | "pty-screen" | "serve")) => {}
         Some(&("hook" | "statusline" | "bar" | "dash")) =>
             if let schema::Check::TooNew(_) = schema::check(&util::data_dir()) { std::process::exit(0) },
         _ => if let Err(e) = schema::ensure(&util::data_dir()) { eprintln!("nest: {e}"); std::process::exit(3) },
@@ -110,6 +112,10 @@ fn main() {
         ["config", rest @ ..] => autosleep::config_cli(rest),
         // упавший CI и замечания к MR — воркеру (ci.rs; таймер nest-ci раз в 5 мин)
         ["ci"] => ci::run(),
+        // служба расписания и событий (nestd.rs)
+        ["serve"] => nestd::serve(),
+        ["serve", "status"] => nestd::status_cli(false),
+        ["serve", "status", "--json"] => nestd::status_cli(true),
         ["board", rest @ ..] | ["boards", rest @ ..] => boards::cli(rest),
         #[cfg(feature = "delyos")]
         ["mobile", rest @ ..] => mobile::cli(rest),

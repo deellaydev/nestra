@@ -35,6 +35,7 @@ pub mod migrate;
 #[cfg(feature = "delyos")]
 pub mod mobile;
 pub mod nav;
+pub mod nestd;
 pub mod gitinfo;
 pub mod history;
 pub mod holder;

@@ -398,7 +398,7 @@ pub fn last(bot: &str, n: u32) -> Option<(u64, String, String)> {
     Some((v.get("ts").and_then(Value::as_u64).unwrap_or(0), s("status"), s("answer")))
 }
 
-fn set_last(bot: &str, n: u32, status: &str, answer: &str) {
+pub(crate) fn set_last(bot: &str, n: u32, status: &str, answer: &str) {
     let Some(w) = reg::load(bot) else { return };
     let p = PathBuf::from(&w.dir).join("jobs").join(format!("{n}.last")); // в .gitignore бота
     let old = crate::iso::read_text(&p, 1 << 20).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);

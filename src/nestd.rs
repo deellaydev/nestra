@@ -1,0 +1,361 @@
+// nestd — служба `nest serve`: одна на пользователя (замок + сокет <runtime>/<NAME>d.sock), запускает задачи по
+// расписанию без systemd-таймеров (cal.rs) и отвечает клиентам JSON-строками (каждая с "v":1).
+// Время последних запусков — <state>/nestd-last.json, пишется ДО запуска: упавшая посреди задачи служба после
+// перезапуска её не повторяет.
+use crate::cal;
+use crate::util::{now, NAME};
+use jiff::tz::TimeZone;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug)]
+pub struct Task {
+    pub id: String,
+    pub when: When,
+    pub argv: Vec<String>,
+    /// МБ: MemoryHigh, MemoryMax
+    pub mem: (u32, u32),
+    pub limit: Duration,
+}
+
+#[derive(Clone, Debug)]
+pub enum When {
+    Cal(cal::Spec),
+    Every(Duration),
+}
+
+pub fn sock_path() -> PathBuf {
+    crate::util::runtime_dir().join(format!("{NAME}d.sock"))
+}
+
+fn last_path() -> PathBuf {
+    crate::util::state_dir().join("nestd-last.json")
+}
+
+/// Какие задачи пора запускать. Cal: срок prev(now) позже последнего запуска — один раз, сколько бы сроков ни
+/// пропущено; записи нет — не пора, запись = now (новая задача не догоняет прошлое). Every(p): с последнего запуска
+/// (или со старта службы) прошло ≥ p. Идущая — не пора.
+pub fn due(tasks: &[Task], last: &mut HashMap<String, i64>, running: &HashSet<String>, started: i64, now: i64, tz: &TimeZone) -> Vec<String> {
+    let mut out = vec![];
+    for t in tasks.iter().filter(|t| !running.contains(&t.id)) {
+        let go = match &t.when {
+            When::Cal(spec) => match last.get(&t.id) {
+                None => { last.insert(t.id.clone(), now); false }
+                Some(&l) => jiff::Timestamp::from_second(now).ok()
+                    .and_then(|n| cal::prev(spec, n, tz)).is_some_and(|p| p.as_second() > l),
+            },
+            When::Every(p) => now - last.get(&t.id).copied().unwrap_or(started) >= p.as_secs() as i64,
+        };
+        if go { out.push(t.id.clone()); }
+    }
+    out
+}
+
+/// Когда следующий запуск (unix-время).
+fn next_run(t: &Task, last: &HashMap<String, i64>, started: i64, now: i64, tz: &TimeZone) -> Option<i64> {
+    match &t.when {
+        When::Cal(spec) => cal::next(spec, jiff::Timestamp::from_second(now).ok()?, tz).map(|t| t.as_second()),
+        When::Every(p) => Some((last.get(&t.id).copied().unwrap_or(started) + p.as_secs() as i64).max(now)),
+    }
+}
+
+// ---------- задачи ----------
+
+/// Список задач службы. NEST_SERVE_TEST_TASKS — только для тестов: JSON [{id, every|cal, argv, limit?}].
+fn load_tasks() -> Vec<Task> {
+    if let Ok(t) = std::env::var("NEST_SERVE_TEST_TASKS") {
+        return test_tasks(&t);
+    }
+    vec![]
+}
+
+fn test_tasks(text: &str) -> Vec<Task> {
+    let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+    v.as_array().into_iter().flatten().filter_map(|t| {
+        let when = match (t["every"].as_u64(), t["cal"].as_str()) {
+            (Some(s), _) => When::Every(Duration::from_secs(s)),
+            (_, Some(c)) => When::Cal(cal::parse(c).ok()?),
+            _ => return None,
+        };
+        let argv: Vec<String> = t["argv"].as_array()?.iter().filter_map(|a| a.as_str().map(str::to_string)).collect();
+        let id = t["id"].as_str()?.to_string();
+        let limit = Duration::from_secs(t["limit"].as_u64().unwrap_or(1800));
+        (!argv.is_empty()).then_some(Task { id, when, argv, mem: (200, 200), limit })
+    }).collect()
+}
+
+// ---------- служба ----------
+
+struct Run {
+    child: Child,
+    since: Instant,
+    term: Option<Instant>,
+}
+
+struct St {
+    tasks: Vec<Task>,
+    last: HashMap<String, i64>,
+    running: HashMap<String, Run>,
+    started: i64,
+}
+
+fn lk<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn save_last(last: &HashMap<String, i64>) {
+    let p = last_path();
+    let _ = std::fs::create_dir_all(p.parent().unwrap());
+    let tmp = p.with_extension("tmp");
+    if std::fs::write(&tmp, json!(last).to_string()).is_ok() { let _ = std::fs::rename(&tmp, &p); }
+}
+
+fn under_systemd() -> bool {
+    std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|r| PathBuf::from(r).join("systemd/private").exists())
+}
+
+/// Запустить задачу: под systemd — в своём scope с лимитом памяти (как служба таймера), своей группой процессов
+/// (по пределу времени её убивают целиком).
+fn launch(st: &mut St, id: &str) -> Result<(), String> {
+    let t = st.tasks.iter().find(|t| t.id == id).cloned().ok_or(format!("задачи «{id}» нет"))?;
+    if st.running.contains_key(id) { return Err(format!("«{id}» уже идёт")); }
+    st.last.insert(id.to_string(), now() as i64);
+    save_last(&st.last);
+    let mut c = if under_systemd() {
+        let mut c = Command::new("systemd-run");
+        c.args(["--user", "--scope", "--quiet", "--collect", "-p", &format!("MemoryHigh={}M", t.mem.0),
+                "-p", &format!("MemoryMax={}M", t.mem.1), "--"]).args(&t.argv);
+        c
+    } else {
+        let mut c = Command::new(&t.argv[0]);
+        c.args(&t.argv[1..]);
+        c
+    };
+    let child = c.stdin(Stdio::null()).process_group(0).spawn().map_err(|e| format!("{}: {e}", t.argv[0]))?;
+    st.running.insert(id.to_string(), Run { child, since: Instant::now(), term: None });
+    Ok(())
+}
+
+fn signal_group(pid: u32, sig: &str) {
+    let _ = Command::new("kill").args(["-s", sig, "--", &format!("-{pid}")])
+        .stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+
+/// Раз в секунду: собрать закончившиеся, снять превысившие предел (SIGTERM, через 10 с SIGKILL), запустить, что пора.
+fn tick(st: &mut St, tz: &TimeZone) {
+    let mut done = vec![];
+    for (id, r) in st.running.iter_mut() {
+        if !matches!(r.child.try_wait(), Ok(None)) { done.push(id.clone()); continue; }
+        let limit = st.tasks.iter().find(|t| &t.id == id).map(|t| t.limit).unwrap_or(Duration::from_secs(1800));
+        match r.term {
+            None if r.since.elapsed() >= limit => {
+                signal_group(r.child.id(), "TERM");
+                r.term = Some(Instant::now());
+                if let Some((bot, n)) = id.strip_prefix("bot:").and_then(|x| x.rsplit_once(':')) {
+                    if let Ok(n) = n.parse() {
+                        crate::bots::set_last(bot, n, "fail", &format!("превышено время ({} мин)", limit.as_secs() / 60));
+                    }
+                }
+                eprintln!("{NAME} serve: {id} — превышено время, снимаю");
+            }
+            Some(t) if t.elapsed() >= Duration::from_secs(10) => signal_group(r.child.id(), "KILL"),
+            _ => {}
+        }
+    }
+    for id in done { st.running.remove(&id); }
+    let running: HashSet<String> = st.running.keys().cloned().collect();
+    let before = st.last.clone();
+    let ids = due(&st.tasks, &mut st.last, &running, st.started, now() as i64, tz);
+    if st.last != before { save_last(&st.last); }
+    for id in ids {
+        if let Err(e) = launch(st, &id) { eprintln!("{NAME} serve: {e}"); }
+    }
+}
+
+/// `nest serve`: работать в переднем плане (так её запускает юнит). Вторая копия — «уже работает», код 2.
+pub fn serve() -> i32 {
+    let rt = crate::util::runtime_dir();
+    let _ = std::fs::create_dir_all(&rt);
+    let lock = match std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(rt.join(format!("{NAME}d.lock"))) {
+        Ok(f) => f,
+        Err(e) => { eprintln!("{NAME} serve: {e}"); return 1; }
+    };
+    if lock.try_lock().is_err() {
+        eprintln!("{NAME} serve: служба уже работает");
+        return 2;
+    }
+    let sock = sock_path();
+    let _ = std::fs::remove_file(&sock); // мёртвый сокет: живая служба держала бы замок
+    let listener = match UnixListener::bind(&sock) {
+        Ok(l) => l,
+        Err(e) => { eprintln!("{NAME} serve: {}: {e}", sock.display()); return 1; }
+    };
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600));
+    }
+    let last: HashMap<String, i64> = std::fs::read_to_string(last_path()).ok()
+        .and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let st = Arc::new(Mutex::new(St { tasks: load_tasks(), last, running: HashMap::new(), started: now() as i64 }));
+    let s2 = st.clone();
+    std::thread::spawn(move || {
+        for c in listener.incoming().flatten() {
+            let s = s2.clone();
+            std::thread::spawn(move || conn(&s, c));
+        }
+    });
+    let mut loaded = Instant::now();
+    loop {
+        let tz = TimeZone::system();
+        {
+            let mut g = lk(&st);
+            // задачи ботов меняются файлами — перечитываем раз в 30 с
+            if loaded.elapsed() >= Duration::from_secs(30) {
+                g.tasks = load_tasks();
+                loaded = Instant::now();
+            }
+            tick(&mut g, &tz);
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn status_json(st: &St) -> Value {
+    let (now, tz) = (now() as i64, TimeZone::system());
+    let tasks: Vec<Value> = st.tasks.iter().map(|t| json!({
+        "id": t.id, "last": st.last.get(&t.id), "next": next_run(t, &st.last, st.started, now, &tz),
+        "running": st.running.contains_key(&t.id),
+    })).collect();
+    json!({"v": 1, "ok": true, "pid": std::process::id(), "started": st.started, "tasks": tasks})
+}
+
+fn conn(st: &Mutex<St>, c: UnixStream) {
+    let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = c.set_write_timeout(Some(Duration::from_secs(5)));
+    let mut line = String::new();
+    if BufReader::new(&c).read_line(&mut line).is_err() { return; }
+    let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+    let err = |e: String| json!({"v": 1, "ok": false, "error": e});
+    let resp = if req["v"] != 1 {
+        err("нужен \"v\":1".into())
+    } else {
+        match req["cmd"].as_str() {
+            Some("status") => status_json(&lk(st)),
+            Some("run") => {
+                let id = format!("bot:{}:{}", req["bot"].as_str().unwrap_or(""), req["n"].as_u64().unwrap_or(0));
+                match launch(&mut lk(st), &id) { Ok(()) => json!({"v": 1, "ok": true}), Err(e) => err(e) }
+            }
+            _ => err("не знаю команду".into()),
+        }
+    };
+    let _ = (&c).write_all(format!("{resp}\n").as_bytes());
+}
+
+// ---------- клиент ----------
+
+fn request(req: Value) -> Result<Value, String> {
+    let c = UnixStream::connect(sock_path()).map_err(|_| format!("{NAME} serve не запущена"))?;
+    let _ = c.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = c.set_write_timeout(Some(Duration::from_secs(3)));
+    (&c).write_all(format!("{req}\n").as_bytes()).map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    BufReader::new(&c).read_line(&mut line).map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_str(&line).map_err(|_| format!("{NAME} serve не ответила"))?;
+    if v["ok"] == true { Ok(v) } else { Err(v["error"].as_str().unwrap_or("ошибка").to_string()) }
+}
+
+pub fn alive() -> bool {
+    UnixStream::connect(sock_path()).is_ok()
+}
+
+/// Не жива — запустить `nest serve` в фоне (своя сессия, под systemd — свой scope), не ждать.
+pub fn ensure() {
+    if alive() { return; }
+    let rt = crate::util::runtime_dir();
+    let _ = std::fs::create_dir_all(&rt);
+    let log = std::fs::File::create(rt.join(format!("{NAME}d.log"))).map(Stdio::from).unwrap_or(Stdio::null());
+    let mut c = Command::new("setsid");
+    c.arg("-f");
+    if under_systemd() { c.args(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--"]); }
+    let _ = c.arg(crate::util::nest_bin()).arg("serve").current_dir("/")
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(log).status();
+}
+
+/// Просьба службе запустить задачу бота сейчас.
+pub fn run_now(bot: &str, n: u32) -> Result<(), String> {
+    request(json!({"v": 1, "cmd": "run", "bot": bot, "n": n})).map(|_| ())
+}
+
+/// `nest serve status [--json]`
+pub fn status_cli(as_json: bool) -> i32 {
+    let v = match request(json!({"v": 1, "cmd": "status"})) {
+        Ok(v) => v,
+        Err(e) => { eprintln!("{e}"); return 1; }
+    };
+    if as_json { println!("{v}"); return 0; }
+    println!("{NAME} serve работает, pid {}", v["pid"]);
+    let when = |x: &Value| x.as_u64().map(crate::util::stamp).unwrap_or_else(|| "—".into());
+    for t in v["tasks"].as_array().into_iter().flatten() {
+        let run = if t["running"] == true { "  идёт" } else { "" };
+        println!("  {:<24} последний {:<12} следующий {}{run}", t["id"].as_str().unwrap_or(""), when(&t["last"]), when(&t["next"]));
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jiff::civil::date;
+
+    fn tz() -> TimeZone { TimeZone::get("Europe/Berlin").unwrap() }
+    fn at(h: i8, m: i8) -> i64 {
+        tz().to_ambiguous_timestamp(date(2027, 3, 5).at(h, m, 0, 0)).compatible().unwrap().as_second()
+    }
+    fn task(when: When) -> Task {
+        Task { id: "t".into(), when, argv: vec!["true".into()], mem: (100, 100), limit: Duration::from_secs(1800) }
+    }
+    fn none() -> HashSet<String> { HashSet::new() }
+
+    #[test]
+    fn catch_up_once() {
+        let ts = [task(When::Cal(cal::parse("*-*-* 04:30").unwrap()))];
+        let now = at(10, 0);
+        let mut last = HashMap::from([("t".to_string(), now - 3 * 86400)]);
+        assert_eq!(due(&ts, &mut last, &none(), now - 60, now, &tz()), ["t"]);
+        last.insert("t".into(), now);
+        assert!(due(&ts, &mut last, &none(), now - 60, now + 60, &tz()).is_empty());
+    }
+
+    #[test]
+    fn new_job_not_retro() {
+        let ts = [task(When::Cal(cal::parse("*-*-* 04:30").unwrap()))];
+        let mut last = HashMap::new();
+        assert!(due(&ts, &mut last, &none(), at(4, 0), at(5, 0), &tz()).is_empty());
+        assert_eq!(last.get("t"), Some(&at(5, 0)));
+    }
+
+    #[test]
+    fn every_interval() {
+        let ts = [task(When::Every(Duration::from_secs(300)))];
+        let now = at(10, 0);
+        assert!(due(&ts, &mut HashMap::new(), &none(), now - 240, now, &tz()).is_empty());
+        assert_eq!(due(&ts, &mut HashMap::new(), &none(), now - 300, now, &tz()), ["t"]);
+        let mut last = HashMap::from([("t".to_string(), now - 100)]);
+        assert!(due(&ts, &mut last, &none(), now - 9999, now, &tz()).is_empty());
+    }
+
+    #[test]
+    fn running_skipped() {
+        let ts = [task(When::Every(Duration::from_secs(300)))];
+        let now = at(10, 0);
+        let running = HashSet::from(["t".to_string()]);
+        assert!(due(&ts, &mut HashMap::new(), &running, now - 999, now, &tz()).is_empty());
+    }
+}
