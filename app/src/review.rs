@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 fn dir_of(ws: &str) -> Result<String, String> {
-    nest::reg::load(ws).map(|w| w.dir).ok_or(format!("нет агента «{ws}»"))
+    nest::reg::load(crate::act::name(ws)?).map(|w| w.dir).ok_or(format!("нет агента «{ws}»"))
 }
 
 fn kind(k: K) -> &'static str {

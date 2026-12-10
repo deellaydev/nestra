@@ -21,17 +21,60 @@ pub fn new_worker(name: &str, dir: &str, task: &str, agent: &str) -> Result<Stri
     let git = std::process::Command::new("git").arg("-C").arg(&d).args(["rev-parse", "--git-dir"])
         .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
     if !git.is_ok_and(|s| s.success()) { return Err(format!("{}: не git-репозиторий — выбери папку с репозиторием", d.display())); }
-    ws::create(name, &d.to_string_lossy(), true, task, &kind, &profile::current(), "", "", "")?;
+    let dir = d.to_string_lossy();
+    let mut args = vec!["new", name, &dir, "--wt", "--agent", agent];
+    if !task.trim().is_empty() { args.extend(["--", task]); }
+    match outside(&args) {
+        Some(r) => r?,
+        None => { ws::create(name, &dir, true, task, &kind, &profile::current(), "", "", "")?; }
+    }
     Ok(name.to_string())
 }
 
 /// Напечатать агенту и нажать Enter (как `nestra send`, но и при открытом терминале окна: пишет владелец, из окна).
-pub fn send(name: &str, text: &str) -> Result<(), String> {
+pub fn send(ws: &str, text: &str) -> Result<(), String> {
+    let name = name(ws)?;
     if text.trim().is_empty() { return Err("пустое сообщение".into()); }
     if reg::load(name).is_none() { return Err(format!("нет агента «{name}»")); }
     if !pty::alive(name) { return Err("агент спит: разбуди".into()); }
     reg::asked(name);
     pty::send(name, text);
+    Ok(())
+}
+
+/// Имя агента из окна (webview) — проверить до любого пути и команды: «../x» дошло бы до путей реестра и сокетов.
+pub fn name(ws: &str) -> Result<&str, String> {
+    if ws::valid_name(ws) { Ok(ws) } else { Err("плохое имя агента".into()) }
+}
+
+/// Окно в scope с пределом памяти (`nestra config app-memory`): то, что запускает агентов и сервер tmux, — командой
+/// nestra в своём scope, иначе агенты (и все будущие сессии tmux) жили бы под пределом окна. None — окно без предела.
+fn outside(args: &[&str]) -> Option<Result<(), String>> {
+    std::env::var_os("NESTRA_APP_SCOPED")?;
+    let bin = nest::util::nest_bin();
+    let mut a = vec!["--user", "--scope", "--quiet", "--collect", "--", bin.as_str()];
+    a.extend_from_slice(args);
+    // метку предела окна агентам не передаём: окно, запущенное из их терминала, ставит свой предел
+    Some(match std::process::Command::new("systemd-run").args(&a).env_remove("NESTRA_APP_SCOPED").output() {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().trim_start_matches("nestra: ").to_string()),
+        Err(e) => Err(format!("systemd-run: {e}")),
+    })
+}
+
+pub fn wake(ws: &str) -> Result<(), String> {
+    let ws = name(ws)?;
+    outside(&["wake", ws]).unwrap_or_else(|| nest::ws::wake(ws))
+}
+
+pub fn sleep(ws: &str) -> Result<(), String> {
+    nest::ws::sleep(name(ws)?);
+    Ok(())
+}
+
+/// Как `nestra kill`: агент закрыт, из списка убран; папка и worktree остаются.
+pub fn kill(ws: &str) -> Result<(), String> {
+    nest::ws::forget(name(ws)?);
     Ok(())
 }
 
@@ -42,14 +85,15 @@ fn cli_json(args: &[&str]) -> Result<Value, String> {
 }
 
 /// Вопрос агента сейчас на экране: {dialog: {text, options: [{n, label}], …}, fp, can_answer} или null.
-pub fn dialog(name: &str) -> Result<Value, String> {
-    let v = cli_json(&["dialog", name, "--json"])?;
+pub fn dialog(ws: &str) -> Result<Value, String> {
+    let v = cli_json(&["dialog", name(ws)?, "--json"])?;
     if let Some(e) = v["error"].as_str() { return Err(e.into()); }
     Ok(if v["dialog"].is_null() { Value::Null } else { v })
 }
 
-pub fn answer(name: &str, fp: &str, n: u32) -> Result<(), String> {
-    let v = cli_json(&["answer", name, fp, &n.to_string(), "--from", "Nestra"])?;
+pub fn answer(ws: &str, fp: &str, n: u32) -> Result<(), String> {
+    if fp.is_empty() || !fp.chars().all(|c| c.is_ascii_alphanumeric()) { return Err("плохой отпечаток вопроса".into()); }
+    let v = cli_json(&["answer", name(ws)?, fp, &n.to_string(), "--from", "Nestra"])?;
     if v["ok"] == true { Ok(()) } else { Err(v["error"].as_str().unwrap_or("не получилось").into()) }
 }
 
@@ -109,6 +153,37 @@ mod tests {
         let e = with_path(&[&bin], || new_worker("w2", repo.to_str().unwrap(), "задача", "claude")).unwrap_err();
         assert_eq!(e, "не найден claude: установи Claude Code");
         assert!(reg::load("w2").is_none());
+    }
+
+    #[test]
+    fn bad_names_rejected() {
+        let _s = sandbox();
+        // <data>/workspaces/../../x.json = файл рядом с папкой данных
+        let outside = nest::util::data_dir().join("../x.json");
+        std::fs::create_dir_all(nest::util::data_dir()).unwrap();
+        std::fs::write(&outside, "{}").unwrap();
+        for bad in ["../../x", "a/b", "", "-x x"] {
+            assert!(kill(bad).is_err(), "kill «{bad}» принят");
+            assert!(sleep(bad).is_err() && wake(bad).is_err() && send(bad, "t").is_err(), "«{bad}» принят");
+            assert!(dialog(bad).is_err() && answer(bad, "f", 1).is_err(), "«{bad}» принят");
+        }
+        assert!(outside.exists(), "файл вне реестра удалён");
+    }
+
+    #[test]
+    fn scoped_window_starts_agents_outside() {
+        let s = sandbox();
+        let bin = bin(&s.dir, Some("claude"));
+        let log = s.dir.join("calls.log");
+        let fake = bin.join("systemd-run");
+        std::fs::write(&fake, format!("#!/bin/sh\necho \"$*\" >> {}\n", log.display())).unwrap();
+        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        std::env::set_var("NESTRA_APP_SCOPED", "1");
+        let r = with_path(&[&bin], || wake("w"));
+        std::env::remove_var("NESTRA_APP_SCOPED");
+        r.unwrap();
+        let calls = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(calls.starts_with("--user --scope --quiet --collect -- ") && calls.trim_end().ends_with(" wake w"), "{calls}");
     }
 
     #[test]

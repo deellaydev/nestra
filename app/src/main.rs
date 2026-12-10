@@ -14,13 +14,14 @@ use tauri::{Emitter, State};
 type R<T> = Result<T, String>;
 
 
+// данные — async: снимок зовёт tmux и читает файлы состояния, футер — журнал разговора; не главный поток окна
 #[tauri::command]
-fn agents() -> Vec<data::Group> {
+async fn agents() -> Vec<data::Group> {
     data::agents()
 }
 
 #[tauri::command]
-fn needs() -> Vec<data::Need> {
+async fn needs() -> Vec<data::Need> {
     data::needs()
 }
 
@@ -30,7 +31,7 @@ fn needs_done(id: String) {
 }
 
 #[tauri::command]
-fn footer(ws: Option<String>) -> data::Footer {
+async fn footer(ws: Option<String>) -> data::Footer {
     data::footer(ws.as_deref())
 }
 
@@ -79,18 +80,17 @@ async fn send(ws: String, text: String) -> R<()> {
 
 #[tauri::command]
 async fn wake(ws: String) -> R<()> {
-    nest::ws::wake(&ws)
+    act::wake(&ws)
 }
 
 #[tauri::command]
-async fn sleep(ws: String) {
-    nest::ws::sleep(&ws);
+async fn sleep(ws: String) -> R<()> {
+    act::sleep(&ws)
 }
 
-/// Как `nestra kill`: агент закрыт, из списка убран; папка и worktree остаются.
 #[tauri::command]
-async fn kill(ws: String) {
-    nest::ws::forget(&ws);
+async fn kill(ws: String) -> R<()> {
+    act::kill(&ws)
 }
 
 #[tauri::command]
@@ -124,14 +124,18 @@ fn notes_set(ws: String, text: String) -> R<()> {
     review::notes_set(&ws, &text)
 }
 
+/// Нет программы nestra (поставили только окно): сообщение в окне, а не только в stderr.
 /// Тема, выбранный агент и вкладка при запуске — только для снимков окна (tests/nestra-app.sh); иначе тема — выбор владельца
 /// (localStorage), агент не выбран.
 #[tauri::command]
 fn start_opts() -> serde_json::Value {
     let theme = std::env::var("NESTRA_APP_THEME").ok().filter(|t| t == "dark" || t == "glass");
     let var = |k: &str| std::env::var(k).ok();
-    serde_json::json!({"theme": theme, "select": var("NESTRA_APP_SELECT"), "tab": var("NESTRA_APP_TAB")})
+    let missing = (std::env::var_os("NEST_BIN").as_deref() == Some(std::ffi::OsStr::new("nestra"))).then_some(NO_NESTRA);
+    serde_json::json!({"theme": theme, "select": var("NESTRA_APP_SELECT"), "tab": var("NESTRA_APP_TAB"), "missing": missing})
 }
+
+const NO_NESTRA: &str = "не найдена программа nestra — поставь её: cargo install --git https://github.com/deellaydev/nestra nestra";
 
 /// Программа nestra: её зовут хуки агентов, служба, `attach` — путь должен пережить окно.
 /// NEST_BIN (тесты) → рядом с окном → PATH → ~/.cargo/bin (cargo install; ярлык рабочего стола PATH оболочки не видит).
@@ -168,19 +172,25 @@ fn memory_limit() {
 }
 
 fn main() {
+    // окно — не программа nestra: с командой (serve, attach, pty-hold…) не запускается — иначе ошибочный путь к nestra
+    // (запуск службы, терминал) открывал бы окно за окном
+    if std::env::args().len() > 1 {
+        eprintln!("nestra-app: это окно Nestra, команды — у программы nestra");
+        std::process::exit(2);
+    }
     memory_limit();
     // пустое окно WebKitGTK на NVIDIA/Wayland (docs/nest-app-design.md, «Проверено»)
     if std::env::var_os("__NV_DISABLE_EXPLICIT_SYNC").is_none() { std::env::set_var("__NV_DISABLE_EXPLICIT_SYNC", "1"); }
-    match nestra_bin() {
-        // библиотека пишет путь к программе в хуки, конфиг tmux, запуски службы (util::nest_bin) — не путь окна
-        Some(p) => std::env::set_var("NEST_BIN", p),
-        None => eprintln!("nestra-app: не найдена программа nestra (cargo install --git https://github.com/deellaydev/nestra nestra)"),
-    }
+    // библиотека пишет путь к программе в хуки, конфиг tmux, запуски службы (util::nest_bin) — не путь окна;
+    // не нашлась — голое имя: запуски честно не удаются, а не открывают окно снова
+    let found = nestra_bin();
+    std::env::set_var("NEST_BIN", found.as_deref().unwrap_or(std::path::Path::new("nestra")));
+    if found.is_none() { eprintln!("nestra-app: {NO_NESTRA}"); }
     if let Err(e) = nest::schema::ensure(&nest::util::data_dir()) {
         eprintln!("nestra-app: {e}");
         std::process::exit(3);
     }
-    if nest::sched::mode() == nest::sched::Mode::Nestd { nest::nestd::ensure(); }
+    if found.is_some() && nest::sched::mode() == nest::sched::Mode::Nestd { nest::nestd::ensure(); }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(term::Terms::default())

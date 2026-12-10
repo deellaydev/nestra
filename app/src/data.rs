@@ -71,7 +71,7 @@ pub struct Footer {
 }
 
 pub fn footer(ws: Option<&str>) -> Footer {
-    let Some(w) = ws.and_then(reg::load) else { return Footer::default() };
+    let Some(w) = ws.filter(|w| nest::ws::valid_name(w)).and_then(reg::load) else { return Footer::default() };
     let account = w.account_name();
     let week = limits::of(&account).into_iter().find(|s| s.name == "неделя");
     let session = state::all().into_iter().find(|a| a.ws.as_deref() == Some(w.name.as_str()))
@@ -84,14 +84,25 @@ pub fn footer(ws: Option<&str>) -> Footer {
     }
 }
 
-/// Цена разговора Claude по ценам API: `<аккаунт>/projects/*/<id>.jsonl` (usage.rs считает так же).
+/// Цена разговора Claude по ценам API: `<аккаунт>/projects/*/<id>.jsonl` (usage.rs считает так же). Журнал бывает
+/// в десятки МБ, а футер просят на каждое событие — разбор только если файл изменился (длина, mtime).
 fn cost(config_dir: &std::path::Path, session: &str) -> Option<f64> {
+    type Seen = (std::path::PathBuf, u64, std::time::SystemTime, Option<f64>);
+    static LAST: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
     if session.is_empty() || session.contains('/') { return None; }
     let file = std::fs::read_dir(config_dir.join("projects")).ok()?.flatten()
         .map(|d| d.path().join(format!("{session}.jsonl"))).find(|p| p.is_file())?;
-    let p = usage::parse_claude(&std::fs::read_to_string(file).ok()?, session);
+    let m = std::fs::metadata(&file).ok()?;
+    let (len, mtime) = (m.len(), m.modified().ok()?);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((f, l, t, c)) = last.as_ref() {
+        if *f == file && *l == len && *t == mtime { return *c; }
+    }
+    let p = usage::parse_claude(&std::fs::read_to_string(&file).ok()?, session);
     let costs: Vec<f64> = p.recs.iter().filter_map(|r| r.cost()).collect();
-    (!costs.is_empty()).then(|| costs.iter().sum())
+    let c = (!costs.is_empty()).then(|| costs.iter().sum());
+    *last = Some((file, len, mtime, c));
+    c
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -178,6 +189,24 @@ pub mod tests {
         std::fs::write(d.join("w.json"), r#"{"name":"w","dir":"/tmp","agent":"claude","session":"s1"}"#).unwrap();
         assert!(reg::load("w").is_some());
         assert_eq!(footer(Some("w")), Footer::default()); // нет лимитов, контекста, журнала — всё None, без ошибки
+    }
+
+    #[test]
+    fn cost_follows_transcript() {
+        let s = sandbox();
+        let acc = s.dir.join("acc");
+        let f = acc.join("projects/-k/s1.jsonl");
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        let line = |id: &str, inp: u64, out: u64| format!(
+            "{{\"type\":\"assistant\",\"message\":{{\"id\":\"{id}\",\"model\":\"claude-fable-5-2\",\"usage\":{{\"input_tokens\":{inp},\"output_tokens\":{out}}}}}}}\n");
+        std::fs::write(&f, line("m1", 1_000_000, 0)).unwrap();
+        assert_eq!(cost(&acc, "s1"), Some(8.0));
+        assert_eq!(cost(&acc, "s1"), Some(8.0)); // из кэша
+        let mut t = std::fs::read_to_string(&f).unwrap();
+        t.push_str(&line("m2", 0, 1_000_000));
+        std::fs::write(&f, t).unwrap();
+        assert_eq!(cost(&acc, "s1"), Some(48.0), "дописанный журнал — новая цена");
+        assert_eq!(cost(&acc, "нет"), None);
     }
 
     #[test]

@@ -113,7 +113,12 @@ async function start() {
     if (t === "diff") diff.show($("pane-diff"), ws);
     if (t === "notes") notes.show($("pane-notes"), ws);
   });
-  const opts: { theme: string | null; select: string | null; tab: string | null } = await invoke("start_opts");
+  const opts: { theme: string | null; select: string | null; tab: string | null; missing: string | null } = await invoke("start_opts");
+  if (opts.missing) { // поставили только окно — в шапке, пока не поставят nestra
+    const m = document.querySelector<HTMLElement>("header .grow")!;
+    m.textContent = opts.missing;
+    m.style.cssText = "color:var(--red);text-align:center;font-size:12px";
+  }
   if (opts.tab && ["term", "diff", "notes"].includes(opts.tab)) tab = opts.tab;
   setTheme(opts.theme || localStorage.getItem("theme") || "dark");
   state.groups = await invoke("agents");
