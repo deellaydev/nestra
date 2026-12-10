@@ -43,7 +43,8 @@ fn main() {
     // daemon сам данных не пишет (каждую команду агента он запускает отдельным `nest …` со своей проверкой), а отказ
     // зациклил бы его перезапуски; paste-image только читает реестр, пишет в дом агента и при любой неудаче шлёт Ctrl+V
     match a.first() {
-        Some(&("daemon" | "paste-image")) => {}
+        // держатель агента данных не пишет и должен стартовать всегда (pty-screen — только читает его сокет)
+        Some(&("daemon" | "paste-image" | "pty-hold" | "pty-screen")) => {}
         Some(&("hook" | "statusline" | "bar" | "dash")) =>
             if let schema::Check::TooNew(_) = schema::check(&util::data_dir()) { std::process::exit(0) },
         _ => if let Err(e) = schema::ensure(&util::data_dir()) { eprintln!("nest: {e}"); std::process::exit(3) },
@@ -77,6 +78,9 @@ fn main() {
         ["host", rest @ ..] | ["hosts", rest @ ..] => remote::host_cli(rest),
         // окно агента (и с другой машины: ssh -t … nest attach <имя>): спящее — поднять, потом tmux attach
         ["attach", name] => attach(name),
+        // держатель агента (holder.rs; запускает только holder::spawn) и его экран — скрытые, для отладки и тестов
+        ["pty-hold", ws, dir, cols, rows, "--", cmd] => holder::serve(ws, dir, cols.parse().unwrap_or(200), rows.parse().unwrap_or(50), cmd),
+        ["pty-screen", ws] => match holder::screen(ws) { Some(s) => { print!("{s}"); 0 } None => 1 },
         [cmd @ ("send" | "wait" | "last" | "open" | "kill" | "sleep" | "wake"), name, rest @ ..] if remote::split(name).is_some() => {
             let (n, h) = remote::split(name).unwrap();
             if *cmd == "open" {
