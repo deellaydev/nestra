@@ -2,10 +2,14 @@
 // Логика — библиотека nest (сборка для людей, имя nestra); здесь только команды окна и события.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod data;
+mod term;
 
 use std::path::PathBuf;
 use std::time::Duration;
-use tauri::Emitter;
+use tauri::ipc::{Channel, InvokeResponseBody};
+use tauri::{Emitter, State};
+
+type R<T> = Result<T, String>;
 
 
 #[tauri::command]
@@ -26,6 +30,30 @@ fn needs_done(id: String) {
 #[tauri::command]
 fn footer(ws: Option<String>) -> data::Footer {
     data::footer(ws.as_deref())
+}
+
+/// Подключить терминал агента (прошлый закрывается): байты PTY → `out` как есть; агент закрылся → событие term_closed.
+#[tauri::command]
+fn term_open(app: tauri::AppHandle, terms: State<term::Terms>, ws: String, cols: u16, rows: u16, out: Channel<InvokeResponseBody>) -> R<()> {
+    if !nest::ws::valid_name(&ws) { return Err("плохое имя агента".into()); }
+    let name = ws.clone();
+    terms.open(term::attach_cmd(&ws), cols, rows, move |b| { let _ = out.send(InvokeResponseBody::Raw(b)); },
+               move || { let _ = app.emit("term_closed", serde_json::json!({"ws": name})); })
+}
+
+#[tauri::command]
+fn term_input(terms: State<term::Terms>, data: Vec<u8>) -> R<()> {
+    terms.input(&data)
+}
+
+#[tauri::command]
+fn term_resize(terms: State<term::Terms>, cols: u16, rows: u16) -> R<()> {
+    terms.resize(cols, rows)
+}
+
+#[tauri::command]
+fn term_close(terms: State<term::Terms>) {
+    terms.close();
 }
 
 /// Тема при запуске (снимки окна в tests/nestra-app.sh); иначе — выбор владельца в localStorage.
@@ -58,6 +86,7 @@ fn main() {
     if nest::sched::mode() == nest::sched::Mode::Nestd { nest::nestd::ensure(); }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .manage(term::Terms::default())
         .setup(|app| {
             let h = app.handle().clone();
             std::thread::spawn(move || data::feed(Duration::from_secs(2), Duration::from_secs(10), &mut |list, _| {
@@ -66,7 +95,7 @@ fn main() {
             }));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![agents, needs, needs_done, footer, theme_override])
+        .invoke_handler(tauri::generate_handler![agents, needs, needs_done, footer, theme_override, term_open, term_input, term_resize, term_close])
         .run(tauri::generate_context!())
         .expect("окно Nestra не запустилось");
 }

@@ -3,6 +3,7 @@ import "./style.css";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { render, type Group, type Need, type Agent } from "./tree";
+import * as term from "./term";
 
 const $ = (id: string) => document.getElementById(id)!;
 export const state = { groups: [] as Group[], needs: [] as Need[], sel: null as string | null };
@@ -48,11 +49,38 @@ export function redraw() {
 }
 
 export const onSelect: ((ws: string) => void)[] = [];
+/** Открыта другая вкладка (terminal | diff | notes) или другой агент на ней. */
+export const onTab: ((tab: string, ws: string) => void)[] = [];
+export let tab = "term";
+
+/** Терминал выбранного агента. Спящий не поднимаем сами: подключение разбудило бы его (кнопка «разбудить»). */
+function openTerm() {
+  const a = agent(state.sel);
+  const empty = $("term-empty");
+  if (!a || a.st === "sleep") {
+    term.close();
+    empty.textContent = a ? `«${a.title || a.name}» спит — «разбудить» вверху` : "Выбери агента слева";
+    empty.style.display = "";
+    return;
+  }
+  empty.style.display = "none";
+  if (term.openWs !== a.name) term.open(a.name);
+}
+
+function showTab(t: string) {
+  tab = t;
+  document.querySelectorAll<HTMLElement>(".tabs [data-tab]").forEach((b) => b.classList.toggle("on", b.dataset.tab === t));
+  document.querySelectorAll<HTMLElement>(".pane").forEach((p) => p.classList.toggle("on", p.id === `pane-${t}`));
+  if (t === "term") openTerm(); else term.close(); // подключён только видимый терминал
+  if (state.sel) onTab.forEach((f) => f(t, state.sel!));
+}
+document.querySelectorAll<HTMLButtonElement>(".tabs [data-tab]").forEach((b) => (b.onclick = () => showTab(b.dataset.tab!)));
 
 export function select(ws: string) {
   state.sel = ws;
   redraw();
   footer();
+  showTab(tab);
   onSelect.forEach((f) => f(ws));
 }
 
@@ -80,9 +108,14 @@ async function start() {
   state.groups = await invoke("agents");
   await refreshNeeds();
   footer();
+  term.init($("term"));
   await listen<Group[]>("agents", (e) => {
+    const before = agent(state.sel)?.st;
     state.groups = e.payload;
     redraw();
+    const now = agent(state.sel)?.st;
+    if (tab === "term" && before !== now && (before === "sleep" || now === "sleep")) openTerm(); // проснулся / уснул
+    onSelect.forEach((f) => state.sel && now !== before && f(state.sel));
     if (state.sel) footer();
     refreshNeeds(); // «Нужно тебе» меняется вместе со статусами агентов
   });
