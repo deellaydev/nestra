@@ -122,8 +122,13 @@ pub fn config_cli(args: &[&str]) -> i32 {
         // кто запускает задачи по расписанию (sched.rs): таймеры systemd или служба nest serve (nestd.rs)
         ["scheduler"] => { println!("scheduler = {}", crate::sched::mode_name(crate::sched::mode())); 0 }
         ["scheduler", v @ ("systemd" | "nestd")] => {
-            if let Err(e) = set("scheduler", v) { eprintln!("{}: {e}", crate::util::NAME); return 1; }
             let to = if *v == "nestd" { crate::sched::Mode::Nestd } else { crate::sched::Mode::Systemd };
+            let bad = if to == crate::sched::Mode::Nestd { crate::sched::not_understood() } else { vec![] };
+            if !bad.is_empty() {
+                eprintln!("{}: nestd не понимает расписание — поправь (bot off + bot every) и повтори:\n  {}", crate::util::NAME, bad.join("\n  "));
+                return 1;
+            }
+            if let Err(e) = set("scheduler", v) { eprintln!("{}: {e}", crate::util::NAME); return 1; }
             for l in crate::sched::switch(to) { println!("{l}"); }
             println!("scheduler = {v}");
             0

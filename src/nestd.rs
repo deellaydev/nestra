@@ -23,9 +23,11 @@ pub struct Task {
     /// МБ: MemoryHigh, MemoryMax (0 — без MemoryMax)
     pub mem: (u32, u32),
     pub limit: Duration,
+    /// Nice=10 и IOSchedulingClass=idle — как у служебных юнитов
+    pub idle: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum When {
     Cal(cal::Spec),
     Every(Duration),
@@ -35,7 +37,7 @@ pub fn sock_path() -> PathBuf {
     crate::util::runtime_dir().join(format!("{NAME}d.sock"))
 }
 
-fn last_path() -> PathBuf {
+pub(crate) fn last_path() -> PathBuf {
     crate::util::state_dir().join("nestd-last.json")
 }
 
@@ -82,12 +84,13 @@ fn load_tasks() -> Vec<Task> {
         for (n, spec, _) in crate::bots::jobs(&w.name) {
             let Ok(s) = cal::parse(&spec) else { continue };
             v.push(Task { id: format!("bot:{}:{n}", w.name), when: When::Cal(s), argv: vec![exe.clone(), "run".into(), w.name.clone(), n.to_string()],
-                          mem: (2048, 2400), limit: min(30) });
+                          mem: (2048, 2400), limit: min(30), idle: false });
         }
     }
     // служебные — как юниты files/systemd-user DelyOS (nest-{autosleep,ci,gc,memtidy}); 0 — без MemoryMax
     let svc = |id: &str, when: When, args: &[&str], mem: (u32, u32), limit: Duration| Task {
-        id: format!("svc:{id}"), when, argv: std::iter::once(exe.clone()).chain(args.iter().map(|a| a.to_string())).collect(), mem, limit };
+        id: format!("svc:{id}"), when, argv: std::iter::once(exe.clone()).chain(args.iter().map(|a| a.to_string())).collect(), mem, limit,
+        idle: true };
     v.push(svc("autosleep", When::Every(min(5)), &["autosleep"], (100, 0), min(30)));
     if crate::ci::enabled() { v.push(svc("ci", When::Every(min(5)), &["ci"], (200, 0), min(10))); }
     v.push(svc("gc", When::Every(min(60)), &["gc"], (200, 0), min(30)));
@@ -107,7 +110,7 @@ fn test_tasks(text: &str) -> Vec<Task> {
         let argv: Vec<String> = t["argv"].as_array()?.iter().filter_map(|a| a.as_str().map(str::to_string)).collect();
         let id = t["id"].as_str()?.to_string();
         let limit = Duration::from_secs(t["limit"].as_u64().unwrap_or(1800));
-        (!argv.is_empty()).then_some(Task { id, when, argv, mem: (200, 200), limit })
+        (!argv.is_empty()).then_some(Task { id, when, argv, mem: (200, 200), limit, idle: false })
     }).collect()
 }
 
@@ -150,9 +153,7 @@ fn launch(st: &mut St, id: &str) -> Result<(), String> {
     save_last(&st.last);
     let mut c = if under_systemd() {
         let mut c = Command::new("systemd-run");
-        c.args(["--user", "--scope", "--quiet", "--collect", "-p", &format!("MemoryHigh={}M", t.mem.0)]);
-        if t.mem.1 > 0 { c.args(["-p", &format!("MemoryMax={}M", t.mem.1)]); }
-        c.arg("--").args(&t.argv);
+        c.args(scope_args(&t)).arg("--").args(&t.argv);
         c
     } else {
         let mut c = Command::new(&t.argv[0]);
@@ -162,6 +163,43 @@ fn launch(st: &mut St, id: &str) -> Result<(), String> {
     let child = c.stdin(Stdio::null()).process_group(0).spawn().map_err(|e| format!("{}: {e}", t.argv[0]))?;
     st.running.insert(id.to_string(), Run { child, since: Instant::now(), term: None });
     Ok(())
+}
+
+/// Аргументы systemd-run для задачи (до «--»).
+fn scope_args(t: &Task) -> Vec<String> {
+    let mut a: Vec<String> = ["--user", "--scope", "--quiet", "--collect"].map(String::from).to_vec();
+    a.extend(["-p".into(), format!("MemoryHigh={}M", t.mem.0)]);
+    if t.mem.1 > 0 { a.extend(["-p".into(), format!("MemoryMax={}M", t.mem.1)]); }
+    // имя scope — по задаче: пока идёт прежняя копия (служба перезапускалась и о ней не знает), вторая не стартует;
+    // предел времени держит и systemd (на минуту позже службы — «превышено время» пишет служба)
+    a.push(format!("--unit={}-task-{}", NAME, unit_escape(&t.id)));
+    a.extend(["-p".into(), format!("RuntimeMaxSec={}", t.limit.as_secs() + 60)]);
+    if t.idle { a.extend(["-p", "Nice=10", "-p", "IOSchedulingClass=idle"].map(String::from)); }
+    a
+}
+
+/// Как systemd-escape: всё, кроме латиницы, цифр и «:_.-», — \xHH по байтам.
+fn unit_escape(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b":_.-".contains(&b) { (b as char).to_string() } else { format!("\\x{b:02x}") })
+        .collect()
+}
+
+/// Список задач перечитан: записи о запусках исчезнувших задач и задач с другим расписанием или командой — долой
+/// (новая задача под старым номером не должна догонять прошлое за прежнюю).
+fn reconcile(old: &[Task], new: &[Task], last: &mut HashMap<String, i64>) {
+    last.retain(|id, _| match (old.iter().find(|t| &t.id == id), new.iter().find(|t| &t.id == id)) {
+        (_, None) => false,
+        (Some(o), Some(n)) => o.when == n.when && o.argv == n.argv,
+        (None, Some(_)) => true,
+    });
+}
+
+fn reload(st: &mut St) {
+    let new = load_tasks();
+    let before = st.last.len();
+    reconcile(&st.tasks, &new, &mut st.last);
+    if st.last.len() != before { save_last(&st.last); }
+    st.tasks = new;
 }
 
 fn signal_group(pid: u32, sig: &str) {
@@ -242,7 +280,7 @@ pub fn serve() -> i32 {
             let mut g = lk(&st);
             // задачи ботов меняются файлами — перечитываем раз в 30 с
             if loaded.elapsed() >= Duration::from_secs(30) {
-                g.tasks = load_tasks();
+                reload(&mut g);
                 loaded = Instant::now();
             }
             tick(&mut g, &tz);
@@ -317,7 +355,10 @@ fn conn(st: &Mutex<St>, bus: &Bus, c: UnixStream) {
             Some("subscribe") => return subscribe(bus, c, agents_line()),
             Some("run") => {
                 let id = format!("bot:{}:{}", req["bot"].as_str().unwrap_or(""), req["n"].as_u64().unwrap_or(0));
-                match launch(&mut lk(st), &id) { Ok(()) => json!({"v": 1, "ok": true}), Err(e) => err(e) }
+                let mut g = lk(st);
+                // задачу только что добавили, а список перечитывается раз в 30 с
+                if !g.tasks.iter().any(|t| t.id == id) { reload(&mut g); }
+                match launch(&mut g, &id) { Ok(()) => json!({"v": 1, "ok": true}), Err(e) => err(e) }
             }
             _ => err("не знаю команду".into()),
         }
@@ -400,7 +441,7 @@ mod tests {
         tz().to_ambiguous_timestamp(date(2027, 3, 5).at(h, m, 0, 0)).compatible().unwrap().as_second()
     }
     fn task(when: When) -> Task {
-        Task { id: "t".into(), when, argv: vec!["true".into()], mem: (100, 100), limit: Duration::from_secs(1800) }
+        Task { id: "t".into(), when, argv: vec!["true".into()], mem: (100, 100), limit: Duration::from_secs(1800), idle: false }
     }
     fn none() -> HashSet<String> { HashSet::new() }
 
@@ -457,6 +498,29 @@ mod tests {
         slow_peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let mut all = vec![];
         assert!(slow_peer.read_to_end(&mut all).is_ok(), "соединение медленного не закрыто");
+    }
+
+    #[test]
+    fn reconcile_drops_changed_and_gone() {
+        let a = |id: &str, spec: &str| Task { id: id.into(), ..task(When::Cal(cal::parse(spec).unwrap())) };
+        let old = [a("bot:b:1", "*-*-* 09:00"), a("bot:b:2", "*-*-* 10:00"), a("bot:b:3", "*-*-* 11:00")];
+        let new = [a("bot:b:1", "*-*-* 12:00"), a("bot:b:2", "*-*-* 10:00")];
+        let mut last: HashMap<String, i64> = ["bot:b:1", "bot:b:2", "bot:b:3"].iter().map(|k| (k.to_string(), 5)).collect();
+        reconcile(&old, &new, &mut last);
+        assert_eq!(last, HashMap::from([("bot:b:2".to_string(), 5)]));
+    }
+
+    #[test]
+    fn scope_args_like_units() {
+        let bot = Task { id: "bot:бот:1".into(), mem: (2048, 2400), ..task(When::Every(Duration::from_secs(60))) };
+        let a = scope_args(&bot).join(" ");
+        let unit = format!("--unit={}-task-bot:\\xd0\\xb1\\xd0\\xbe\\xd1\\x82:1", NAME);
+        assert!(a.contains(&unit), "{a}");
+        assert!(a.contains("MemoryHigh=2048M") && a.contains("MemoryMax=2400M") && a.contains("RuntimeMaxSec=1860"), "{a}");
+        assert!(!a.contains("Nice="), "{a}");
+        let svc = Task { id: "svc:gc".into(), mem: (200, 0), idle: true, ..task(When::Every(Duration::from_secs(60))) };
+        let a = scope_args(&svc).join(" ");
+        assert!(a.contains("Nice=10") && a.contains("IOSchedulingClass=idle") && !a.contains("MemoryMax"), "{a}");
     }
 
     #[test]

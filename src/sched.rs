@@ -100,6 +100,9 @@ pub fn remove(bot: &str, n: u32) {
 fn timer_remove(bot: &str, n: u32) {
     let unit = unit_name(bot, n);
     systemctl(&["disable", "--now", &format!("{unit}.timer")]);
+    // отметка Persistent=true: иначе таймер, поставленный снова (назад в режим systemd), сразу догонит то,
+    // что за это время уже запускала nest serve
+    systemctl(&["clean", "--what=state", &format!("{unit}.timer")]);
     let _ = fs::remove_file(units_dir().join(format!("{unit}.timer")));
     let _ = fs::remove_file(units_dir().join(format!("{unit}.service")));
     systemctl(&["daemon-reload"]);
@@ -139,6 +142,14 @@ pub fn next_runs(bot: &str, ns: &[u32]) -> HashMap<u32, u64> {
     parse_next(bot, &text)
 }
 
+/// Задачи, расписание которых понял бы systemd, но не nestd (cal.rs): переходить на nestd с ними нельзя — потерялись бы.
+pub fn not_understood() -> Vec<String> {
+    crate::reg::all().into_iter().filter(|w| w.bot)
+        .flat_map(|w| crate::bots::jobs(&w.name).into_iter().filter(|(_, s, _)| crate::cal::parse(s).is_err())
+            .map(move |(n, s, _)| format!("бот {}, задача {n}: «{s}»", w.name)))
+        .collect()
+}
+
 const SVC_TIMERS: [&str; 4] = ["gc", "autosleep", "ci", "memtidy"];
 
 fn serve_unit() -> String {
@@ -159,6 +170,8 @@ pub fn switch(to: Mode) -> Vec<String> {
     let systemd = crate::nestd::under_systemd();
     match to {
         Mode::Nestd => {
+            // записи прошлого периода nestd: за время таймеров они устарели — не догонять то, что те уже запускали
+            let _ = fs::remove_file(crate::nestd::last_path());
             let pre = format!("{name}-bot-");
             for e in fs::read_dir(units_dir()).into_iter().flatten().flatten() {
                 let f = e.file_name().to_string_lossy().into_owned();
@@ -170,7 +183,9 @@ pub fn switch(to: Mode) -> Vec<String> {
             for t in SVC_TIMERS {
                 let unit = format!("{name}-{t}.timer");
                 if ok_systemctl(&["cat", &unit]) {
-                    systemctl(&["mask", "--now", &unit]);
+                    systemctl(&["stop", &unit]);
+                    systemctl(&["clean", "--what=state", &unit]);
+                    systemctl(&["mask", &unit]);
                     out.push(format!("{unit} замаскирован"));
                 }
             }
