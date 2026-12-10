@@ -18,7 +18,7 @@
 // allowed-tools, `!`-команды, ссылки) и спрашивает. Сами файлы скилла — данные: nest их не исполняет.
 use crate::profile::{self, Account};
 use crate::rules::conf_dir;
-use crate::util::{home, now, stamp, state_dir, tilde};
+use crate::util::{now, stamp, state_dir, tilde};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, IsTerminal, Write};
@@ -1035,7 +1035,7 @@ fn clean(s: &str) -> String {
 fn mirror(url: &str) -> Result<PathBuf, String> {
     let key: String = url.trim_end_matches(".git").chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' }).collect();
-    let dir = home().join(".cache/nest/plugins-src").join(key);
+    let dir = crate::util::cache_dir().join("plugins-src").join(key);
     if dir.join("HEAD").is_file() {
         git(Some(&dir), &["fetch", "-q", "--filter=blob:none", "origin", "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"])?;
     } else {

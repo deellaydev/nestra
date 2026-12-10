@@ -31,7 +31,8 @@ pub fn enabled() -> bool {
 
 /// Запустить таймер (nest new воркера бота, ci-feedback on).
 pub fn kick() {
-    if enabled() { crate::util::fire("systemctl", &["--user", "start", "--no-block", TIMER]); }
+    // таймер ставит только install.sh DelyOS: сборке без delyos он чужой (это nest ci) — не трогаем
+    if enabled() && cfg!(feature = "delyos") { crate::util::fire("systemctl", &["--user", "start", "--no-block", TIMER]); }
 }
 
 fn dir() -> PathBuf {
@@ -68,7 +69,7 @@ fn is_worker(w: &Ws) -> bool {
 
 /// nest ci — один проход.
 pub fn run() -> i32 {
-    let stop = || crate::util::fire("systemctl", &["--user", "stop", TIMER]);
+    let stop = || if cfg!(feature = "delyos") { crate::util::fire("systemctl", &["--user", "stop", TIMER]) };
     if !enabled() { stop(); return 0; }
     let mut names: Vec<String> = reg::all().into_iter().filter(is_worker).map(|w| w.name).collect();
     // удалённые воркеры, у которых ещё открыт MR, — их замечания идут боту
