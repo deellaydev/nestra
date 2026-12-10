@@ -19,6 +19,15 @@ nestra         # экран агентов
 `nestra setup --remove` убирает только свои записи. Данные — `~/.local/share/nestra`, `~/.local/state/nestra`,
 `~/.config/nestra`, `~/.cache/nestra`; сокет tmux — `nestra`.
 
+## Держатели (пробно)
+
+`nestra config pty holder` — новые и разбуженные воркеры живут не в tmux, а в своём процессе-держателе
+(`nestra pty-hold`, скрытая команда): он владеет терминалом агента и экраном, слушает сокет
+`$XDG_RUNTIME_DIR/nestra-pty/<имя>.sock`. Агент переживает смерть tmux-сервера, выход nestra и обновление бинарника.
+`nestra attach <имя>` подключает текущий терминал (Ctrl+\ — отключиться, агент работает); окно из экрана nestra —
+tmux-сессия с одной панелью `nestra attach`. Боты — всегда в tmux. `nestra config pty tmux` — как раньше (по умолчанию).
+Отладка: `nestra pty-screen <имя>` — экран агента; ошибки запуска — `$XDG_RUNTIME_DIR/nestra-pty/<имя>.log`.
+
 ## Сборка DelyOS
 
 В DelyOS этот репозиторий — подмодуль, там он собирается с `--features delyos` и ставится командой `nest`
