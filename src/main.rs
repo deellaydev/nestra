@@ -390,6 +390,8 @@ fn help() {
   nest bot tidy <бот>                     уборка памяти сейчас (ночью — сама, если MEMORY.md больше nest config memory-tidy)
   nest bot last <бот> <номер>              итог последнего запуска задачи (тихо / ответ / упал) и ответ
   nest run <бот> <номер|задача>            запустить сейчас без окна (ответ — в журнал и «Нужно тебе»)
+  nest serve [status [--json]|watch]      служба расписания и событий (nestd): задачи ботов и служебные без
+                                          таймеров systemd, если nest config scheduler nestd (иначе — таймеры)
   nest inbox                               сообщения ботов («Нужно тебе»)
   nest ci                                  упавший CI и замечания к MR — воркерам (таймер раз в 5 мин;
                                           nest config ci-feedback on|off)
