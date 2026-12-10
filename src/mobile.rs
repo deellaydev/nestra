@@ -26,7 +26,7 @@
 // новых зависимостей нет), сервис-воркер сам забирает /api/events («бот X ждёт тебя») через tailnet. Google/FCM
 // не видит ни текста, ни имён.
 use crate::boards::{ct_eq, err, jresp, read_req, write_resp, Req, Resp};
-use crate::{reg, state, tmux, util};
+use crate::{reg, state, util};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{Read, Write};
@@ -196,7 +196,7 @@ fn pair_check(code: &str, name: &str, login: &str) -> Result<Value, String> {
 
 pub(crate) fn agents() -> Vec<Value> {
     let st = state::all();
-    let live: Vec<String> = tmux::sessions().into_iter().map(|s| s.name).collect();
+    let live: Vec<String> = crate::pty::list().into_iter().map(|s| s.name).collect();
     reg::all().iter().map(|w| {
         let s = crate::side::status(w, &st, &live);
         let mark = crate::style::Mark { icon: s.icon, label: s.label, color: s.color };
@@ -394,7 +394,7 @@ fn add_event(ev: Value) {
 pub fn on_state(ws: &str, st: state::St) {
     if !matches!(st, state::St::Waiting | state::St::Done) { return; }
     if !fs::read_to_string(devices_file()).is_ok_and(|t| t.contains("\"endpoint\"")) { return; }
-    if tmux::attached(ws) { return; }
+    if crate::pty::attached(ws) { return; }
     util::fire("setsid", &["-f", &util::nest_bin(), "mobile", "push", ws, st.key()]);
 }
 
@@ -506,7 +506,7 @@ fn handle(r: &Req, peer_ok: bool, login: &str, host: &str) -> (Resp, bool) {
             }
         }
         ("wake", true) if ws_ok() => {
-            if tmux::exists(ws) { jresp(200, json!({ "ok": true, "msg": "уже не спит" })) }
+            if crate::pty::alive(ws) { jresp(200, json!({ "ok": true, "msg": "уже не спит" })) }
             else { match crate::boards::spawn_nest(&["wake", ws]) { Ok(()) => jresp(200, json!({ "ok": true, "msg": format!("поднимаю «{ws}»") })), Err(e) => err(500, e) } }
         }
         ("push", true) => {

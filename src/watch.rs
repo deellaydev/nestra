@@ -15,7 +15,6 @@
 // Только смена статуса, не каждое событие хука: зовут из hook.rs при before != after.
 use crate::reg;
 use crate::state::{self, St};
-use crate::tmux;
 use crate::util::{clip, data_dir};
 use std::fs;
 use std::path::PathBuf;
@@ -59,9 +58,9 @@ pub fn event(ws: &str, what: &str) {
 pub fn tell(bot: &str, line: &str) {
     let agent = state::all().into_iter().find(|a| a.ws.as_deref() == Some(bot));
     match agent {
-        Some(a) if tmux::exists(bot) => {
+        Some(a) if crate::pty::alive(bot) => {
             keep(bot, line);
-            if tmux::attached(bot) {
+            if crate::pty::attached(bot) {
                 // окно открыто — не печатаем (владелец может набирать текст); отдаст хук
                 // UserPromptSubmit со следующим сообщением владельца
                 crate::util::notify(&crate::util::Note { title: &format!("{bot}: от воркера"), body: &format!("{line}\nбот узнает со следующим твоим сообщением"),
@@ -104,13 +103,13 @@ fn joined(t: &str) -> Option<String> {
 /// накопленное в окно — только если к сессии не подключён ни один клиент (окно закрыто).
 pub fn flush(bot: &str) {
     let p = pending(bot);
-    if !p.is_file() || !tmux::exists(bot) || tmux::attached(bot) {
+    if !p.is_file() || !crate::pty::alive(bot) || crate::pty::attached(bot) {
         return; // окно открыто — отдаст UserPromptSubmit вместе с сообщением владельца
     }
     let Ok(t) = fs::read_to_string(&p) else { return };
     let _ = fs::remove_file(&p);
     if let Some(msg) = joined(&t) {
-        tmux::send(bot, &msg);
+        crate::pty::send(bot, &msg);
     }
 }
 

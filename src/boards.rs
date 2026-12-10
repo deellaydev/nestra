@@ -22,7 +22,7 @@
 // CORS-заголовков нет. Имя доски — без «/», «\», управляющих символов и ведущей точки; файлы-ссылки не
 // читаем и не пишем: всё — только внутри папки досок профиля или бота. Доски бота в доме изолированного агента
 // (ag-*) сервер читает и пишет от имени агента (iso::read_untrusted/write — как прочие файлы бота).
-use crate::{profile, reg, state, tmux, util};
+use crate::{profile, reg, state, util};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
@@ -406,7 +406,7 @@ pub fn open(prof: &str, target: &str) -> Result<(), String> {
 // ---------- агенты профиля ----------
 
 fn agents(prof: &str) -> Vec<Value> {
-    let sessions: Vec<String> = tmux::sessions().into_iter().map(|s| s.name).collect();
+    let sessions: Vec<String> = crate::pty::list().into_iter().map(|s| s.name).collect();
     let st = state::all();
     let mut v: Vec<(bool, String, Value)> = reg::all().into_iter().filter(|w| w.profile_name() == prof).map(|w| {
         let running = sessions.contains(&w.name);
@@ -492,7 +492,7 @@ fn remember_sent(pl: &Place, name: &str, snap: &Snap) {
 pub(crate) fn send_to(prof: &str, ws: &str, text: &str) -> Result<String, String> {
     let w = reg::load(ws).ok_or(format!("нет пространства «{ws}»"))?;
     if w.profile_name() != prof { return Err(format!("«{ws}» — не из профиля {prof}")); }
-    let running = tmux::exists(ws);
+    let running = crate::pty::alive(ws);
     if running && waiting(ws) { return Ok(hold(ws, text)); }
     // агент вышел, в окне осталась оболочка: текст стал бы командой — не печатаем
     if running && !has_agent(ws) { return Err(format!("в окне «{ws}» нет агента (оболочка) — не отправляю")); }
@@ -533,7 +533,7 @@ fn hold(ws: &str, text: &str) -> String {
 }
 
 fn deliver(ws: &str, text: &str) -> i32 {
-    if !tmux::exists(ws) {
+    if !crate::pty::alive(ws) {
         if let Err(e) = crate::ws::wake(ws) {
             util::notify(&util::Note { title: "Доска не отправлена", body: &e, urg: None, icon: None, tag: None });
             return 1;

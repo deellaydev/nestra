@@ -195,7 +195,7 @@ fn plan(p: &str) -> Plan {
     let mut names: Vec<&PathBuf> = pl.moves.iter().map(|m| &m.to).collect();
     names.sort();
     if names.windows(2).any(|w| w[0] == w[1]) { pl.blockers.push("две папки с одним именем едут в одно место — переименуй одну".into()); }
-    let awake: Vec<String> = ws.iter().filter(|w| crate::tmux::exists(&w.name)).map(|w| w.name.clone()).collect();
+    let awake: Vec<String> = ws.iter().filter(|w| crate::pty::alive(&w.name)).map(|w| w.name.clone()).collect();
     if !awake.is_empty() { pl.blockers.push(format!("не спят: {} — усыпи: nest sleep {}", awake.join(", "), awake.join(" && nest sleep "))); }
     let accs: Vec<String> = profile::accounts().into_iter().filter(|a| a.profile == p).map(|a| a.name).collect();
     for a in crate::state::all().into_iter().filter(|a| a.alive() && accs.contains(&a.account_name())) {
@@ -578,7 +578,7 @@ fn undo_cli(p: &str, dry: bool, yes: bool) -> Result<(), String> {
     let moves = moves_of(&man);
     println!("возврат профиля «{p}» из {}", man["base"].as_str().unwrap_or("?"));
     for m in &moves { println!("  {:<22} {} → {}", m.what, m.to.display(), tilde(&m.from)); }
-    let ws: Vec<String> = crate::reg::all().into_iter().filter(|w| w.profile_name() == p && crate::tmux::exists(&w.name)).map(|w| w.name).collect();
+    let ws: Vec<String> = crate::reg::all().into_iter().filter(|w| w.profile_name() == p && crate::pty::alive(&w.name)).map(|w| w.name).collect();
     if !ws.is_empty() { return Err(format!("не спят: {} — усыпи: nest sleep {}", ws.join(", "), ws.join(" && nest sleep "))); }
     let accs: Vec<String> = profile::accounts().into_iter().filter(|a| a.profile == p).map(|a| a.name).collect();
     if let Some(a) = crate::state::all().into_iter().find(|a| a.alive() && accs.contains(&a.account_name())) {

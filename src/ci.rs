@@ -246,8 +246,8 @@ fn route(exists: bool, tmux: bool, attached: bool, waiting: bool) -> To {
 /// Доставить; true — отправлено (запомнить id).
 fn deliver(name: &str, parent: &str, gone: bool, msg: &str, short: &str) -> bool {
     let waiting = || crate::state::all().iter().any(|a| a.ws.as_deref() == Some(name) && a.state == St::Waiting);
-    let tmux = !gone && crate::tmux::exists(name);
-    let attached = tmux && crate::tmux::attached(name);
+    let tmux = !gone && crate::pty::alive(name);
+    let attached = tmux && crate::pty::attached(name);
     match route(!gone, tmux, attached, tmux && !attached && waiting()) {
         To::Bot => {
             if reg::load(parent).is_none() { return false; }

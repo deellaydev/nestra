@@ -6,7 +6,6 @@
 use crate::reg;
 use crate::side::{self, back, col, stamp_of, status, Status};
 use crate::style;
-use crate::tmux;
 use crate::util::{age, Colors};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind};
 use ratatui::crossterm::execute;
@@ -38,7 +37,7 @@ fn load(bot: &str) -> Data {
     let profile = me.profile_name();
     let all: Vec<reg::Ws> = reg::all().into_iter().filter(|w| w.profile_name() == profile).collect();
     let agents = crate::state::all();
-    let live: Vec<String> = tmux::sessions().into_iter().map(|s| s.name).collect();
+    let live: Vec<String> = crate::pty::list().into_iter().map(|s| s.name).collect();
     let row = |w: &reg::Ws, is_bot: bool| Row {
         ws: w.name.clone(),
         name: if w.title.is_empty() { w.name.clone() } else { w.title.clone() },

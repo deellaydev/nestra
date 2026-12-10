@@ -6,7 +6,7 @@
 // показанного диалога совпал с тем, что сейчас на экране.
 
 use crate::state::{self, St};
-use crate::{reg, tmux, util};
+use crate::{reg, util};
 use serde_json::{json, Value};
 
 /// Сколько нижних строк экрана смотрим (диалог Claude рисует внизу, над ним — история).
@@ -126,8 +126,8 @@ fn agent(ws: &str) -> Option<state::Agent> {
 pub fn unstick(ws: &str) -> bool {
     let Some(mut a) = agent(ws) else { return false };
     if a.state != St::Waiting || crate::agents::Kind::parse(&a.kind) != crate::agents::Kind::Claude { return false; }
-    if util::now().saturating_sub(a.since) < FRESH || !tmux::exists(ws) { return false; }
-    let screen = tmux::capture(ws);
+    if util::now().saturating_sub(a.since) < FRESH || !crate::pty::alive(ws) { return false; }
+    let screen = crate::pty::screen(ws);
     if screen.trim().is_empty() || present(&screen) { return false; }
     idle(&mut a, ws);
     true
@@ -162,8 +162,8 @@ pub fn cli_dialog(ws: &str) -> i32 {
     let mut v = json!({ "ws": ws, "agent": kind.key(), "state": a.as_ref().map(|a| a.state.key()).unwrap_or("none"),
                         "msg": a.as_ref().map(|a| util::safe_text(&a.msg, true)).unwrap_or_default(),
                         "unstuck": unstuck, "dialog": Value::Null, "can_answer": false });
-    if !tmux::exists(ws) { return out(2, v); }
-    let screen = tmux::capture(ws);
+    if !crate::pty::alive(ws) { return out(2, v); }
+    let screen = crate::pty::screen(ws);
     match kind {
         crate::agents::Kind::Claude => {
             if let Some(d) = parse(&screen) {
@@ -197,8 +197,8 @@ pub fn cli_answer(ws: &str, fp: &str, ans: &str, text: &str, from: &str) -> i32 
     if crate::agents::Kind::parse(&w.agent) != crate::agents::Kind::Claude {
         return out(1, json!({ "error": CODEX_WHY }));
     }
-    if !tmux::exists(ws) { return out(2, json!({ "error": "агент спит — запроса нет" })); }
-    let screen = tmux::capture(ws);
+    if !crate::pty::alive(ws) { return out(2, json!({ "error": "агент спит — запроса нет" })); }
+    let screen = crate::pty::screen(ws);
     let Some(d) = parse(&screen) else {
         let e = if present(&screen) { "похоже на запрос, но не разобран — только в окне" } else { "запроса нет" };
         return out(2, json!({ "error": e }));
@@ -208,13 +208,12 @@ pub fn cli_answer(ws: &str, fp: &str, ans: &str, text: &str, from: &str) -> i32 
     // что спрашивали: из хука («разрешить Bash: …?») — нагляднее первой строки диалога; до нажатия — потом хук сотрёт
     let what = agent(ws).map(|a| a.msg).filter(|m| !m.is_empty())
         .unwrap_or_else(|| d.text.lines().find(|l| !l.is_empty()).unwrap_or("").to_string());
-    let pane = tmux::agent_pane(ws);
-    if tmux::run(&["send-keys", "-t", &pane, &key]).is_none() { return out(1, json!({ "error": "tmux не нажал клавишу" })); }
+    if let Err(e) = crate::pty::key(ws, &key) { return out(1, json!({ "error": e })); }
     // диалог должен уйти (или смениться следующим) — до 3 с
     let t = std::time::Instant::now();
     let gone = loop {
         std::thread::sleep(std::time::Duration::from_millis(200));
-        let s = tmux::capture(ws);
+        let s = crate::pty::screen(ws);
         if parse(&s).is_none_or(|x| x.fp != d.fp) { break true; }
         if t.elapsed().as_secs() >= 3 { break false; }
     };
@@ -228,8 +227,8 @@ pub fn cli_answer(ws: &str, fp: &str, ans: &str, text: &str, from: &str) -> i32 
     let text = text.trim();
     let mut sent = false;
     if no && !text.is_empty() {
-        let s = tmux::capture(ws);
-        if !present(&s) { tmux::send(ws, text); sent = true; }
+        let s = crate::pty::screen(ws);
+        if !present(&s) { crate::pty::send(ws, text); sent = true; }
     }
     out(0, json!({ "ok": true, "pressed": key, "answer": label, "text_sent": sent }))
 }

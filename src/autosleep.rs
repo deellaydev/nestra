@@ -112,7 +112,14 @@ pub fn config_cli(args: &[&str]) -> i32 {
             println!("ci-feedback = {v}");
             0
         }
-        _ => { eprintln!("nest config [sleep-after <30m|1h|0>] · [mobile-login|mobile-host <значение|auto>] · [compact-bot|compact-worker <200k|off>] · [memory-tidy <4000|off>] · [ci-feedback on|off]"); 2 }
+        // где живут новые воркеры (pty.rs): holder — свой держатель (holder.rs, переживает tmux и обновление nest), tmux — как раньше
+        ["pty"] => { println!("pty = {}", if crate::pty::holder_on() { "holder" } else { "tmux" }); 0 }
+        ["pty", v @ ("holder" | "tmux")] => {
+            if let Err(e) = set("pty", if *v == "holder" { "holder" } else { "" }) { eprintln!("nest: {e}"); return 1; }
+            println!("pty = {v} (для новых и разбуженных воркеров; боты — в tmux)");
+            0
+        }
+        _ => { eprintln!("nest config [sleep-after <30m|1h|0>] · [mobile-login|mobile-host <значение|auto>] · [compact-bot|compact-worker <200k|off>] · [memory-tidy <4000|off>] · [ci-feedback on|off] · [pty holder|tmux]"); 2 }
     }
 }
 
@@ -130,9 +137,9 @@ fn blocked(w: &reg::Ws, agents: &[state::Agent], limit: u64, t: u64) -> Option<S
         .filter(|x| agents.iter().any(|a| a.ws.as_deref() == Some(x.name.as_str()) && matches!(a.state, St::Working | St::Waiting)))
         .map(|x| x.name).collect();
     if !busy.is_empty() { return Some(format!("воркеры заняты: {}", busy.join(", "))); }
-    // tmux — только для прошедших проверки по файлам
-    if !crate::tmux::exists(&w.name) { return Some("уже спит".into()); }
-    if crate::tmux::attached(&w.name) { return Some("окно открыто".into()); }
+    // tmux и держатели — только для прошедших проверки по файлам
+    if !crate::pty::alive(&w.name) { return Some("уже спит".into()); }
+    if crate::pty::attached(&w.name) { return Some("окно открыто".into()); }
     None
 }
 

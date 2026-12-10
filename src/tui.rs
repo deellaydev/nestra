@@ -3,7 +3,7 @@
 // Профили работают все сразу; Tab меняет только вид (все → deellay → …), «Нужно тебе» видно всегда.
 use crate::reg::{self, Ws};
 use crate::state::{self, Agent, St};
-use crate::tmux::{self, Session};
+use crate::tmux::Session;
 use crate::style;
 use crate::util::{age, clip, Colors};
 use crate::ws;
@@ -88,7 +88,7 @@ impl Row {
 fn rows() -> Vec<Row> {
     let mut agents = state::all();
     let mut out = Vec::new();
-    for s in tmux::sessions() {
+    for s in crate::pty::list() {
         // свежайший агент этого пространства (state::all отсортирован по времени)
         let agent = agents.iter().position(|a| a.ws.as_deref() == Some(s.name.as_str())).map(|i| agents.remove(i));
         agents.retain(|a| a.ws.as_deref() != Some(s.name.as_str()));
@@ -404,7 +404,7 @@ impl App {
         }
         self.sel = self.sel.min(self.rows.len().saturating_sub(1));
         self.screen = match self.rows.get(self.sel) {
-            Some(Row { session: Some(s), .. }) => tmux::capture(&s.name),
+            Some(Row { session: Some(s), .. }) => crate::pty::screen(&s.name),
             _ => String::new(),
         };
     }
@@ -731,7 +731,7 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                 if let Some(Row { session: Some(s), agent: Some(a), .. }) = app.current() {
                     if a.state == St::Waiting {
                         // в запросе разрешения Claude Code по умолчанию выделено «Да» — нажимаем Enter
-                        tmux::send(&s.name.clone(), "");
+                        crate::pty::send(&s.name.clone(), "");
                         app.status = format!("{}: разрешено", s.name);
                     }
                 }
@@ -789,7 +789,7 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                     let i = match code { KeyCode::Char(d) => d as usize - '1' as usize, _ => *sel };
                     if let (Some((label, text)), Some(Row { session: Some(s), .. })) = (list.get(i), app.current()) {
                         let n = s.name.clone();
-                        tmux::send(&n, text);
+                        crate::pty::send(&n, text);
                         app.status = format!("«{n}»: {label}");
                     }
                     app.mode = Mode::List;
@@ -837,11 +837,11 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                 KeyCode::Char('s') => {
                     if rv.notes.is_empty() {
                         app.status = "замечаний нет — c на строке, чтобы написать".into();
-                    } else if !tmux::exists(&rv.ws) {
+                    } else if !crate::pty::alive(&rv.ws) {
                         app.status = format!("«{}» не запущено — подними его (Enter в списке), потом отправь", rv.ws);
                     } else {
                         let (ws, msg, k) = (rv.ws.clone(), rv.message(), rv.notes.len());
-                        tmux::send(&ws, &msg);
+                        crate::pty::send(&ws, &msg);
                         app.status = format!("«{ws}»: отправлено замечаний — {k}");
                         app.mode = Mode::List;
                     }
@@ -1101,7 +1101,7 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                     app.status = if o.code == 0 { format!("отправлено в «{}@{}»", x.name, x.host) } else { o.err.replace('\n', " · ") };
                 } else if let Some(Row { session: Some(s), .. }) = app.current() {
                     if !t.trim().is_empty() {
-                        tmux::send(&s.name.clone(), &t);
+                        crate::pty::send(&s.name.clone(), &t);
                         app.status = format!("отправлено в «{}»", s.name);
                     }
                 }

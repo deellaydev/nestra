@@ -9,7 +9,7 @@
 //   nest api wake|sleep <ws>
 //   nest api watch                     поток JSON-строк: hello, agents (снимок), st (смена статуса), ping
 // Ошибка: {"ok":false,"error":…} и код 1. Текст пользователя — только через stdin: в командной строке ssh его нет.
-use crate::{boards, reg, tmux, util, ws};
+use crate::{boards, reg, util, ws};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 
@@ -31,11 +31,11 @@ fn ws_ok(name: &str) -> Result<reg::Ws, String> {
 }
 
 /// В окно печатаем только живому агенту: в оболочке текст стал бы командой, своей команде (cmd:) — не пишем.
-fn live_agent(w: &reg::Ws) -> Result<String, String> {
+fn live_agent(w: &reg::Ws) -> Result<(), String> {
     if crate::agents::Kind::parse(&w.agent).proc_name().is_none() { return Err("своей команде (cmd:) с телефона не пишу".into()); }
-    if !tmux::exists(&w.name) { return Err(format!("«{}» спит — сначала разбудить", w.name)); }
+    if !crate::pty::alive(&w.name) { return Err(format!("«{}» спит — сначала разбудить", w.name)); }
     if !boards::has_agent(&w.name) { return Err(format!("в окне «{}» нет агента (оболочка) — не печатаю", w.name)); }
-    Ok(tmux::agent_pane(&w.name))
+    Ok(())
 }
 
 fn stdin_text() -> Result<String, String> {
@@ -53,16 +53,11 @@ fn status_of(name: &str) -> String {
 }
 
 fn screen(w: &reg::Ws, ansi: bool) -> Result<Value, String> {
-    if !tmux::exists(&w.name) { return Err(format!("«{}» спит", w.name)); }
-    let pane = tmux::agent_pane(&w.name);
-    let mut a = vec!["capture-pane", "-p", "-t", &pane];
-    if ansi { a.insert(2, "-e"); }
-    let text = tmux::run(&a).ok_or("tmux не отдал экран")?;
-    let size = tmux::run(&["display", "-p", "-t", &pane, "#{pane_width} #{pane_height}"]).unwrap_or_default();
-    let mut it = size.split_whitespace().map(|x| x.parse::<u32>().unwrap_or(0));
+    if !crate::pty::alive(&w.name) { return Err(format!("«{}» спит", w.name)); }
+    let (text, width, height) = crate::pty::screen_sized(&w.name, ansi)?;
     // ESC оставляем только у SGR (цвета): прочие последовательности телефону ни к чему
     let text = if ansi { sgr_only(&text) } else { util::safe_text(&text, true) };
-    Ok(json!({ "text": text, "w": it.next().unwrap_or(0), "h": it.next().unwrap_or(0), "st": status_of(&w.name) }))
+    Ok(json!({ "text": text, "w": width, "h": height, "st": status_of(&w.name) }))
 }
 
 /// Из вывода capture-pane -e: ESC[…m оставить, остальные управляющие символы (кроме \n) — убрать.
@@ -158,18 +153,16 @@ pub fn cli(rest: &[&str]) -> i32 {
         ["screen", n, "--ansi"] => with(n, &|w| screen(&w, true)),
         ["keys", n, keys @ ..] if !keys.is_empty() && keys.len() <= 16 => with(n, &|w| {
             let mapped: Vec<&str> = keys.iter().map(|k| key(k).ok_or(format!("клавиша «{}» не из списка", util::clip(k, 20)))).collect::<Result<_, _>>()?;
-            let pane = live_agent(&w)?;
-            let mut a = vec!["send-keys", "-t", &pane];
-            a.extend(mapped);
-            tmux::run(&a).ok_or("tmux не принял клавиши")?;
+            live_agent(&w)?;
+            crate::pty::keys(&w.name, &mapped)?;
             Ok(json!({ "ok": true }))
         }),
         ["text", n, "-"] => with(n, &|w| {
             let t = stdin_text()?;
-            let pane = live_agent(&w)?;
+            live_agent(&w)?;
             // Enter = «да», цифра — вариант: в запросе текстом не отвечаем, только кнопками/nest answer
             if boards::waiting(&w.name) { return Err(format!("«{}» ждёт ответа на запрос — отвечай кнопками", w.name)); }
-            tmux::run(&["send-keys", "-t", &pane, "-l", &util::safe_text(&t, false)]).ok_or("tmux не принял текст")?;
+            crate::pty::type_text(&w.name, &t)?;
             Ok(json!({ "ok": true }))
         }),
         ["send", n, "-"] => with(n, &|w| {
@@ -178,7 +171,7 @@ pub fn cli(rest: &[&str]) -> i32 {
             boards::send_to(&w.profile_name(), &w.name, &t).map(|m| json!({ "ok": true, "msg": m }))
         }),
         ["wake", n] => with(n, &|w| {
-            if tmux::exists(&w.name) { return Ok(json!({ "ok": true, "msg": "уже не спит" })); }
+            if crate::pty::alive(&w.name) { return Ok(json!({ "ok": true, "msg": "уже не спит" })); }
             boards::spawn_nest(&["wake", &w.name]).map(|_| json!({ "ok": true, "msg": format!("поднимаю «{}»", w.name) }))
         }),
         ["sleep", n] => with(n, &|w| {

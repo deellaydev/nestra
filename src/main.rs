@@ -9,6 +9,7 @@
 //   nest gc [--dry-run]          — убрать отработавшие worktree (gc.rs; ещё таймер и хук)
 //   nest autosleep [--dry-run]   — усыпить простаивающих (autosleep.rs; таймер раз в 5 мин)
 //   nest config sleep-after 30m  — порог автосна (0 — выключен)
+//   nest config pty holder|tmux  — воркеры в своём держателе (holder.rs, pty.rs) или в tmux (по умолчанию)
 //   nest ci                      — упавший CI и замечания к MR — воркерам (ci.rs; таймер раз в 5 мин)
 //   nest docker [--profile П]    — Docker профилей: демон, контейнеры, память (docker.rs)
 //   nest board [бот/]имя         — доски профиля и ботов: Excalidraw в окне Chrome (boards.rs)
@@ -128,7 +129,7 @@ fn main() {
         ["setup"] => setup(false),
         ["setup", "--remove"] => setup(true),
         ["open", name] => {
-            if tmux::exists(name) || reg::load(name).is_some() { ws::open(name); 0 }
+            if pty::alive(name) || reg::load(name).is_some() { ws::open(name); 0 }
             else { eprintln!("nest: нет пространства «{name}»"); 1 }
         }
         ["wake", name] => match ws::wake(name) { Ok(()) => 0, Err(e) => { eprintln!("nest: {e}"); 1 } },
@@ -408,7 +409,7 @@ fn quick(rest: &[&str]) -> i32 {
     let base = format!("{}-{stamp}", kind.title().to_lowercase());
     let mut name = base.clone();
     let mut n = 2;
-    while tmux::exists(&name) || reg::load(&name).is_some() {
+    while pty::alive(&name) || reg::load(&name).is_some() {
         name = format!("{base}-{n}");
         n += 1;
     }
@@ -431,7 +432,7 @@ fn agent_of(name: &str) -> Option<state::Agent> {
 }
 
 fn send(name: &str, text: &str) -> i32 {
-    if !tmux::exists(name) {
+    if !pty::alive(name) {
         eprintln!("nest: пространство «{name}» не запущено (nest wake {name})");
         return 1;
     }
@@ -440,7 +441,7 @@ fn send(name: &str, text: &str) -> i32 {
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
     reg::asked(name);
-    if tmux::attached(name) {
+    if pty::attached(name) {
         // окно открыто — владелец может набирать текст, печать смешала бы его с нашим
         // от агента (или от службы — от агента её профиля): его текст — только цитатой (аудит 2, Н1)
         let from = std::env::var(util::WS_VAR).ok().filter(|w| !w.is_empty() && w != name)
@@ -452,7 +453,7 @@ fn send(name: &str, text: &str) -> i32 {
         println!("{title} — {note}");
         return 0;
     }
-    tmux::send(name, text);
+    pty::send(name, text);
     0
 }
 
@@ -460,7 +461,7 @@ fn send(name: &str, text: &str) -> i32 {
 /// nest send / UserPromptSubmit — reg.asked). Не «новее начала ожидания»: воркер мог закончить
 /// раньше, чем его начали ждать, — тогда ответ отдаём сразу.
 fn wait(name: &str, timeout: u64) -> i32 {
-    if !tmux::exists(name) {
+    if !pty::alive(name) {
         eprintln!("nest: пространство «{name}» не запущено");
         return 1;
     }
@@ -543,12 +544,12 @@ fn new(name: &str, rest: &[&str]) -> i32 {
 
 /// Не exec: после detach (Ctrl+B D) в терминале может остаться оболочка — фон терминала вернуть (OSC 111).
 fn attach(name: &str) -> i32 {
-    // агент в держателе (holder.rs): подключиться к нему напрямую, tmux не нужен
-    if holder::alive(name) { return holder::attach(name); }
-    if !tmux::exists(name) {
+    if !pty::alive(name) {
         if reg::load(name).is_none() { eprintln!("nest: нет пространства «{name}»"); return 1; }
         if let Err(e) = ws::wake(name) { eprintln!("nest: {e}"); return 1; }
     }
+    // агент в держателе (holder.rs): подключиться к нему напрямую, tmux не нужен
+    if holder::alive(name) { return holder::attach(name); }
     let argv = tmux::attach_argv(name);
     // в /dev/tty, а не stdout: по ssh -t и при перенаправленном выводе тоже доходит до терминала
     let tty = |s: String| { let _ = std::fs::OpenOptions::new().write(true).open("/dev/tty").and_then(|mut t| std::io::Write::write_all(&mut t, s.as_bytes())); };
@@ -564,7 +565,7 @@ fn attach(name: &str) -> i32 {
 /// Для других машин (remote::poll): пространства nest этой машины — JSON-массивом. Статус — как в панелях.
 fn ls_json() {
     let agents = state::all();
-    let live: Vec<String> = tmux::sessions().into_iter().map(|s| s.name).collect();
+    let live: Vec<String> = pty::list().into_iter().map(|s| s.name).collect();
     let v: Vec<Value> = reg::all().iter().filter(|w| iso::shown(&w.profile_name())).map(|w| {
         let st = side::status(w, &agents, &live);
         let a = agents.iter().find(|a| a.ws.as_deref() == Some(w.name.as_str()));
@@ -584,7 +585,7 @@ fn model_tag(name: &str) -> String {
 }
 
 fn ls() {
-    let sessions = tmux::sessions();
+    let sessions = pty::list();
     let agents = state::all();
     // «контекст 180K» — сколько токенов перечитывает каждый ответ (строка статуса Claude, state::context)
     let ctx = |sid: &str| state::context(sid).map(|(u, _)| format!("контекст {}", state::tokens(u))).unwrap_or_default();
@@ -622,7 +623,7 @@ fn dash() {
         println!("A\t{}\t{}\t{}\t{}\t{}\t{lvl}\t{}", tab(&a.profile), tab(&a.name), tab(&a.agent),
                  tab(i.email.as_deref().unwrap_or("")), tab(i.plan.as_deref().unwrap_or("")), tab(&login));
     }
-    let live: Vec<String> = tmux::sessions().into_iter().map(|s| s.name).collect();
+    let live: Vec<String> = pty::list().into_iter().map(|s| s.name).collect();
     let agents = state::all();
     for w in reg::all() {
         let st = match agents.iter().find(|a| a.ws.as_deref() == Some(w.name.as_str())) {

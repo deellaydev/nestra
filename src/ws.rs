@@ -156,7 +156,7 @@ pub fn create(name: &str, dir: &str, use_worktree: bool, prompt: &str, kind: &Ki
     if !valid_name(name) {
         return Err("имя: буквы, цифры, «-» и «_», до 40 символов".into());
     }
-    if tmux::exists(name) || reg::load(name).is_some() {
+    if crate::pty::alive(name) || reg::load(name).is_some() {
         return Err(format!("пространство «{name}» уже есть"));
     }
     let dir = expand(dir.trim()).to_string_lossy().into_owned();
@@ -181,7 +181,7 @@ pub fn create(name: &str, dir: &str, use_worktree: bool, prompt: &str, kind: &Ki
     // папку (и новый worktree) Claude аккаунта должен знать как доверенную — иначе воркер стоит на вопросе
     if let Some(a) = &acc { trust(&dir, a); let _ = crate::profile::share_history(a); }
     let cmd = format!("{setup}{}; exec bash", kind.start(prompt, !parent.is_empty(), &dir, crate::agents::compact_for(false), model));
-    tmux::new_session(name, &dir, &cmd, &crate::profile::env(profile, acc.as_ref()))?;
+    crate::pty::spawn(name, &dir, &cmd, &crate::profile::env(profile, acc.as_ref()), false)?;
     let task = if matches!(kind, Kind::Cmd(_)) { String::new() } else { prompt.trim().to_string() };
     reg::save(&Ws { name: name.into(), dir: dir.clone(), created: now(), agent: kind.key(), session: String::new(),
                     task, touched: now(), title: String::new(), bot: false, profile: profile.into(),
@@ -196,7 +196,7 @@ const NO_CMD: &str = "своя команда — не для изолирова
 /// Поднять спящее пространство: та же папка, тот же разговор (claude --resume <id>).
 /// Если разговор неизвестен (агент так и не ответил) — новый.
 pub fn wake(name: &str) -> Result<(), String> {
-    if tmux::exists(name) {
+    if crate::pty::alive(name) {
         return Ok(());
     }
     // уснул, так и не дождавшись смены аккаунта вслед за ботом (switch_with_workers) — сменить сейчас
@@ -255,7 +255,7 @@ pub fn wake(name: &str) -> Result<(), String> {
         // разговор неизвестен (агент так и не ответил) или своя команда — запустить заново
         None => format!("{}; exec bash", kind.start("", auto, &w.dir, compact, &model)),
     };
-    tmux::new_session(name, &w.dir, &cmd, &w.env())
+    crate::pty::spawn(name, &w.dir, &cmd, &w.env(), bot)
 }
 
 /// Взять под nest агента из обычного терминала: записать его разговор в реестр.
@@ -269,7 +269,7 @@ pub fn adopt(a: &crate::state::Agent) -> Result<String, String> {
     let base = if base.is_empty() { "agent".to_string() } else { base.chars().take(32).collect() };
     let mut name = base.clone();
     let mut i = 2;
-    while tmux::exists(&name) || reg::load(&name).is_some() {
+    while crate::pty::alive(&name) || reg::load(&name).is_some() {
         name = format!("{base}-{i}");
         i += 1;
     }
@@ -309,8 +309,8 @@ pub fn running_elsewhere(session: &str) -> bool {
 /// Усыпить: агент и tmux-сессия закрываются (память свободна), пространство остаётся в списке.
 /// Агентов бота это не трогает: они живут сами, о них бот узнает при пробуждении (watch.rs).
 pub fn sleep(name: &str) {
-    let live = tmux::exists(name);
-    tmux::kill(name);
+    let live = crate::pty::alive(name);
+    crate::pty::kill(name);
     crate::state::forget_ws(name);
     if live { crate::watch::report(name, "усыплён (nest wake — поднять)"); }
     crate::gc::spawn(name); // worktree отработал и ветка влита — убрать
@@ -319,7 +319,7 @@ pub fn sleep(name: &str) {
 /// Автосон по простою (autosleep.rs): как sleep, но боту-хозяину строку не печатаем — она начала бы
 /// его ход ради «воркер уснул»; событие видно в его панели, а nest send спящему подскажет nest wake.
 pub fn sleep_quiet(name: &str) {
-    tmux::kill(name);
+    crate::pty::kill(name);
     crate::state::forget_ws(name);
     crate::watch::event(name, "усыплён по простою (nest wake — поднять)");
     crate::gc::spawn(name);
@@ -328,18 +328,18 @@ pub fn sleep_quiet(name: &str) {
 /// Удалить из списка совсем. Папка и worktree на диске остаются; агенты бота — тоже.
 pub fn forget(name: &str) {
     crate::watch::report(name, "удалён из nest");
-    tmux::kill(name);
+    crate::pty::kill(name);
     crate::state::forget_ws(name);
     reg::remove(name);
 }
 
 /// Показать окно пространства: если уже открыто — перейти к нему, иначе открыть терминал.
 pub fn open(name: &str) {
-    if !tmux::exists(name) {
-        if let Err(e) = wake(name) {
-            crate::util::notify(&crate::util::Note { title: "nest", body: &e, urg: None, icon: None, tag: None });
-            return;
-        }
+    // агенту в держателе — tmux-вид (панель с nest attach), если его нет (новый воркер, tmux-сервер убит)
+    let up = if crate::pty::alive(name) { Ok(()) } else { wake(name) }.and_then(|_| crate::pty::ensure_view(name));
+    if let Err(e) = up {
+        crate::util::notify(&crate::util::Note { title: "nest", body: &e, urg: None, icon: None, tag: None });
+        return;
     }
     // фон терминала — до attach (OSC 11), дальше exec: окно закроется вместе с tmux, возвращать некуда
     let mut argv: Vec<String> = vec!["sh".into(), "-c".into(), "printf %s \"$0\"; exec \"$@\"".into(), tmux::osc_bg(true)];
@@ -396,14 +396,14 @@ pub fn switch_account(name: &str, account: &str) -> Result<String, String> {
             if a.name == acc.name && !w.session.is_empty() { return Err(e); }
         }
     }
-    let live = tmux::exists(name);
-    let shown = live && tmux::attached(name);
+    let live = crate::pty::alive(name);
+    let shown = live && crate::pty::attached(name);
     let old = w.account_name();
     w.account = account.to_string();
     reg::save(&w);
     if live {
         // не ws::sleep: боту-хозяину не о чем сообщать — агент тут же поднимется
-        tmux::kill(name);
+        crate::pty::kill(name);
         crate::state::forget_ws(name);
         wake(name)?;
         if shown { open(name); }

@@ -182,7 +182,7 @@ pub fn create(name: &str, kind: &Kind, profile: &str, account: &str) -> Result<P
     if !crate::ws::valid_name(name) {
         return Err("имя бота: буквы, цифры, «-» и «_»".into());
     }
-    if reg::load(name).is_some() || crate::tmux::exists(name) {
+    if reg::load(name).is_some() || crate::pty::alive(name) {
         return Err(format!("«{name}» уже есть"));
     }
     let dir = bots_dir(profile).join(name);
@@ -214,7 +214,7 @@ pub fn create(name: &str, kind: &Kind, profile: &str, account: &str) -> Result<P
     reg::save(&w);
     // первый разговор: бот здоровается и спрашивает, чем будет заниматься (см. AGENTS.md)
     let cmd = format!("{}; exec bash", kind.start("Ты только что создан. Поздоровайся и спроси, чем будешь заниматься.", false, &d, crate::agents::compact_for(true), ""));
-    crate::tmux::new_session(name, &d, &cmd, &w.env())?;
+    crate::pty::spawn(name, &d, &cmd, &w.env(), true)?; // бот — всегда в tmux (окно из трёх панелей side.rs)
     Ok(dir)
 }
 

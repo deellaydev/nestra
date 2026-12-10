@@ -14,7 +14,6 @@
 use crate::reg;
 use crate::state::{self, Agent, St};
 use crate::util::{clip, fire, now};
-use crate::tmux;
 use serde_json::Value;
 use std::io::Read;
 
@@ -166,7 +165,7 @@ pub fn run(kind_arg: &str, account: &str) {
     // (фоновый воркер живёт и без tmux-сессии пространства — у него не проверяем)
     if known.is_none() && event != "SessionStart" && !bg {
         if let Some(ws) = &env_ws {
-            if !tmux::exists(ws) { return; }
+            if !crate::pty::alive(ws) { return; }
         }
     }
     let mut a = known.unwrap_or_else(|| Agent {
@@ -221,7 +220,7 @@ pub fn run(kind_arg: &str, account: &str) {
             a.since = now(); // новый запрос — свежий, даже если прошлый «ждёт тебя» залип (dialog::unstick)
             // У Codex нет «отложенного» уведомления (как Notification у Claude через ~6 с) —
             // сообщаем сразу, но только если окно агента сейчас не открыто
-            if kind == crate::agents::Kind::Codex && !a.ws.as_deref().map(tmux::attached).unwrap_or(false) {
+            if kind == crate::agents::Kind::Codex && !a.ws.as_deref().map(crate::pty::attached).unwrap_or(false) {
                 let m = a.msg.clone();
                 notify(&mut a, "ждёт разрешения", &m, true);
             }
@@ -268,7 +267,7 @@ pub fn run(kind_arg: &str, account: &str) {
             }
             // агент в фоне (окно закрыто) — сообщить, что готово
             if let Some(ws) = &a.ws {
-                if !tmux::attached(ws) {
+                if !crate::pty::attached(ws) {
                     let m = clip(&a.msg, 200);
                     notify(&mut a, "готово", &m, false);
                 }

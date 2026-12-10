@@ -296,7 +296,7 @@ struct Data {
 fn load(bot: &str) -> Data {
     let Some(w) = reg::load(bot) else { return Data { missing: true, ..Default::default() } };
     let agents = state::all();
-    let live: Vec<String> = tmux::sessions().into_iter().map(|s| s.name).collect();
+    let live: Vec<String> = crate::pty::list().into_iter().map(|s| s.name).collect();
     let mut items: Vec<Item> = reg::all().into_iter().filter(|x| x.parent == bot).map(|x| {
         let branch = crate::gitinfo::branch(&x.dir);
         // MR из кэша — только если он про ту же ветку

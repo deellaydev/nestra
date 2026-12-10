@@ -98,8 +98,8 @@ fn fetch(root: &str, env: &[(String, String)]) {
 
 /// Агент пространства не работает и не ждёт? Err — причина.
 fn agent_idle(w: &Ws) -> Result<(), String> {
-    if !crate::tmux::exists(&w.name) { return Ok(()); } // спит
-    if crate::tmux::attached(&w.name) { return Err("окно открыто".into()); }
+    if !crate::pty::alive(&w.name) { return Ok(()); } // спит
+    if crate::pty::attached(&w.name) { return Err("окно открыто".into()); }
     let ag: Vec<_> = state::all().into_iter().filter(|a| a.ws.as_deref() == Some(&w.name)).collect();
     if let Some(a) = ag.iter().find(|a| matches!(a.state, St::Working | St::Waiting)) {
         return Err(format!("агент {}", a.state.label()));
@@ -107,8 +107,7 @@ fn agent_idle(w: &Ws) -> Result<(), String> {
     if ag.is_empty() {
         // файла состояния нет: агент закрылся (в окне остался bash) — или это своя команда / /clear
         // между SessionEnd и SessionStart. Проверяем, что в панели агента — оболочка.
-        let pane = crate::tmux::agent_pane(&w.name);
-        let cur = crate::tmux::run(&["display-message", "-p", "-t", &pane, "#{pane_current_command}"]).unwrap_or_default();
+        let cur = crate::pty::fg(&w.name);
         if !matches!(cur.trim(), "bash" | "sh" | "zsh" | "fish") {
             return Err(format!("в окне работает {}", cur.trim()));
         }
@@ -175,7 +174,7 @@ pub fn check(w: &Ws) -> Option<Check> {
     if let Err(why) = agent_idle(w) { return fail(c, why); }
     // с живым окном в папке сидят его же оболочка и агент — они закроются; остальное проверит remove
     let p = procs_in(&top);
-    if !p.is_empty() && !crate::tmux::exists(&w.name) {
+    if !p.is_empty() && !crate::pty::alive(&w.name) {
         return fail(c, format!("в папке работает {}", p.join(", ")));
     }
     Some(c)
@@ -184,8 +183,8 @@ pub fn check(w: &Ws) -> Option<Check> {
 /// Убрать: агент, worktree, ветку, запись. Err — что помешало (пространство тогда остаётся, может уснуть).
 fn remove(c: &Check) -> Result<String, String> {
     set_mark(&c.ws, Some("убираю"));
-    let live = crate::tmux::exists(&c.ws);
-    crate::tmux::kill(&c.ws);
+    let live = crate::pty::alive(&c.ws);
+    crate::pty::kill(&c.ws);
     state::forget_ws(&c.ws);
     if live {
         std::thread::sleep(std::time::Duration::from_millis(500)); // дать оболочке окна выйти

@@ -41,6 +41,7 @@ pub mod holdproto;
 pub mod hook;
 pub mod procinfo;
 pub mod profile;
+pub mod pty;
 pub mod reg;
 #[cfg(feature = "delyos")]
 pub mod remote;
