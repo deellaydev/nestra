@@ -3,6 +3,7 @@
 // одна строка: значок, имя, время (и у выбранного тоже; подробности — в окне или в главном экране nest). Enter или клик — открыть окно бота / агента (ws::open: открытое — перейти,
 // спящее — поднять), фокус возвращается агенту бота. q — убрать панель у этого бота (Ctrl+B B — вернуть).
 // Обновление — как у правой панели: по времени изменения файлов состояния, раз в 2 с.
+use crate::util::NAME;
 use crate::reg;
 use crate::side::{self, back, col, stamp_of, status, Status};
 use crate::style;
@@ -150,7 +151,7 @@ fn draw(f: &mut Frame, app: &mut App) {
     app.hits.clear();
     let d = &app.data;
     if d.profile.is_empty() {
-        f.render_widget(Paragraph::new(Line::styled(format!(" бота «{}» нет в nest", app.bot), muted)), area);
+        f.render_widget(Paragraph::new(Line::styled(format!(" бота «{}» нет в {NAME}", app.bot), muted)), area);
         return;
     }
     let pc = if d.color.is_empty() { "accent" } else { d.color.as_str() };

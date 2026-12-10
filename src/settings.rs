@@ -10,6 +10,7 @@
 //   см. forbidden(). Codex: config.toml — другой формат, общие настройки для него пока не делаем.
 //   Когда: `nest setup` (--remove убирает своё), `nest account add`, `nest settings set|rm|sync` и перед
 //   запуском агента через nest — только если фрагмент новее записи аккаунта.
+use crate::util::NAME;
 use crate::mcpsync::{mtime, secretish, write_atomic};
 use crate::profile::{self, Account};
 use crate::rules::conf_dir;
@@ -50,24 +51,24 @@ fn overlay(a: &mut Map<String, Value>, b: &Map<String, Value>) {
 }
 
 /// Почему ключ нельзя раздавать (None — можно). path — «a.b», v — его значение.
-fn forbidden(path: &str, v: &Value) -> Option<&'static str> {
+fn forbidden(path: &str, v: &Value) -> Option<String> {
     let l = path.to_lowercase();
     if ["skip", "bypass", "dangerous"].iter().any(|w| l.contains(w)) {
-        return Some("пропуск проверок — только вручную");
+        return Some("пропуск проверок — только вручную".into());
     }
     match path {
-        "hooks" | "disableAllHooks" | "statusLine" => Some("хуки и строку статуса ставит nest setup"),
+        "hooks" | "disableAllHooks" | "statusLine" => Some(format!("хуки и строку статуса ставит {NAME} setup")),
         "apiKeyHelper" | "awsAuthRefresh" | "awsCredentialExport" | "otelHeadersHelper" | "forceLoginMethod" | "forceLoginOrgUUID" =>
-            Some("вход и ключи — только у аккаунта"),
-        "enabledPlugins" | "extraKnownMarketplaces" => Some("плагины — nest plugins"),
-        "enableAllProjectMcpServers" | "enabledMcpjsonServers" => Some("одобрять MCP проекта — владелец сам"),
+            Some("вход и ключи — только у аккаунта".into()),
+        "enabledPlugins" | "extraKnownMarketplaces" => Some(format!("плагины — {NAME} plugins")),
+        "enableAllProjectMcpServers" | "enabledMcpjsonServers" => Some("одобрять MCP проекта — владелец сам".into()),
         "permissions.allow" | "permissions.additionalDirectories" | "permissions.defaultMode" =>
-            Some("расширять разрешения — только у аккаунта вручную"),
-        "sandbox" if v.get("enabled") == Some(&Value::Bool(false)) => Some("выключение песочницы"),
+            Some("расширять разрешения — только у аккаунта вручную".into()),
+        "sandbox" if v.get("enabled") == Some(&Value::Bool(false)) => Some("выключение песочницы".into()),
         _ if l.starts_with("env.") => {
             let s = v.as_str().unwrap_or("");
             let named = ["token", "secret", "password", "passwd", "key", "auth", "credential"].iter().any(|w| l.contains(w));
-            (named || secretish(s)).then_some("секреты в env — нельзя (у MCP есть ${secret:…})")
+            (named || secretish(s)).then(|| "секреты в env — нельзя (у MCP есть ${secret:…})".into())
         }
         _ => None,
     }
@@ -177,7 +178,7 @@ fn stale(acc: &Account) -> bool {
 /// Разложить фрагменты в settings.json аккаунта (remove — убрать своё). Строки для печати.
 pub fn sync(acc: &Account, remove: bool) -> Vec<String> {
     let mut notes = Vec::new();
-    if let Err(e) = sync_inner(acc, remove, &mut notes) { notes.push(format!("nest: настройки: {e}")); }
+    if let Err(e) = sync_inner(acc, remove, &mut notes) { notes.push(format!("{NAME}: настройки: {e}")); }
     notes
 }
 
@@ -223,7 +224,7 @@ fn sync_inner(acc: &Account, remove: bool, notes: &mut Vec<String>) -> Result<()
 
 pub fn sync_print(acc: &Account, remove: bool) {
     for n in sync(acc, remove) {
-        if n.starts_with("внимание") || n.starts_with("nest:") { eprintln!("{n}"); } else { println!("{n}"); }
+        if n.starts_with("внимание") || n.starts_with(&format!("{NAME}:")) { eprintln!("{n}"); } else { println!("{n}"); }
     }
 }
 
@@ -298,7 +299,7 @@ fn show(prof: &str) {
         if acc.agent != "claude" { println!("  {} (codex): не раскладывается", acc.name); continue; }
         let rec = read_record(&acc);
         let keys: Vec<&String> = rec.keys().collect();
-        println!("  {} — {}: от nest {}", acc.name, tilde(&acc.config_dir().join("settings.json")),
+        println!("  {} — {}: от {NAME} {}", acc.name, tilde(&acc.config_dir().join("settings.json")),
             if keys.is_empty() { "ничего".into() } else { keys.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ") });
     }
 }
@@ -316,7 +317,7 @@ pub fn cli(rest: &[&str]) -> i32 {
         i += 1;
     }
     if let Some(p) = &prof {
-        if !profile::exists(p) { eprintln!("nest: нет профиля «{p}»"); return 1; }
+        if !profile::exists(p) { eprintln!("{NAME}: нет профиля «{p}»"); return 1; }
     }
     let lvl = prof.as_deref();
     let r = match pos.as_slice() {
@@ -324,11 +325,11 @@ pub fn cli(rest: &[&str]) -> i32 {
         ["set", key, json] => set(key, json, lvl).map(|_| sync_for(lvl)),
         ["rm", key] => rm(key, lvl).map(|_| sync_for(lvl)),
         ["sync"] => { sync_for(None); Ok(()) }
-        _ => Err(format!("не понял: nest settings {}\n  nest settings [--profile П] | set <ключ> <json> | rm <ключ> | sync", rest.join(" "))),
+        _ => Err(format!("не понял: {NAME} settings {}\n  {NAME} settings [--profile П] | set <ключ> <json> | rm <ключ> | sync", rest.join(" "))),
     };
     match r {
         Ok(()) => 0,
-        Err(e) => { eprintln!("nest: settings: {e}"); 1 }
+        Err(e) => { eprintln!("{NAME}: settings: {e}"); 1 }
     }
 }
 

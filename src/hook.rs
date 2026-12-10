@@ -11,6 +11,7 @@
 //   PostToolUse → работает (разрешили, продолжил) · Stop → готово · StopFailure (ошибка API) → готово с
 //   ошибкой, а лимит подписки — запись «лимит исчерпан» в «Нужно тебе» · SessionEnd → файл удалён
 //   Notification: permission_prompt (не ответил ~6 с) / вопрос → уведомление
+use crate::util::NAME;
 use crate::reg;
 use crate::state::{self, Agent, St};
 use crate::util::{clip, fire, now};
@@ -59,7 +60,7 @@ fn nested(pid: u32) -> bool {
 /// Уведомление; важное («ждёт тебя») запоминаем по номеру, чтобы потом закрыть самим:
 /// critical в dunst сам не исчезает и висел бы, даже когда ответ уже дан.
 fn notify(a: &mut Agent, title: &str, body: &str, urgent: bool) {
-    let tag = format!("string:x-dunst-stack-tag:nest-{}", a.session);
+    let tag = format!("string:x-dunst-stack-tag:{NAME}-{}", a.session);
     let t = format!("{} ({}): {title}", a.name(), a.profile());
     // body — текст агента: цитатой и коротко (elicitation_dialog раньше уходил целиком)
     let body = &format!("агент: {}", crate::util::quote(body, 300));
@@ -67,7 +68,7 @@ fn notify(a: &mut Agent, title: &str, body: &str, urgent: bool) {
         crate::util::notify(&crate::util::Note { title: &t, body, urg: Some(crate::util::Urg::Normal), icon: Some("utilities-terminal"), tag: Some(&tag) });
         return;
     }
-    let Some(mut c) = crate::util::notify_cmd(&["-p", "-a", "nest", "-i", "utilities-terminal", "-u", "critical", "-h", &tag, &t, body]) else { return };
+    let Some(mut c) = crate::util::notify_cmd(&["-p", "-a", NAME, "-i", "utilities-terminal", "-u", "critical", "-h", &tag, &t, body]) else { return };
     let out = c.stderr(std::process::Stdio::null()).output();
     if let Some(id) = out.ok().and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok()) {
         a.nid = id;

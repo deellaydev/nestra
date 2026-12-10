@@ -7,6 +7,7 @@
 //   Codex              — [mcp_servers.<имя>] в CODEX_HOME/config.toml и <папка>/.codex/config.toml
 // Значения env, headers, токены и аргументы не читаем в вывод — только имя сервера, тип (stdio/http/sse)
 // и ИМЕНА ключей env/headers (чтобы было видно, что серверу нужно).
+use crate::util::NAME;
 use crate::profile::Account;
 use crate::reg;
 use crate::util::{expand, tilde};
@@ -327,7 +328,7 @@ pub fn user_marked(a: &Account) -> Vec<Server> {
     let mut list = user(a);
     let ours = crate::mcpsync::managed(a);
     for s in list.iter_mut().filter(|s| ours.contains(&s.name)) {
-        s.note = if s.note.is_empty() { "от nest".into() } else { format!("{}, от nest", s.note) };
+        s.note = if s.note.is_empty() { format!("от {NAME}") } else { format!("{}, от {NAME}", s.note) };
     }
     list
 }
@@ -375,13 +376,13 @@ pub fn cli(rest: &[&str]) -> i32 {
     let prof = match rest {
         [] => None,
         ["--profile", p] => Some(p.to_string()),
-        _ => { eprintln!("nest mcp [--profile П]"); return 2; }
+        _ => { eprintln!("{NAME} mcp [--profile П]"); return 2; }
     };
     if let Some(p) = &prof {
-        if !crate::profile::exists(p) { eprintln!("nest: нет профиля «{p}»"); return 1; }
+        if !crate::profile::exists(p) { eprintln!("{NAME}: нет профиля «{p}»"); return 1; }
     }
     for l in report(prof.as_deref()) { println!("{l}"); }
-    println!("общий для всех аккаунтов: nest mcp add <имя> [--profile П] -- <команда> <аргументы…> (или --url); \
-              только бот или проект — claude mcp add -s project … в его папке. Значения ключей nest не показывает.");
+    println!("общий для всех аккаунтов: {NAME} mcp add <имя> [--profile П] -- <команда> <аргументы…> (или --url); \
+              только бот или проект — claude mcp add -s project … в его папке. Значения ключей {NAME} не показывает.");
     0
 }

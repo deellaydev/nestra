@@ -18,6 +18,7 @@
 //   ними запускается через `nest mcp run --profile П <имя>` (подставляет env и делает exec), заголовки http у
 //   Claude — через headersHelper `nest mcp headers …`, у Codex — env_http_headers (только ${VAR}).
 //   Когда: `nest setup`, `nest account add`, `nest mcp add|rm|sync` и перед каждым запуском агента через nest.
+use crate::util::NAME;
 use crate::profile::{self, Account};
 use crate::rules::conf_dir;
 use crate::util::{data_dir, state_dir, tilde};
@@ -58,7 +59,7 @@ fn level(profile: Option<&str>) -> String {
 /// Серверы уровня: имя → описание (битые файлы — предупреждение в stderr и пропуск).
 pub fn list(profile: Option<&str>) -> BTreeMap<String, Value> {
     let (out, bad) = list_checked(profile);
-    for b in bad { eprintln!("nest: {b}"); }
+    for b in bad { eprintln!("{NAME}: {b}"); }
     out
 }
 
@@ -160,7 +161,7 @@ fn resolve(r: &Ref, profile: &str) -> Result<String, String> {
         Ref::Lit(s) => Ok(s.clone()),
         Ref::Var(v) => std::env::var(v).map_err(|_| format!("нет переменной {v} в окружении агента")),
         Ref::Secret(k) => first_line(&secrets_dir(profile).join(k))
-            .map_err(|_| format!("нет секрета {k} у профиля {profile} — владелец: nest mcp secret {k} --profile {profile}")),
+            .map_err(|_| format!("нет секрета {k} у профиля {profile} — владелец: {NAME} mcp secret {k} --profile {profile}")),
         Ref::File(f) => first_line(&crate::util::expand(f)),
         Ref::Bad(w) => Err(w.clone()),
     }
@@ -287,7 +288,7 @@ fn sync_claude(acc: &Account, remove: bool, notes: &mut Vec<String>) -> Result<(
                 Some(cur) if rec.get(name) == Some(cur) => {
                     servers.insert(name.clone(), w.clone()); changed.push(format!("~{name}")); new_rec.insert(name.clone(), w.clone());
                 }
-                Some(_) if rec.contains_key(name) => warn.push(format!("{name}: изменён в аккаунте вручную — nest его больше не трогает")),
+                Some(_) if rec.contains_key(name) => warn.push(format!("{name}: изменён в аккаунте вручную — {NAME} его больше не трогает")),
                 Some(_) => warn.push(format!("{name}: у аккаунта свой сервер с этим именем — он и остаётся")),
             }
         }
@@ -418,7 +419,7 @@ fn sync_codex(acc: &Account, remove: bool, notes: &mut Vec<String>) -> Result<()
     let mut out = pre;
     if !block.is_empty() {
         if !out.is_empty() && !out.ends_with("\n\n") { out.push_str(if out.ends_with('\n') { "\n" } else { "\n\n" }); }
-        out.push_str(&format!("{BEGIN} — общие MCP-серверы nest (nest mcp); правит nest, свои пиши вне блока\n{block}{END}\n"));
+        out.push_str(&format!("{BEGIN} — общие MCP-серверы {NAME} ({NAME} mcp); правит {NAME}, свои пиши вне блока\n{block}{END}\n"));
     } else {
         while out.ends_with("\n\n") { out.pop(); }
     }
@@ -445,13 +446,13 @@ pub fn managed(acc: &Account) -> BTreeSet<String> {
 pub fn sync(acc: &Account, remove: bool) -> Vec<String> {
     let mut notes = Vec::new();
     let r = if acc.agent == "codex" { sync_codex(acc, remove, &mut notes) } else { sync_claude(acc, remove, &mut notes) };
-    if let Err(e) = r { notes.push(format!("nest: MCP: {e}")); }
+    if let Err(e) = r { notes.push(format!("{NAME}: MCP: {e}")); }
     notes
 }
 
 pub fn sync_print(acc: &Account, remove: bool) {
     for n in sync(acc, remove) {
-        if n.starts_with("внимание") || n.starts_with("nest:") { eprintln!("{n}"); } else { println!("{n}"); }
+        if n.starts_with("внимание") || n.starts_with(&format!("{NAME}:")) { eprintln!("{n}"); } else { println!("{n}"); }
     }
 }
 
@@ -582,7 +583,7 @@ pub fn review(name: &str, spec: &Value, prof: Option<&str>) -> Vec<String> {
                 Ref::Secret(s) => {
                     let missing: Vec<&String> = profiles.iter().filter(|p| !secrets_dir(p).join(&s).is_file()).collect();
                     out.push(format!("{what} {key} ← секрет профиля {s}{}", if missing.is_empty() { String::new() } else {
-                        format!(" — ! нет у: {} (nest mcp secret {s} --profile …)", missing.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")) }));
+                        format!(" — ! нет у: {} ({NAME} mcp secret {s} --profile …)", missing.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")) }));
                     if k == "headers" { out.push("  (у Codex заголовок из секрета не подключить — только у Claude)".into()); }
                 }
                 Ref::Bad(w) => out.push(format!("! {what} {key}: {w}")),
@@ -603,7 +604,7 @@ fn file_note(p: &Path) -> String {
 fn confirm(q: &str, yes: bool) -> bool {
     if yes { return true; }
     if !std::io::stdin().is_terminal() {
-        eprintln!("nest: нужно подтверждение — запусти в терминале или с -y (после проверки)");
+        eprintln!("{NAME}: нужно подтверждение — запусти в терминале или с -y (после проверки)");
         return false;
     }
     print!("{q} [y/N] ");
@@ -618,29 +619,29 @@ fn confirm(q: &str, yes: bool) -> bool {
 /// `nest mcp run --profile П <имя>`: подставить env из ссылок и exec команды сервера. Сообщения — только в stderr
 /// (stdout у stdio-сервера — протокол).
 fn run(profile: &str, name: &str) -> i32 {
-    let Some(spec) = wanted(profile).remove(name) else { eprintln!("nest mcp run: нет сервера «{name}» у профиля {profile}"); return 1; };
+    let Some(spec) = wanted(profile).remove(name) else { eprintln!("{NAME} mcp run: нет сервера «{name}» у профиля {profile}"); return 1; };
     let mut cmd = std::process::Command::new(spec["command"].as_str().unwrap_or(""));
     cmd.args(args_of(&spec));
     for (k, r) in obj(&spec, "env") {
         match resolve(&r, profile) {
             Ok(v) => { cmd.env(k, v); }
-            Err(e) => { eprintln!("nest mcp run {name}: {k}: {e}"); return 1; }
+            Err(e) => { eprintln!("{NAME} mcp run {name}: {k}: {e}"); return 1; }
         }
     }
     use std::os::unix::process::CommandExt;
     let e = cmd.exec();
-    eprintln!("nest mcp run {name}: {e}");
+    eprintln!("{NAME} mcp run {name}: {e}");
     127
 }
 
 /// `nest mcp headers --profile П <имя>` — headersHelper Claude: JSON заголовков в stdout (его читает Claude).
 fn headers(profile: &str, name: &str) -> i32 {
-    let Some(spec) = wanted(profile).remove(name) else { eprintln!("nest mcp headers: нет сервера «{name}»"); return 1; };
+    let Some(spec) = wanted(profile).remove(name) else { eprintln!("{NAME} mcp headers: нет сервера «{name}»"); return 1; };
     let mut m = Map::new();
     for (k, r) in obj(&spec, "headers") {
         match resolve(&r, profile) {
             Ok(v) => { m.insert(k.clone(), json!(v)); }
-            Err(e) => { eprintln!("nest mcp headers {name}: {k}: {e}"); return 1; }
+            Err(e) => { eprintln!("{NAME} mcp headers {name}: {k}: {e}"); return 1; }
         }
     }
     println!("{}", Value::Object(m));
@@ -744,7 +745,7 @@ fn add(name: &str, a: &Args) -> Result<(), String> {
         let t = if a.typ.is_empty() { "http" } else { a.typ.as_str() };
         json!({"type": t, "url": a.url})
     } else {
-        let Some((c, args)) = a.cmd.split_first() else { return Err("нужна команда: nest mcp add <имя> -- <команда> <аргументы…> или --url".into()) };
+        let Some((c, args)) = a.cmd.split_first() else { return Err(format!("нужна команда: {NAME} mcp add <имя> -- <команда> <аргументы…> или --url")) };
         if !a.headers.is_empty() { return Err("--header — для http".into()); }
         json!({"type": "stdio", "command": c, "args": args})
     };
@@ -791,7 +792,7 @@ pub fn levels_report(p: &str) -> Vec<String> {
         let l = list(lvl);
         out.push(format!("  {title} — {}{}", tilde(&store(lvl)), if l.is_empty() { ": нет" } else { "" }));
         for (n, s) in &l {
-            let mut line = format!("    nest     {n} {} · {}", kind(s), describe(s));
+            let mut line = format!("    {NAME}     {n} {} · {}", kind(s), describe(s));
             let keys: Vec<String> = ["env", "headers"].iter().flat_map(|k| obj(s, k).into_iter().map(|(k, r)| match r {
                 Ref::Secret(_) => format!("{k}←секрет"), Ref::Var(v) => format!("{k}←${v}"), Ref::File(_) => format!("{k}←файл"), _ => k.clone(),
             })).collect();
@@ -813,7 +814,7 @@ pub fn summary(profile: &str) -> String {
 pub fn cli(cmd: &str, rest: &[&str]) -> i32 {
     let a = match parse(rest) {
         Ok(a) => a,
-        Err(e) => { eprintln!("nest: mcp: {e}"); return 2; }
+        Err(e) => { eprintln!("{NAME}: mcp: {e}"); return 2; }
     };
     let prof = a.profile.as_deref();
     let r = match (cmd, a.pos.as_slice()) {
@@ -823,10 +824,10 @@ pub fn cli(cmd: &str, rest: &[&str]) -> i32 {
         ("secret", [key]) => secret(key, prof.unwrap_or(profile::DEFAULT), a.rm),
         ("run", [name]) => return run(prof.unwrap_or(profile::DEFAULT), name),
         ("headers", [name]) => return headers(prof.unwrap_or(profile::DEFAULT), name),
-        _ => Err(format!("не понял: nest mcp {cmd} {}", rest.join(" "))),
+        _ => Err(format!("не понял: {NAME} mcp {cmd} {}", rest.join(" "))),
     };
     match r {
         Ok(()) => 0,
-        Err(e) => { eprintln!("nest: mcp: {e}"); 1 }
+        Err(e) => { eprintln!("{NAME}: mcp: {e}"); 1 }
     }
 }

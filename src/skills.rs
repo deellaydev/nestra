@@ -16,6 +16,7 @@
 //   установка ходит в сеть).
 // Перед установкой скилла nest печатает отчёт проверки (скрипты, сеть, установка пакетов, хуки,
 // allowed-tools, `!`-команды, ссылки) и спрашивает. Сами файлы скилла — данные: nest их не исполняет.
+use crate::util::NAME;
 use crate::profile::{self, Account};
 use crate::rules::conf_dir;
 use crate::util::{now, stamp, state_dir, tilde};
@@ -262,7 +263,7 @@ fn read_source(profile: Option<&str>, name: &str) -> Option<Source> {
 }
 
 fn write_source(profile: Option<&str>, name: &str, s: &Source) -> Result<(), String> {
-    let text = format!("# откуда скилл (nest skills update берёт отсюда)\nurl={}\npath={}\nref={}\ncommit={}\nadded={}\n",
+    let text = format!("# откуда скилл ({NAME} skills update берёт отсюда)\nurl={}\npath={}\nref={}\ncommit={}\nadded={}\n",
         s.url, s.path, s.git_ref, s.commit, s.added);
     let f = source_file(profile, name);
     fs::write(&f, text).map_err(|e| format!("{}: {e}", f.display()))
@@ -500,7 +501,7 @@ fn print_review(dir: &Path) {
 pub(crate) fn confirm(q: &str, yes: bool) -> bool {
     if yes { return true; }
     if !std::io::stdin().is_terminal() {
-        eprintln!("nest: нужно подтверждение — запусти в терминале или с -y (после проверки)");
+        eprintln!("{NAME}: нужно подтверждение — запусти в терминале или с -y (после проверки)");
         return false;
     }
     print!("{q} [y/N] ");
@@ -573,7 +574,7 @@ pub fn cli(rest: &[&str]) -> i32 {
     };
     let a = match parse(tail) {
         Ok(a) => a,
-        Err(e) => { eprintln!("nest: skills: {e}"); return 2; }
+        Err(e) => { eprintln!("{NAME}: skills: {e}"); return 2; }
     };
     let prof = a.profile.as_deref();
     let r = match (cmd, a.pos.as_slice()) {
@@ -583,7 +584,7 @@ pub fn cli(rest: &[&str]) -> i32 {
             let mut res = Ok(());
             for lvl in levels() {
                 for name in list(lvl.as_deref()).keys() {
-                    if let Err(e) = update(name, lvl.as_deref(), a.yes) { eprintln!("nest: {name}: {e}"); res = Err(String::new()); }
+                    if let Err(e) = update(name, lvl.as_deref(), a.yes) { eprintln!("{NAME}: {name}: {e}"); res = Err(String::new()); }
                 }
             }
             res
@@ -596,12 +597,12 @@ pub fn cli(rest: &[&str]) -> i32 {
             else { print_review(&d); Ok(()) }
         }
         ("sync", []) => { sync_all_print(); Ok(()) }
-        _ => Err(format!("не понял: nest skills {}", rest.join(" "))),
+        _ => Err(format!("не понял: {NAME} skills {}", rest.join(" "))),
     };
     match r {
         Ok(()) => 0,
         Err(e) if e.is_empty() => 1,
-        Err(e) => { eprintln!("nest: skills: {e}"); 1 }
+        Err(e) => { eprintln!("{NAME}: skills: {e}"); 1 }
     }
 }
 
@@ -625,7 +626,7 @@ fn add(url: &str, what: &str, prof: Option<&str>, git_ref: &str, yes: bool) -> R
     if !valid(&name) { return Err(format!("имя «{name}» — только a-z, 0-9, «-»")); }
     let dest = store(prof).join(&name);
     if dest.exists() {
-        return Err(format!("«{name}» уже есть ({}) — обновить: nest skills update {name}", tilde(&dest)));
+        return Err(format!("«{name}» уже есть ({}) — обновить: {NAME} skills update {name}", tilde(&dest)));
     }
     let path = rel(&repo, &dir);
     println!("\nскилл «{name}» — {} @ {} ({})", path, &commit[..commit.len().min(7)], level(prof));
@@ -726,7 +727,7 @@ fn show() {
         if !dir.is_dir() { println!("  {:<16} папки нет", acc.name); continue; }
         let r = link(&acc, false, true);
         let mut s = format!("  {:<16} {} · подключено {}", acc.name, tilde(&dir.join("skills")), r.linked);
-        if !r.changed.is_empty() { s.push_str(&format!(" · ждёт nest skills sync: {}", r.changed.join(" "))); }
+        if !r.changed.is_empty() { s.push_str(&format!(" · ждёт {NAME} skills sync: {}", r.changed.join(" "))); }
         if !r.own.is_empty() { s.push_str(&format!(" · свои: {}", r.own.join(", "))); }
         if !r.conflicts.is_empty() { s.push_str(&format!(" · занято своим (свой побеждает): {}", r.conflicts.join(", "))); }
         println!("{s}");
@@ -770,7 +771,7 @@ fn plugins(profile: Option<&str>) -> Vec<Plugin> {
 fn save_plugins(profile: Option<&str>, list: &[Plugin]) -> Result<(), String> {
     let f = plugins_file(profile);
     if let Some(d) = f.parent() { let _ = fs::create_dir_all(d); }
-    let mut s = String::from("# плагины Claude для всех аккаунтов (nest plugins): «плагин@маркетплейс [источник маркетплейса]»\n");
+    let mut s = format!("# плагины Claude для всех аккаунтов ({NAME} plugins): «плагин@маркетплейс [источник маркетплейса]»\n");
     for p in list {
         let mut l = p.id.clone();
         for (k, v) in [("", &p.source), ("market=", &p.market), ("pin=", &p.pin)] {
@@ -923,7 +924,7 @@ fn pin_market(acc: &Account, p: &Plugin, sha: &str) -> Result<(), String> {
     let market = p.id.rsplit_once('@').map(|x| x.1).unwrap_or("");
     // уже закреплён: ref в источнике = sha и клон на нём (просто «клон на sha» — не закреплён: refresh сдвинет)
     if known(acc, market).is_some_and(|k| k["source"]["ref"] == sha) && market_head(acc, market) == sha { return Ok(()); }
-    let url = market_url(Some(acc), p).ok_or_else(|| format!("маркетплейс «{market}»: не git — закрепить нечем (nest plugins add {} --source owner/repo)", p.id))?;
+    let url = market_url(Some(acc), p).ok_or_else(|| format!("маркетплейс «{market}»: не git — закрепить нечем ({NAME} plugins add {} --source owner/repo)", p.id))?;
     // Claude Code сверяет `marketplace add` с записью extraKnownMarketplaces в settings.json и отказывает при
     // расхождении — поэтому сначала запись (источник с ref = sha), потом add тем же источником.
     let src = match url.strip_prefix("https://github.com/") {
@@ -978,14 +979,14 @@ pub fn sync_plugins(acc: &Account, remove: bool) -> Vec<String> {
                 if let Err(e) = pin_market(acc, p, &p.market) { notes.push(format!("{}: {}: закрепить каталог: {e}", acc.name, p.id)); }
             }
             if !p.pin.is_empty() && sha != p.pin {
-                notes.push(format!("внимание: {}: {} стоит {} — закреплён {} (обновили мимо nest?) — nest plugins update {}",
+                notes.push(format!("внимание: {}: {} стоит {} — закреплён {} (обновили мимо {NAME}?) — {NAME} plugins update {}",
                     acc.name, p.id, sha.get(..12).unwrap_or("?"), &p.pin[..12], p.id));
             }
             notes.extend(auto_off(acc, &market));
             continue;
         }
         if known(acc, &market).is_none() && market_source(p).is_empty() {
-            notes.push(format!("{}: маркетплейс «{market}» не подключён и источник не задан (nest plugins add {} --source owner/repo)", acc.name, p.id));
+            notes.push(format!("{}: маркетплейс «{market}» не подключён и источник не задан ({NAME} plugins add {} --source owner/repo)", acc.name, p.id));
             continue;
         }
         // каталог: на закреплённом коммите; не закреплён — на том, что сейчас (add/known)
@@ -1003,7 +1004,7 @@ pub fn sync_plugins(acc: &Account, remove: bool) -> Vec<String> {
                 }
                 if !p.pin.is_empty() && sha != p.pin {
                     // каталог ссылается на ветку репозитория плагина, а не на коммит — Claude взял её свежий коммит
-                    notes.push(format!("внимание: {}: {} поставился {} — закреплён {} (каталог не задаёт коммит плагина) — nest plugins update {}",
+                    notes.push(format!("внимание: {}: {} поставился {} — закреплён {} (каталог не задаёт коммит плагина) — {NAME} plugins update {}",
                         acc.name, p.id, sha.get(..12).unwrap_or("?"), &p.pin[..12], p.id));
                 }
             }
@@ -1123,7 +1124,7 @@ fn plugin_update(id: &str, prof: Option<&str>, yes: bool) -> Result<(), String> 
         None => match lvl_of(None) {
             Some(p) => (None, p),
             None => profile::all().into_iter().find_map(|q| lvl_of(Some(&q.name)).map(|p| (Some(q.name), p)))
-                .ok_or_else(|| format!("{id} нет в списках (nest plugins add {id})"))?,
+                .ok_or_else(|| format!("{id} нет в списках ({NAME} plugins add {id})"))?,
         },
     };
     let (name, market) = id.split_once('@').ok_or("нужно плагин@маркетплейс")?;
@@ -1132,7 +1133,7 @@ fn plugin_update(id: &str, prof: Option<&str>, yes: bool) -> Result<(), String> 
     let first = accs.iter().find(|a| installed(a).contains(id));
     let old_market = if p.market.is_empty() { first.map(|a| market_head(a, market)).unwrap_or_default() } else { p.market.clone() };
     let old_pin = if p.pin.is_empty() { first.map(|a| installed_sha(a, id)).unwrap_or_default() } else { p.pin.clone() };
-    let murl = market_url(first.or(accs.first()), &p).ok_or_else(|| format!("маркетплейс «{market}»: адрес git неизвестен (nest plugins add {id} --source owner/repo)"))?;
+    let murl = market_url(first.or(accs.first()), &p).ok_or_else(|| format!("маркетплейс «{market}»: адрес git неизвестен ({NAME} plugins add {id} --source owner/repo)"))?;
     println!("маркетплейс {market}: {murl}");
     let mdir = mirror(&murl)?;
     let new_market = resolve(&mdir, "")?;
@@ -1177,7 +1178,7 @@ fn plugin_update(id: &str, prof: Option<&str>, yes: bool) -> Result<(), String> 
         };
         match step() {
             Ok(sha) if sha == new_pin => println!("{}: {id} → {}", acc.name, &new_pin[..12]),
-            Ok(sha) => { ok = false; eprintln!("внимание: {}: поставился {} вместо показанного {} (автор успел обновить?) — закреплено показанное, повтори nest plugins update {id}", acc.name, sha.get(..12).unwrap_or("?"), &new_pin[..12]); }
+            Ok(sha) => { ok = false; eprintln!("внимание: {}: поставился {} вместо показанного {} (автор успел обновить?) — закреплено показанное, повтори {NAME} plugins update {id}", acc.name, sha.get(..12).unwrap_or("?"), &new_pin[..12]); }
             Err(e) => { ok = false; eprintln!("{}: {id}: {e}", acc.name); }
         }
         if let Some(n) = auto_off(acc, market) { println!("{n}"); }
@@ -1231,7 +1232,7 @@ pub fn plugins_cli(rest: &[&str]) -> i32 {
     };
     let a = match parse(tail) {
         Ok(a) => a,
-        Err(e) => { eprintln!("nest: plugins: {e}"); return 2; }
+        Err(e) => { eprintln!("{NAME}: plugins: {e}"); return 2; }
     };
     let prof = a.profile.as_deref();
     match (cmd, a.pos.as_slice()) {
@@ -1239,15 +1240,15 @@ pub fn plugins_cli(rest: &[&str]) -> i32 {
         ("sync", []) => plugins_sync_all(),
         ("update", [id]) => match plugin_update(id, prof, a.yes) {
             Ok(()) => 0,
-            Err(e) => { eprintln!("nest: plugins: {e}"); 1 }
+            Err(e) => { eprintln!("{NAME}: plugins: {e}"); 1 }
         },
         ("add", [id]) => {
-            if !id.contains('@') { eprintln!("nest: нужно плагин@маркетплейс (например superpowers@claude-plugins-official)"); return 2; }
+            if !id.contains('@') { eprintln!("{NAME}: нужно плагин@маркетплейс (например superpowers@claude-plugins-official)"); return 2; }
             let mut list = plugins(prof);
             if list.iter().any(|p| p.id == *id) { println!("{id} уже в списке ({})", level(prof)); }
             else {
                 list.push(Plugin { id: id.clone(), source: a.source.clone(), market: String::new(), pin: String::new() });
-                if let Err(e) = save_plugins(prof, &list) { eprintln!("nest: {e}"); return 1; }
+                if let Err(e) = save_plugins(prof, &list) { eprintln!("{NAME}: {e}"); return 1; }
                 println!("{id} — в списке ({}), ставлю в аккаунты…", level(prof));
             }
             plugins_sync_all()
@@ -1256,12 +1257,12 @@ pub fn plugins_cli(rest: &[&str]) -> i32 {
             let mut list = plugins(prof);
             let n = list.len();
             list.retain(|p| p.id != *id);
-            if list.len() == n { eprintln!("nest: {id} нет в списке ({})", level(prof)); return 1; }
-            if let Err(e) = save_plugins(prof, &list) { eprintln!("nest: {e}"); return 1; }
-            println!("{id} убран из списка ({}); у аккаунтов убираю то, что ставил nest", level(prof));
+            if list.len() == n { eprintln!("{NAME}: {id} нет в списке ({})", level(prof)); return 1; }
+            if let Err(e) = save_plugins(prof, &list) { eprintln!("{NAME}: {e}"); return 1; }
+            println!("{id} убран из списка ({}); у аккаунтов убираю то, что ставил {NAME}", level(prof));
             plugins_sync_all()
         }
-        _ => { eprintln!("nest: не понял: nest plugins {}", rest.join(" ")); 2 }
+        _ => { eprintln!("{NAME}: не понял: {NAME} plugins {}", rest.join(" ")); 2 }
     }
 }
 

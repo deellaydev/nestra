@@ -1,4 +1,5 @@
 // Рабочие пространства: создать (в папке или в новом git worktree), открыть окно, закрыть.
+use crate::util::NAME;
 use crate::reg::{self, Ws};
 use crate::tmux;
 use crate::util::{expand, now, trust};
@@ -233,7 +234,7 @@ pub fn wake(name: &str) -> Result<(), String> {
     if matches!(kind, Kind::Cmd(_)) && crate::profile::isolated(&w.profile_name()) { return Err(NO_CMD.into()); }
     let acc = w.account();
     if kind.has_hooks() && acc.is_none() {
-        return Err(format!("аккаунта «{}» больше нет (nest account list)", w.account_name()));
+        return Err(format!("аккаунта «{}» больше нет ({NAME} account list)", w.account_name()));
     }
     // пространства, созданные до этой правки; общая история — чтобы --resume нашёл разговор с другого аккаунта
     if let Some(a) = &acc { trust(&w.dir, a); let _ = crate::profile::share_history(a); }
@@ -312,7 +313,7 @@ pub fn sleep(name: &str) {
     let live = crate::pty::alive(name);
     crate::pty::kill(name);
     crate::state::forget_ws(name);
-    if live { crate::watch::report(name, "усыплён (nest wake — поднять)"); }
+    if live { crate::watch::report(name, &format!("усыплён ({NAME} wake — поднять)")); }
     crate::gc::spawn(name); // worktree отработал и ветка влита — убрать
 }
 
@@ -321,13 +322,13 @@ pub fn sleep(name: &str) {
 pub fn sleep_quiet(name: &str) {
     crate::pty::kill(name);
     crate::state::forget_ws(name);
-    crate::watch::event(name, "усыплён по простою (nest wake — поднять)");
+    crate::watch::event(name, &format!("усыплён по простою ({NAME} wake — поднять)"));
     crate::gc::spawn(name);
 }
 
 /// Удалить из списка совсем. Папка и worktree на диске остаются; агенты бота — тоже.
 pub fn forget(name: &str) {
-    crate::watch::report(name, "удалён из nest");
+    crate::watch::report(name, &format!("удалён из {NAME}"));
     crate::pty::kill(name);
     crate::state::forget_ws(name);
     reg::remove(name);
@@ -338,13 +339,13 @@ pub fn open(name: &str) {
     // агенту в держателе — tmux-вид (панель с nest attach), если его нет (новый воркер, tmux-сервер убит)
     let up = if crate::pty::alive(name) { Ok(()) } else { wake(name) }.and_then(|_| crate::pty::ensure_view(name));
     if let Err(e) = up {
-        crate::util::notify(&crate::util::Note { title: "nest", body: &e, urg: None, icon: None, tag: None });
+        crate::util::notify(&crate::util::Note { title: NAME, body: &e, urg: None, icon: None, tag: None });
         return;
     }
     // фон терминала — до attach (OSC 11), дальше exec: окно закроется вместе с tmux, возвращать некуда
     let mut argv: Vec<String> = vec!["sh".into(), "-c".into(), "printf %s \"$0\"; exec \"$@\"".into(), tmux::osc_bg(true)];
     argv.extend(tmux::attach_argv(name));
-    window(&format!("nest: {name}"), argv);
+    window(&format!("{NAME}: {name}"), argv);
 }
 
 /// Окно класса nest-ws с этим заголовком: есть — перейти к нему, нет — alacritty с argv.

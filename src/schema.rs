@@ -1,4 +1,5 @@
 // Версия данных nest (<data>/version) и миграции N → N+1 (docs/nest-app-design.md «Данные и миграции»).
+use crate::util::NAME;
 use std::fs;
 use std::path::{Component, Path};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -62,14 +63,14 @@ pub fn ensure_with(data: &Path, migs: &[Migration], target: u32) -> Result<(), S
 fn read(data: &Path) -> Result<Option<u32>, String> {
     let p = data.join("version");
     match fs::read_to_string(&p) {
-        Ok(s) => s.trim().parse().map(Some).map_err(|_| format!("{}: не число — испорчен файл версии данных; если nest не обновлялся — удали его", p.display())),
+        Ok(s) => s.trim().parse().map(Some).map_err(|_| format!("{}: не число — испорчен файл версии данных; если {NAME} не обновлялся — удали его", p.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("{}: {e}", p.display())),
     }
 }
 
 fn too_new(v: u32, schema: u32) -> String {
-    format!("данные nest версии {v}, а эта программа знает только до {schema} — обнови nest (ничего не записано)")
+    format!("данные {NAME} версии {v}, а эта программа знает только до {schema} — обнови {NAME} (ничего не записано)")
 }
 
 /// <data>/version.lock под flock: один мигрирующий nest, занято — ждём до 30 с. Файл не удаляем; замок снимает
@@ -85,7 +86,7 @@ impl Lock {
             match f.try_lock() {
                 Ok(()) => return Ok(Lock { _f: f }),
                 Err(fs::TryLockError::WouldBlock) if Instant::now() < until => std::thread::sleep(Duration::from_millis(100)),
-                Err(fs::TryLockError::WouldBlock) => return Err(format!("{} занят больше 30 с — другой nest обновляет данные", p.display())),
+                Err(fs::TryLockError::WouldBlock) => return Err(format!("{} занят больше 30 с — другой {NAME} обновляет данные", p.display())),
                 Err(fs::TryLockError::Error(e)) => return Err(format!("{}: {e}", p.display())),
             }
         }
@@ -215,7 +216,7 @@ mod tests {
         let before = snap(&d);
         assert_eq!(check(&d), Check::TooNew(SCHEMA + 1));
         let e = ensure(&d).unwrap_err();
-        assert!(e.contains("обнови nest") && e.contains(&(SCHEMA + 1).to_string()) && e.contains(&SCHEMA.to_string()), "{e}");
+        assert!(e.contains(&format!("обнови {NAME}")) && e.contains(&(SCHEMA + 1).to_string()) && e.contains(&SCHEMA.to_string()), "{e}");
         assert_eq!(snap(&d), before, "ничего не записано");
         // испорченный version — тоже отказ, а не миграция с нуля
         fs::write(d.join("version"), "мусор").unwrap();

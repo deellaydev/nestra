@@ -1,5 +1,6 @@
 // iso без DelyOS (сборка без --features delyos, «для людей»): пользователей ag-* и службы нет — те же
 // сигнатуры, что у iso.rs, с его поведением для владельца без изолированных профилей: обычные файлы и Command.
+use crate::util::NAME;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -102,7 +103,7 @@ pub fn hangup(_list: &[(String, u32)]) {}
 pub fn git_cli(args: &[&str]) -> i32 {
     match Command::new("git").args(args).status() {
         Ok(s) => s.code().unwrap_or(1),
-        Err(e) => { eprintln!("nest git: {e}"); 1 }
+        Err(e) => { eprintln!("{NAME} git: {e}"); 1 }
     }
 }
 

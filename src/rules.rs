@@ -57,9 +57,9 @@ fn draft_profile(p: &Profile) -> String {
     // MCP бота/проекта подключают сами агенты; общие для всех аккаунтов — `nest mcp add` (mcpsync.rs)
     s.push_str(&format!("\
 - MCP-серверы: только для этого бота или проекта — `claude mcp add -s project …` в его папке (.mcp.json;
-  боты профиля — в {}); для всех аккаунтов профиля — `nest mcp add <имя> --profile <профиль> -- <команда>`
+  боты профиля — в {}); для всех аккаунтов профиля — `{NAME} mcp add <имя> --profile <профиль> -- <команда>`
   (проверка и вопрос — владельцу; сам `-s user` и config.toml не правь). Токены и ключи MCP вводит владелец: не проси их в чате и не пиши значения в файлы сам —
-  оставь имя переменной (env/headers) и скажи владельцу, куда вписать. Кто что подключил — `nest mcp`.
+  оставь имя переменной (env/headers) и скажи владельцу, куда вписать. Кто что подключил — `{NAME} mcp`.
 ", p.bots));
     s
 }
@@ -110,14 +110,15 @@ fn note_old_copy() {
     let _ = fs::write(&mark, "");
     crate::inbox::add("nest-rules", "общие правила теперь из delyos", &format!(
         "Общие правила агентов теперь из репозитория delyos ({}). В {} — старая копия общих правил (начинается с «{HEAD}»), \
-nest её не добавляет. Файл можно удалить или оставить в нём только дополнения этой машины (без этого заголовка).",
+{NAME} её не добавляет. Файл можно удалить или оставить в нём только дополнения этой машины (без этого заголовка).",
         tilde(&system_file()), tilde(&file(None))));
 }
 
 fn common_now() -> String {
     let sys = fs::read_to_string(system_file()).unwrap_or_default();
     let (text, old) = common(&sys, &fs::read_to_string(file(None)).unwrap_or_default());
-    if old { note_old_copy(); }
+    // старая копия общих правил бывает только у DelyOS (системные правила — из delyos)
+    if old && cfg!(feature = "delyos") { note_old_copy(); }
     text
 }
 
@@ -188,7 +189,7 @@ pub fn sync_all(remove: bool) -> i32 {
         match sync(&acc, remove) {
             Ok(true) => println!("правила: {} ({})", tilde(&target(&acc)), acc.name),
             Ok(false) => {}
-            Err(e) => { eprintln!("nest: {e}"); code = 1; }
+            Err(e) => { eprintln!("{NAME}: {e}"); code = 1; }
         }
         if acc.agent == "codex" && acc.config_dir().join("AGENTS.override.md").is_file() {
             eprintln!("внимание: {} есть AGENTS.override.md — Codex читает его вместо AGENTS.md", tilde(&acc.config_dir()));
@@ -209,12 +210,12 @@ pub fn cli(rest: &[&str]) -> i32 {
             ("show", _) => show = true,
             ("sync", _) => sync_only = true,
             ("--profile", Some(p)) => { prof = Some(p.to_string()); i += 1; }
-            (k, _) => { eprintln!("nest: rules: не знаю «{k}»"); return 2; }
+            (k, _) => { eprintln!("{NAME}: rules: не знаю «{k}»"); return 2; }
         }
         i += 1;
     }
     if let Some(p) = &prof {
-        if !profile::exists(p) { eprintln!("nest: нет профиля «{p}»"); return 1; }
+        if !profile::exists(p) { eprintln!("{NAME}: нет профиля «{p}»"); return 1; }
     }
     if sync_only {
         return sync_all(false);
@@ -248,7 +249,7 @@ pub fn edit(f: &std::path::Path) -> i32 {
     // $EDITOR может быть с аргументами («code -w») — через sh
     match std::process::Command::new("sh").arg("-c").arg(format!("{editor} \"$0\"")).arg(f).status() {
         Ok(_) => 0,
-        Err(e) => { eprintln!("nest: {editor}: {e}"); 1 }
+        Err(e) => { eprintln!("{NAME}: {editor}: {e}"); 1 }
     }
 }
 

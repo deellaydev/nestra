@@ -1,6 +1,7 @@
 // Экран nest: слева рабочие пространства и агенты, справа — что происходит в выбранном.
 // Данные перечитываются раз в секунду, только пока экран открыт.
 // Профили работают все сразу; Tab меняет только вид (все → deellay → …), «Нужно тебе» видно всегда.
+use crate::util::NAME;
 use crate::reg::{self, Ws};
 use crate::state::{self, Agent, St};
 use crate::tmux::Session;
@@ -479,7 +480,7 @@ pub fn run() -> std::io::Result<()> {
 /// Ctrl+Enter: на спящем — где поднять, в форме `n` — где создать (по умолчанию — здесь). true — выйти.
 fn where_to(app: &mut App) -> bool {
     if crate::remote::hosts().is_empty() {
-        app.status = "других машин нет — nest host add <имя> <имя в tailnet>".into();
+        app.status = format!("других машин нет — {NAME} host add <имя> <имя в tailnet>");
         return false;
     }
     let then = match std::mem::replace(&mut app.mode, Mode::List) {
@@ -508,7 +509,7 @@ fn host_go(app: &mut App, sel: usize, then: Then) -> bool {
             // кэш свежий и там такого нет — не открываем окно с ошибкой
             let known = crate::remote::all().into_iter().find(|(x, _)| x == &h).and_then(|(_, r)| r.ok());
             if known.as_ref().is_some_and(|v| !v.iter().any(|x| x.name == name)) {
-                app.status = format!("на «{h}» нет «{name}» — его разговор живёт здесь (бот появится там после nest sync)");
+                app.status = format!("на «{h}» нет «{name}» — его разговор живёт здесь (бот появится там после {NAME} sync)");
                 return false;
             }
             match crate::remote::open(&h, &name) { Ok(()) => true, Err(e) => { app.status = e; false } }
@@ -556,7 +557,7 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                     Err(e) => app.status = e,
                 },
                 KeyCode::Char('i') => app.mode = Mode::Send(String::new()),
-                _ => app.status = format!("«{}» живёт на «{}»: Enter — окно там, i — написать; остальное — в nest той машины", x.name, x.host),
+                _ => app.status = format!("«{}» живёт на «{}»: Enter — окно там, i — написать; остальное — в {NAME} той машины", x.name, x.host),
             }
         }
         Mode::Host { sel, then } => match code {
@@ -603,7 +604,7 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                     let cur = if r.title.is_empty() { r.name.clone() } else { r.title.clone() };
                     app.mode = Mode::Rename(cur);
                 }
-                _ => app.status = "переименовать можно пространство nest (не агента из обычного терминала)".into(),
+                _ => app.status = format!("переименовать можно пространство {NAME} (не агента из обычного терминала)"),
             },
             KeyCode::Char('h') => {
                 let pick = app.current().map(|r| (r.name.clone(), r.kind.clone(), r.dir.clone(), r.profile.clone(), r.account.clone()));
@@ -670,7 +671,7 @@ fn key(app: &mut App, code: KeyCode) -> bool {
             KeyCode::Char('S') | KeyCode::Char('Ы') => {
                 // синхронизировать профиль (вид, иначе deellay) — в окне терминала: сеть, вывод и конфликты видны
                 let prof = app.view.clone().unwrap_or_else(|| crate::profile::DEFAULT.into());
-                nest_window(&format!("nest sync: {prof}"), &["sync", "--profile", &prof]);
+                nest_window(&format!("{NAME} sync: {prof}"), &["sync", "--profile", &prof]);
                 return true;
             }
             KeyCode::Char('W') | KeyCode::Char('Ц') => {
@@ -694,7 +695,7 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                         }
                     }
                     Some(_) => app.status = "у своей команды нет аккаунта".into(),
-                    None => app.status = "c — сменить аккаунт пространства nest".into(),
+                    None => app.status = format!("c — сменить аккаунт пространства {NAME}"),
                 }
             }
             KeyCode::Char('b') => app.mode = Mode::NewBot { field: 0, name: String::new(), profile: app.view_index(), codex: false, account: 0 },
@@ -706,7 +707,7 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                     ws::open(&name.clone());
                     return true;
                 }
-                Some(_) => app.status = "этот агент открыт в обычном терминале — nest им не управляет".into(),
+                Some(_) => app.status = format!("этот агент открыт в обычном терминале — {NAME} им не управляет"),
                 None => {}
             },
             KeyCode::Char('a') | KeyCode::Char('ф') => {
@@ -716,7 +717,7 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                 };
                 match target {
                     Some(a) => match ws::adopt(&a) {
-                        Ok(n) => app.status = format!("взят под nest как «{n}»: после закрытия терминала или перезагрузки — Enter"),
+                        Ok(n) => app.status = format!("взят под {NAME} как «{n}»: после закрытия терминала или перезагрузки — Enter"),
                         Err(e) => app.status = e,
                     },
                     None => app.status = "«a» — для агента из обычного терминала (значок ↗)".into(),
@@ -947,7 +948,7 @@ fn key(app: &mut App, code: KeyCode) -> bool {
             match code {
                 KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('u') => app.mode = Mode::List,
                 KeyCode::Char('S') | KeyCode::Char('Ы') => {
-                    nest_window(&format!("nest sync: {}", p.name), &["sync", "--profile", &p.name]);
+                    nest_window(&format!("{NAME} sync: {}", p.name), &["sync", "--profile", &p.name]);
                     return true;
                 }
                 KeyCode::Down | KeyCode::Char('j') => { *sel = (*sel + 1).min(n.saturating_sub(1)); *acc = 0; }
@@ -960,7 +961,7 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                     Some(a) => {
                         let mut args = vec!["account", "login", a.name.as_str()];
                         if code == KeyCode::Char('L') && a.agent == "codex" { args.push("--device"); }
-                        nest_window(&format!("nest: вход {}", a.name), &args);
+                        nest_window(&format!("{NAME}: вход {}", a.name), &args);
                         return true;
                     }
                     None => app.status = "у профиля нет аккаунтов — a: добавить".into(),
@@ -977,8 +978,8 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                 }
                 KeyCode::Char('r') | KeyCode::Char('g') => {
                     // правила: r — профиля, g — общие; окно с $EDITOR, потом nest собирает их во все аккаунты
-                    let (title, args) = if code == KeyCode::Char('g') { ("nest: общие правила".to_string(), vec!["rules"]) }
-                                        else { (format!("nest: правила {}", p.name), vec!["rules", "--profile", p.name.as_str()]) };
+                    let (title, args) = if code == KeyCode::Char('g') { (format!("{NAME}: общие правила"), vec!["rules"]) }
+                                        else { (format!("{NAME}: правила {}", p.name), vec!["rules", "--profile", p.name.as_str()]) };
                     nest_window(&title, &args);
                     return true;
                 }
@@ -1065,7 +1066,7 @@ fn key(app: &mut App, code: KeyCode) -> bool {
                         let key = kind.key();
                         let mut args = vec!["account", "add", n.as_str(), "--agent", key.as_str(), "--profile", profile.as_str()];
                         if *codex && *device { args.push("--device"); }
-                        nest_window(&format!("nest: вход {n}"), &args);
+                        nest_window(&format!("{NAME}: вход {n}"), &args);
                         return true; // окно входа откроется поверх — экран nest не должен его закрывать
                     }
                     Err(e) => app.status = e,
@@ -1191,7 +1192,7 @@ fn kind_tag(app: &App, r: &Row, bg: Style) -> Span<'static> {
 /// Левая панель: профили (Tab), статус (f), боты.
 fn draw_nav(f: &mut Frame, app: &App, area: Rect) {
     let c = &app.c;
-    let b = Block::bordered().border_type(BorderType::Rounded).border_style(style::border(c)).title(Span::styled(" nest ", style::head(c)));
+    let b = Block::bordered().border_type(BorderType::Rounded).border_style(style::border(c)).title(Span::styled(format!(" {NAME} "), style::head(c)));
     let inner = b.inner(area);
     f.render_widget(b, area);
     let w = inner.width as usize;
@@ -1321,7 +1322,7 @@ fn draw_detail(f: &mut Frame, app: &App, right: Rect) {
         Line::from(l)
     };
     let mut lines: Vec<Line> = Vec::new();
-    let mut head = " nest ".to_string();
+    let mut head = format!(" {NAME} ");
     let mut full = false; // сообщение бота — на всю панель (экрана агента под ним нет)
     let tw = right.width.saturating_sub(lw as u16 + 5) as usize;
     let wrapped = |k: &str, text: &str, st: Style, max: usize, lines: &mut Vec<Line<'static>>| {
@@ -1359,7 +1360,7 @@ fn draw_detail(f: &mut Frame, app: &App, right: Rect) {
             lines.push(kv("ветка", vec![Span::styled(br, style::fg(c, "cyan"))]));
         }
         if let Some(m) = crate::gc::mark(&r.name) {
-            lines.push(kv("worktree", vec![Span::styled(m, style::fg(c, "green")), Span::styled("   ветка влита · nest gc", muted)]));
+            lines.push(kv("worktree", vec![Span::styled(m, style::fg(c, "green")), Span::styled(format!("   ветка влита · {NAME} gc"), muted)]));
         }
         if !r.parent.is_empty() {
             lines.push(kv("бот", vec![Span::styled(r.parent.clone(), style::fg(c, "magenta"))]));
@@ -1376,12 +1377,12 @@ fn draw_detail(f: &mut Frame, app: &App, right: Rect) {
         let act = if let Some(x) = &r.remote {
             Some((format!("Enter — окно (ssh {} → tmux там{}) · i — написать", x.host, if x.st == "sleep" { ", спящее поднимется" } else { "" }), style::fg(c, "accent")))
         } else if let (Some(_), Some(_)) = (&r.sleep, &r.agent) {
-            Some(("взят под nest; открыт в обычном терминале — после его закрытия Enter продолжит разговор здесь".to_string(), muted))
+            Some((format!("взят под {NAME}; открыт в обычном терминале — после его закрытия Enter продолжит разговор здесь"), muted))
         } else if let Some(w) = &r.sleep {
             let there = if crate::remote::hosts().is_empty() { "" } else { " · Ctrl+Enter — где поднять" };
             Some((format!("{}{there}", if w.session.is_empty() { "Enter — поднять (новый разговор)" } else { "Enter — поднять и продолжить тот же разговор" }), style::fg(c, "accent")))
         } else if r.session.is_none() {
-            Some(("открыт в обычном терминале — здесь только статус · a — взять под nest".to_string(), muted))
+            Some((format!("открыт в обычном терминале — здесь только статус · a — взять под {NAME}"), muted))
         } else if r.agent.is_none() && r.kind.has_hooks() {
             Some(("агент не запущен (в окне обычный bash)".to_string(), muted))
         } else if mk == style::WAITING {
@@ -1495,14 +1496,14 @@ fn draw(f: &mut Frame, app: &App) {
                 .map(|(i, c)| if i == *agent { format!("[{c}]") } else { c.to_string() })
                 .collect::<Vec<_>>().join("  ");
             let agent_color = app.col(match *agent { 0 => "accent2", 1 => "cyan", _ => "muted" });
-            let acc_text = if own { "— (своя команда)".to_string() } else { pick_text(&accs, *account, "нет — nest account add") };
+            let acc_text = if own { "— (своя команда)".to_string() } else { pick_text(&accs, *account, &format!("нет — {NAME} account add")) };
             let fields = [
                 ("имя", name.clone(), Style::new()),
                 ("профиль", pick_text(&app.profiles.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), *profile, ""), Style::new().fg(app.col(&pr.color))),
                 ("агент", choice, Style::new().fg(agent_color)),
                 ("аккаунт", acc_text, Style::new()),
                 ("папка", dir.clone(), Style::new()),
-                ("worktree", if *wt { "да — отдельная копия репо и ветка nest/<имя>".into() } else { "нет — прямо в папке".into() }, Style::new()),
+                ("worktree", if *wt { format!("да — отдельная копия репо и ветка {NAME}/<имя>") } else { "нет — прямо в папке".into() }, Style::new()),
                 (if own { "команда" } else { "задача" }, prompt.clone(), Style::new()),
             ];
             let mut l = vec![Line::raw("")];
@@ -1577,7 +1578,7 @@ fn draw(f: &mut Frame, app: &App) {
                 Line::from(vec![label(0, "имя"), Span::styled(format!("{name}{}", if *field == 0 { "▏" } else { "" }), Style::new().add_modifier(bold(0)))]),
                 Line::from(vec![label(1, "профиль"), Span::styled(pick_text(&names, *profile, ""), Style::new().fg(app.col(&pr.color)).add_modifier(bold(1)))]),
                 Line::from(vec![label(2, "агент"), Span::styled(format!(" {agent} "), Style::new().fg(app.col("bg")).bg(app.col(ac)).add_modifier(bold(2)))]),
-                Line::from(vec![label(3, "аккаунт"), Span::styled(pick_text(&accs, *account, "нет — nest account add"), Style::new().add_modifier(bold(3)))]),
+                Line::from(vec![label(3, "аккаунт"), Span::styled(pick_text(&accs, *account, &format!("нет — {NAME} account add")), Style::new().add_modifier(bold(3)))]),
                 Line::raw(""),
                 Line::styled(format!(" папка {}/<имя>: роль, память, журнал.", pr.bots), Style::new().fg(app.col("muted"))),
                 Line::styled(" В первом разговоре бот спросит, чем ему заниматься,", Style::new().fg(app.col("muted"))),
@@ -1605,7 +1606,7 @@ fn draw(f: &mut Frame, app: &App) {
             }
             l.extend([
                 Line::raw(""),
-                Line::styled(" Папка ~/.local/share/nest/accounts/<имя> (700), хуки nest в ней.", Style::new().fg(app.col("muted"))),
+                Line::styled(format!(" Папка ~/.local/share/{NAME}/accounts/<имя> (700), хуки {NAME} в ней."), Style::new().fg(app.col("muted"))),
                 Line::styled(" Потом откроется окно агента в этой папке — войди сам", Style::new().fg(app.col("muted"))),
                 Line::styled(match (*codex, *device) {
                     (true, true) => " (codex login --device-auth).",
@@ -1890,7 +1891,7 @@ fn draw_pform(f: &mut Frame, app: &App, pf: &PForm, title: Style) {
             8 => "git откажет в push в другой репозиторий (хук pre-push)",
             _ => "",
         };
-        l.push(if on && !tip.is_empty() { Line::styled(format!("{:15}{tip}", ""), style::muted(&app.c)) } else { Line::raw("") });
+        l.push(if on && !tip.is_empty() { Line::styled(format!("{:15}{}", "", tip.replace("nest", NAME)), style::muted(&app.c)) } else { Line::raw("") });
     }
     if !pf.create {
         l.push(Line::styled(" Имя не меняется: по нему пространства и аккаунты знают свой профиль.", style::muted(&app.c)));
@@ -1945,10 +1946,10 @@ fn draw_help(f: &mut Frame, app: &App, title: Style) {
     ];
     let area = centered(f.area(), 84, KEYS.len() as u16 + 4);
     f.render_widget(Clear, area);
-    let b = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(app.col("accent"))).title(Span::styled(" клавиши nest ", title));
+    let b = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(app.col("accent"))).title(Span::styled(format!(" клавиши {NAME} "), title));
     let l: Vec<Line> = std::iter::once(Line::raw("")).chain(KEYS.iter().map(|(k, v)| Line::from(vec![
         Span::styled(format!(" {:>10}  ", k), Style::new().fg(app.col("accent")).add_modifier(Modifier::BOLD)),
-        Span::raw(*v),
+        Span::raw(v.replace("nest", NAME)), // KEYS — const: имя программы подставляется при выводе
     ]))).collect();
     f.render_widget(Paragraph::new(l).block(b), area);
 }

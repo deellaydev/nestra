@@ -93,7 +93,7 @@ pub fn toggle_window(class: &str, args: &[&str]) {
         Some(false) => i3(&format!("[class=\"^{class}$\"] focus")),
         None => {
             let exe = crate::util::nest_bin();
-            let title = if args.is_empty() { "nest".to_string() } else { format!("nest {}", args.join(" ")) };
+            let title = if args.is_empty() { util::NAME.to_string() } else { format!("{} {}", util::NAME, args.join(" ")) };
             let mut a: Vec<&str> = vec!["-f", "alacritty", "--class", class, "--title", &title, "-e", &exe];
             a.extend_from_slice(args);
             util::fire("setsid", &a);

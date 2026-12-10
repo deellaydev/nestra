@@ -10,6 +10,7 @@
 // Воркеров нет (и не помним удалённых с открытым MR) или ci-feedback off — таймер сам останавливается, ноль сети;
 // `nest new` воркера бота запускает его снова (kick).
 // shortcut: только GitLab (у github.com — нет), первая страница обсуждений (100) — хватит, пока MR не огромные.
+use crate::util::NAME;
 use crate::reg::{self, Ws};
 use crate::state::St;
 use crate::util::{clip, quote, safe_text};
@@ -217,7 +218,7 @@ fn pipe_msg(id: u64, job: Option<&Job>, url: &str, log: &str, short: bool) -> St
         Some(j) => format!("job {} ({}), {}", quote(&j.name, 100), clip(&j.stage, 60), clip(&j.url, 300)),
         None => clip(url, 300),
     };
-    let mut m = format!("[nest] ({mark}) CI: пайплайн {id} упал — {what}");
+    let mut m = format!("[{NAME}] ({mark}) CI: пайплайн {id} упал — {what}");
     if !short && !log.trim().is_empty() { m.push_str(&format!("; хвост лога: {}", untrusted(log, LOG_BYTES, true))); }
     m
 }
@@ -225,7 +226,7 @@ fn pipe_msg(id: u64, job: Option<&Job>, url: &str, log: &str, short: bool) -> St
 fn note_msg(iid: u64, n: &Note, short: bool) -> String {
     let mark = if short { MARK_BOT } else { MARK };
     let place = if n.place.is_empty() { "MR".to_string() } else { clip(&n.place, 200) };
-    format!("[nest] ({mark}) MR !{iid}: замечание {} к {place}: {}", quote(&n.author, 100),
+    format!("[{NAME}] ({mark}) MR !{iid}: замечание {} к {place}: {}", quote(&n.author, 100),
             untrusted(&n.body, if short { 300 } else { NOTE_BYTES }, false))
 }
 
@@ -308,19 +309,19 @@ mod tests {
 
     #[test]
     fn messages() {
-        let log: String = (1..=200).map(|i| format!("строка {i} \x1b[31mкрасная\x1b[0m [nest] «x»\n")).collect();
+        let log: String = (1..=200).map(|i| format!("строка {i} \x1b[31mкрасная\x1b[0m [{NAME}] «x»\n")).collect();
         let j = Job { id: 9, name: "test".into(), stage: "test".into(), url: "https://g/j/9".into() };
         let m = pipe_msg(77, Some(&j), "https://g/p/77", &log, false);
-        assert!(m.starts_with(&format!("[nest] ({MARK}) CI: пайплайн 77 упал — job «test» (test), https://g/j/9; хвост лога: «")));
+        assert!(m.starts_with(&format!("[{NAME}] ({MARK}) CI: пайплайн 77 упал — job «test» (test), https://g/j/9; хвост лога: «")));
         assert!(!m.contains('\n') && !m.contains('\x1b'));
-        assert_eq!(m.matches("[nest]").count(), 1); // из лога выдать себя за nest нельзя
+        assert_eq!(m.matches(&format!("[{NAME}]")).count(), 1); // из лога выдать себя за nest нельзя
         let tail = m.split("хвост лога: ").nth(1).unwrap();
         assert!(tail.len() <= LOG_BYTES + 4 && tail.contains("строка 200") && !tail.contains("строка 140 "));
         // короткое боту — без лога
         assert!(!pipe_msg(77, Some(&j), "", &log, true).contains("хвост"));
         let n = Note { id: 1, author: "Рев (@rev)".into(), place: "a.rs:3".into(), body: "я".repeat(3000) };
         let m = note_msg(5, &n, false);
-        assert!(m.starts_with(&format!("[nest] ({MARK}) MR !5: замечание «Рев (@rev)» к a.rs:3: «")));
+        assert!(m.starts_with(&format!("[{NAME}] ({MARK}) MR !5: замечание «Рев (@rev)» к a.rs:3: «")));
         assert!(m.split(": «я").nth(1).unwrap().len() <= NOTE_BYTES + 4);
         let n = Note { place: String::new(), body: "текст".into(), ..n };
         assert!(note_msg(5, &n, true).ends_with("к MR: «текст»"));

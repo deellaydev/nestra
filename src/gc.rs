@@ -13,6 +13,7 @@
 // `nest gc --only <имя>`. git fetch — не чаще раза в час на репозиторий; glab — только для кандидатов.
 // Метки для экрана nest: ~/.local/state/nest/gc/<имя> — «можно убрать» (git готов, мешает агент/окно)
 // или «убираю».
+use crate::util::NAME;
 use crate::reg::{self, Ws};
 use crate::state::{self, St};
 use crate::util::state_dir;
@@ -219,7 +220,7 @@ pub fn cli(args: &[&str]) -> i32 {
             "--dry-run" | "-n" => dry = true,
             "--profile" => prof = it.next().map(|s| s.to_string()).unwrap_or_default(),
             "--only" => only = it.next().map(|s| s.to_string()).unwrap_or_default(),
-            _ => { eprintln!("nest gc [--profile П] [--dry-run] [--only <пространство>]"); return 2; }
+            _ => { eprintln!("{NAME} gc [--profile П] [--dry-run] [--only <пространство>]"); return 2; }
         }
     }
     // один gc за раз (таймер и хук могут совпасть)
@@ -243,7 +244,7 @@ pub fn cli(args: &[&str]) -> i32 {
                 Ok(br) => {
                     let msg = format!("убрал worktree {} ({}); {br}", c.dir, c.how);
                     crate::util::log("gc.log", &format!("{}\t{msg}", c.ws));
-                    crate::util::notify(&crate::util::Note { title: &format!("nest: {}", c.ws), body: &msg, urg: None, icon: Some("user-trash"), tag: None });
+                    crate::util::notify(&crate::util::Note { title: &format!("{NAME}: {}", c.ws), body: &msg, urg: None, icon: Some("user-trash"), tag: None });
                     done.push(format!("  {:<20} {msg}", c.ws));
                 }
                 Err(e) => {

@@ -11,6 +11,7 @@
 // Папки агента изолированного профиля — от его имени (iso: find и чтение — как ag-<профиль>).
 // Кэш — по файлу (путь, размер, mtime): ~/.cache/nest/usage-<профиль>.json; изменился — читаем файл заново.
 // Пространство/бот — по id разговора в реестре, иначе по папке (cwd журнала внутри папки пространства).
+use crate::util::NAME;
 use crate::reg::Ws;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -364,11 +365,11 @@ pub fn cli(rest: &[&str]) -> i32 {
     }
     // команда от службы (агент изолированного профиля) — только свой профиль, что бы ни пришло
     if let Some(f) = crate::iso::forced() { profile = f; }
-    if !crate::profile::exists(&profile) { eprintln!("nest: нет профиля «{profile}»"); return 1; }
+    if !crate::profile::exists(&profile) { eprintln!("{NAME}: нет профиля «{profile}»"); return 1; }
     let since = if days == 0 { 0 } else { crate::util::now().saturating_sub(days * 86400) };
     let list: Vec<Ws> = crate::reg::all().into_iter().filter(|w| w.profile_name() == profile).collect();
     for n in bot.iter().chain(ws.iter()) {
-        if !list.iter().any(|w| &w.name == n) { eprintln!("nest: нет пространства «{n}» в профиле «{profile}»"); return 1; }
+        if !list.iter().any(|w| &w.name == n) { eprintln!("{NAME}: нет пространства «{n}» в профиле «{profile}»"); return 1; }
     }
     let mut files = load(&profile, since);
     let rows = report(&mut files, &list, by, bot.as_deref(), ws.as_deref(), since);
@@ -395,7 +396,7 @@ pub fn cli(rest: &[&str]) -> i32 {
 }
 
 fn help() -> i32 {
-    eprintln!("nest usage [--profile П] [--bot Б | --ws имя] [--days N (0 — всё)] [--by bot|ws|repo|day|model]");
+    eprintln!("{NAME} usage [--profile П] [--bot Б | --ws имя] [--days N (0 — всё)] [--by bot|ws|repo|day|model]");
     2
 }
 

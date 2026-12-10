@@ -1,6 +1,7 @@
 // Расписание ботов — переключатель: режим systemd — таймеры (nest-bot-<бот>-<n>.timer/.service), режим nestd — задача
 // это только файл jobs/<n>.txt, запускает её служба `nest serve` (nestd.rs), время считает cal.rs.
 // Разбор «будни 09:00» → OnCalendar остаётся в bots::calendar; сюда приходит уже OnCalendar.
+use crate::util::NAME;
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
@@ -66,9 +67,9 @@ fn timer_install(bot: &str, n: u32, spec: &str) -> Result<(), String> {
     let _ = fs::create_dir_all(units_dir());
     let exe = crate::util::nest_bin();
     fs::write(units_dir().join(format!("{unit}.service")), format!(
-"# nest: задача {n} бота «{bot}» ({spec}). Убрать: nest bot off {bot} {n}
+"# {NAME}: задача {n} бота «{bot}» ({spec}). Убрать: {NAME} bot off {bot} {n}
 [Unit]
-Description=nest: бот {bot}, задача {n}
+Description={NAME}: бот {bot}, задача {n}
 
 [Service]
 Type=oneshot
@@ -79,7 +80,7 @@ MemoryMax=2400M
 ")).map_err(|e| e.to_string())?;
     fs::write(units_dir().join(format!("{unit}.timer")), format!(
 "[Unit]
-Description=nest: бот {bot}, задача {n} — {spec}
+Description={NAME}: бот {bot}, задача {n} — {spec}
 
 [Timer]
 OnCalendar={spec}
@@ -193,7 +194,7 @@ pub fn switch(to: Mode) -> Vec<String> {
                 let _ = fs::create_dir_all(units_dir());
                 let unit = serve_unit();
                 let text = format!(
-"# {name}: служба расписания (nest config scheduler nestd). Откат: {name} config scheduler systemd
+"# {name}: служба расписания ({NAME} config scheduler nestd). Откат: {name} config scheduler systemd
 [Unit]
 Description={name} serve: задачи ботов и служебные по расписанию
 

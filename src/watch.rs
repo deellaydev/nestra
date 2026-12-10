@@ -13,6 +13,7 @@
 // Накопленное отдаёт и хук бота, когда он свободен (SessionStart/Stop), — но тоже только при
 // закрытом окне.
 // Только смена статуса, не каждое событие хука: зовут из hook.rs при before != after.
+use crate::util::NAME;
 use crate::reg;
 use crate::state::{self, St};
 use crate::util::{clip, data_dir};
@@ -42,7 +43,7 @@ pub fn report(ws: &str, what: &str) {
         event(ws, what);
         // what — фраза nest; текст агента в ней — только через util::quote (describe)
         let prof = reg::load(ws).map(|w| w.profile_name()).unwrap_or_default();
-        tell(&bot, &format!("[nest] воркер {ws} (профиль {prof}): {}", clip(what, 300)));
+        tell(&bot, &format!("[{NAME}] воркер {ws} (профиль {prof}): {}", clip(what, 300)));
     }
 }
 
@@ -94,8 +95,8 @@ fn joined(t: &str) -> Option<String> {
     match lines.len() {
         0 => None,
         1 => Some(lines[0].to_string()),
-        _ => Some(format!("[nest] пока тебя не было: {}",
-            lines.iter().map(|l| l.trim_start_matches("[nest] ")).collect::<Vec<_>>().join(" · "))),
+        _ => Some(format!("[{NAME}] пока тебя не было: {}",
+            lines.iter().map(|l| l.trim_start_matches(&format!("[{NAME}] "))).collect::<Vec<_>>().join(" · "))),
     }
 }
 
@@ -125,7 +126,7 @@ pub fn take(bot: &str) -> Option<String> {
 /// Подпись к смене статуса агента (None — об этом боту не сообщаем: «работает», «свободен»).
 pub fn describe(ws: &str, st: St, msg: &str) -> Option<String> {
     match st {
-        St::Done => Some(format!("готово — ответ: nest last {ws}")),
+        St::Done => Some(format!("готово — ответ: {NAME} last {ws}")),
         St::Waiting => Some(format!("ждёт тебя — текст агента: {}", crate::util::quote(msg, 100))),
         _ => None,
     }

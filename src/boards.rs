@@ -22,6 +22,7 @@
 // CORS-заголовков нет. Имя доски — без «/», «\», управляющих символов и ведущей точки; файлы-ссылки не
 // читаем и не пишем: всё — только внутри папки досок профиля или бота. Доски бота в доме изолированного агента
 // (ag-*) сервер читает и пишет от имени агента (iso::read_untrusted/write — как прочие файлы бота).
+use crate::util::NAME;
 use crate::{profile, reg, state, util};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -703,7 +704,7 @@ fn handle(r: &Req, host_ok: &[String]) -> (Resp, bool) {
         // окно открыл nest board (адрес из командной строки — Sec-Fetch-Site: none), а не ссылка с чужой страницы
         if !site.is_empty() && site != "none" { return (err(403, "чужой сайт"), true); }
         if !crate::ws::valid_name(prof) || !profile::exists(prof) { return (err(404, "нет такого профиля"), true); }
-        if !take_grant(prof) { return (err(403, "код входа истёк или уже использован — открой заново: nest board"), true); }
+        if !take_grant(prof) { return (err(403, format!("код входа истёк или уже использован — открой заново: {NAME} board")), true); }
         let sess = match session(prof) { Ok(t) => t, Err(e) => return (err(500, e), true) };
         let mut loc = format!("/board/?p={}", enc(prof));
         if !r.q("b").is_empty() { loc.push_str(&format!("&b={}", enc(r.q("b")))); }
@@ -721,7 +722,7 @@ fn handle(r: &Req, host_ok: &[String]) -> (Resp, bool) {
                 .then(|| p.to_string())
         }).collect();
     if authed.is_empty() {
-        return (resp(403, "text/plain; charset=utf-8", "Нет входа: открой доски командой nest board (Win+O → W)."), true);
+        return (resp(403, "text/plain; charset=utf-8", format!("Нет входа: открой доски командой {NAME} board (Win+O → W).")), true);
     }
     if !site.is_empty() && site != "same-origin" && site != "none" { return (err(403, "чужой сайт"), true); }
 
@@ -740,7 +741,7 @@ fn handle(r: &Req, host_ok: &[String]) -> (Resp, bool) {
     let _ = port;
     // профиль запроса — только тот, в который выдан вход (доска и «→ агенту» — только его пространствам)
     let prof = if r.q("p").is_empty() { profile::DEFAULT } else { r.q("p") };
-    if !authed.iter().any(|a| a == prof) { return (err(403, format!("нет входа в профиль «{prof}» — открой его доски: nest board --profile {prof}")), true); }
+    if !authed.iter().any(|a| a == prof) { return (err(403, format!("нет входа в профиль «{prof}» — открой его доски: {NAME} board --profile {prof}")), true); }
     (api_call(api, r), true)
 }
 
@@ -860,7 +861,7 @@ fn listener() -> Result<TcpListener, String> {
 
 fn serve(idle: u64) -> i32 {
     use std::os::unix::io::AsRawFd;
-    let l = match listener() { Ok(l) => l, Err(e) => { eprintln!("nest board: {e}"); return 1; } };
+    let l = match listener() { Ok(l) => l, Err(e) => { eprintln!("{NAME} board: {e}"); return 1; } };
     let port = l.local_addr().map(|a| a.port()).unwrap_or(port());
     let hosts = Arc::new(vec![format!("127.0.0.1:{port}"), format!("localhost:{port}")]);
     let start = Instant::now();
@@ -911,13 +912,13 @@ pub fn cli(rest: &[&str]) -> i32 {
     }
     let done = |r: Result<String, String>| match r {
         Ok(m) => { if !m.is_empty() { println!("{m}"); } 0 }
-        Err(e) => { eprintln!("nest: {e}"); 1 }
+        Err(e) => { eprintln!("{NAME}: {e}"); 1 }
     };
     match args.as_slice() {
         ["serve"] => serve(idle),
         ["deliver", ws, text] => deliver(ws, text),
         ["list"] | ["ls"] => {
-            if !profile::exists(&prof) { eprintln!("nest: нет профиля «{prof}»"); return 1; }
+            if !profile::exists(&prof) { eprintln!("{NAME}: нет профиля «{prof}»"); return 1; }
             for (g, l) in groups(&prof) {
                 if g.bot.is_empty() { println!("доски профиля {prof}: {}", util::tilde(&dir(&g))); }
                 else { println!("\nбот {}: {}", g.bot, util::tilde(&dir(&g))); }
@@ -930,7 +931,7 @@ pub fn cli(rest: &[&str]) -> i32 {
         }
         ["dir"] => { println!("{}", dir(&Place::new(&prof, "")).display()); 0 }
         ["dir", bot] => {
-            if !bot_ok(&prof, bot) { eprintln!("nest: нет бота «{bot}» в профиле {prof}"); return 1; }
+            if !bot_ok(&prof, bot) { eprintln!("{NAME}: нет бота «{bot}» в профиле {prof}"); return 1; }
             println!("{}", dir(&Place::new(&prof, bot)).display()); 0
         }
         ["new", t] => {
@@ -940,7 +941,7 @@ pub fn cli(rest: &[&str]) -> i32 {
         ["mv", from, to] => {
             let (bot, a) = split(from);
             let (bot2, b) = split(to);
-            if !bot2.is_empty() && bot2 != bot { eprintln!("nest: доска переименовывается в той же папке (бот «{bot}»)"); return 1; }
+            if !bot2.is_empty() && bot2 != bot { eprintln!("{NAME}: доска переименовывается в той же папке (бот «{bot}»)"); return 1; }
             done(rename(&Place::new(&prof, bot), a, b).map(|_| format!("«{from}» → «{to}»")))
         }
         ["help"] | ["-h"] | ["--help"] => { help(); 0 }
@@ -955,7 +956,7 @@ fn opened(r: Result<(), String>) -> i32 {
     match r {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("nest: {e}");
+            eprintln!("{NAME}: {e}");
             util::notify(&util::Note { title: "Доски не открылись", body: &e, urg: None, icon: None, tag: None });
             1
         }
@@ -963,13 +964,13 @@ fn opened(r: Result<(), String>) -> i32 {
 }
 
 fn help() {
-    println!("nest board — доски профиля (Excalidraw локально)
-  nest board [бот/]имя [--profile П]  открыть (окно Chrome; нет доски — создать); «бот/» — последняя доска бота
-  nest board list [--profile П]    доски профиля: общие и по ботам
-  nest board new [бот/]<имя> · mv [бот/]<старое> <новое> · dir [бот]
-Доски бота — в <папка бота>/boards (git бота и nest sync — только JSON, PNG в .gitignore).
-  nest board serve [--idle с]      сервер на 127.0.0.1:{PORT} (его запускает systemd по сокету)
-Папка досок — поле профиля boards (nest profile set П --boards ~/папка).");
+    println!("{NAME} board — доски профиля (Excalidraw локально)
+  {NAME} board [бот/]имя [--profile П]  открыть (окно Chrome; нет доски — создать); «бот/» — последняя доска бота
+  {NAME} board list [--profile П]    доски профиля: общие и по ботам
+  {NAME} board new [бот/]<имя> · mv [бот/]<старое> <новое> · dir [бот]
+Доски бота — в <папка бота>/boards (git бота и {NAME} sync — только JSON, PNG в .gitignore).
+  {NAME} board serve [--idle с]      сервер на 127.0.0.1:{PORT} (его запускает systemd по сокету)
+Папка досок — поле профиля boards ({NAME} profile set П --boards ~/папка).");
 }
 
 /// Открыть из TUI/панели: свой процесс в фоне (окно nest может сразу закрыться). target — как у open.

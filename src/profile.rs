@@ -12,6 +12,7 @@
 //   описание рядом — <имя>.json {name, agent, profile[, dir]}; dir — папка перенесена (`nest migrate`: дом агента).
 // Профиль «deellay» и аккаунты «claude» (~/.claude, ~/.claude.json) и «codex» (~/.codex) есть всегда
 // и без файлов — это прежнее устройство системы, ему ничего переносить не нужно.
+use crate::util::NAME;
 use crate::agents::Kind;
 use crate::util::{data_dir, expand, home};
 use serde_json::{json, Value};
@@ -325,7 +326,7 @@ fn write_git(p: &Profile) -> Result<(), String> {
         unset_include(&p.projects); // нет записи — git ничего не меняет
         return Ok(());
     }
-    let mut own = String::from("# nest: git профиля — не правь руками, меняй: nest profile set\n");
+    let mut own = format!("# {NAME}: git профиля — не правь руками, меняй: {NAME} profile set\n");
     if !p.git_name.is_empty() || !p.git_email.is_empty() {
         own.push_str("[user]\n");
         if !p.git_name.is_empty() { own.push_str(&format!("\tname = {}\n", git_quote(&p.git_name))); }
@@ -356,7 +357,7 @@ fn write_git(p: &Profile) -> Result<(), String> {
             crate::iso::mkdir(&a.join(".nest")).and_then(|_| crate::iso::write(&f, &own)).map_err(|e| format!("{}: {e}", f.display()))?;
         }
     }
-    let global = format!("# nest: GIT_CONFIG_GLOBAL агентов профиля «{}»\n[include]\n\tpath = {}\n[include]\n\tpath = {}\n",
+    let global = format!("# {NAME}: GIT_CONFIG_GLOBAL агентов профиля «{}»\n[include]\n\tpath = {}\n[include]\n\tpath = {}\n",
         p.name, git_quote(&home().join(".gitconfig").to_string_lossy()), git_quote(&git_conf(&p.name).to_string_lossy()));
     fs::write(profiles_dir().join(format!("{}.gitconfig", p.name)), global).map_err(|e| e.to_string())?;
     // обычные терминалы: репозитории в папке проектов профиля (и их worktree — их .git/worktrees
@@ -440,7 +441,7 @@ fn write_ssh_bin(p: &Profile) -> Result<(), String> {
     fs::create_dir_all(&bin).map_err(|e| format!("{}: {e}", bin.display()))?;
     for t in SSH_TOOLS {
         let f = bin.join(t);
-        let text = format!("#!/bin/sh\n# nest: {t} профиля «{}» — не правь руками, меняй: nest profile set {} --ssh-config …\nexec /usr/bin/{t} -F {} \"$@\"\n",
+        let text = format!("#!/bin/sh\n# {NAME}: {t} профиля «{}» — не правь руками, меняй: {NAME} profile set {} --ssh-config …\nexec /usr/bin/{t} -F {} \"$@\"\n",
             p.name, p.name, sq(&cfg));
         if fs::read_to_string(&f).ok().as_deref() != Some(text.as_str()) {
             fs::write(&f, &text).map_err(|e| format!("{}: {e}", f.display()))?;
@@ -601,7 +602,7 @@ pub fn pick(profile: &str, kind: &Kind, wanted: &str) -> Result<Option<Account>,
         return Ok(Some(a.clone()));
     }
     list.into_iter().next().map(Some)
-        .ok_or(format!("у профиля «{profile}» нет аккаунта {} — nest account add <имя> --profile {profile}{}",
+        .ok_or(format!("у профиля «{profile}» нет аккаунта {} — {NAME} account add <имя> --profile {profile}{}",
             kind.title(), if matches!(kind, Kind::Codex) { " --agent codex" } else { "" }))
 }
 
@@ -721,7 +722,7 @@ pub fn check_account(name: &str, kind: &Kind, profile: &str) -> Result<(), Strin
         return Err("аккаунт — только для claude или codex".into());
     }
     if !exists(profile) {
-        return Err(format!("нет профиля «{profile}» (nest profile new {profile})"));
+        return Err(format!("нет профиля «{profile}» ({NAME} profile new {profile})"));
     }
     Ok(())
 }
@@ -799,7 +800,7 @@ pub fn share_history(acc: &Account) -> Result<Vec<String>, String> {
     }).collect();
     if need.is_empty() { return Ok(vec![]); }
     if crate::state::all().iter().any(|a| a.account_name() == acc.name) {
-        return Err(format!("{}: агент аккаунта сейчас запущен — общая история подключится, когда он закроется (nest setup)", acc.name));
+        return Err(format!("{}: агент аккаунта сейчас запущен — общая история подключится, когда он закроется ({NAME} setup)", acc.name));
     }
     if agent { return share_as_agent(dir, &base, &need); }
     fs::create_dir_all(&base).map_err(|e| format!("{}: {e}", base.display()))?;
@@ -847,7 +848,7 @@ fn share_as_agent(dir: &std::path::Path, base: &std::path::Path, need: &[&str]) 
                 iso::sh(&own, "exec mv -- \"$1\" \"$2\"", &[&own, &shared], None).map_err(e)?;
                 done.push(format!("{n} перенесено в {}", shared.display()));
             }
-            Ok(_) => return Err(format!("{} и {} — обе есть; слей руками (от имени агента), потом nest setup", own.display(), shared.display())),
+            Ok(_) => return Err(format!("{} и {} — обе есть; слей руками (от имени агента), потом {NAME} setup", own.display(), shared.display())),
             Err(_) => {}
         }
         iso::mkdir(&shared).and_then(|_| iso::symlink(&shared, &own)).map_err(e)?;

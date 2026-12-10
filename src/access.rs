@@ -4,21 +4,22 @@
 // запуске (profile::env): изолированному — <дом агента>/.nest/access.md (от его имени, 644), остальным —
 // ~/.local/share/nest/profiles/<п>/access.md; путь — в NEST_ACCESS. Не @-импорт: читается, только когда нужен.
 // Похоже на секрет — не раздаём (остаётся прошлая чистая копия), владельцу — номера строк, без значений.
+use crate::util::NAME;
 use crate::util::tilde;
 use std::fs;
 use std::path::PathBuf;
 
-const DRAFT: &str = "# Доступы профиля — БЕЗ СЕКРЕТОВ
-<!-- Агенты профиля читают это, когда нужен доступ к сервису. Пароли, токены и ключи сюда нельзя: nest не раздаст
-файл, если найдёт похожее на секрет. Где лежит секрет — можно (ssh-алиас, glab профиля, nest mcp, «спроси владельца»).
+fn draft() -> String { format!("# Доступы профиля — БЕЗ СЕКРЕТОВ
+<!-- Агенты профиля читают это, когда нужен доступ к сервису. Пароли, токены и ключи сюда нельзя: {NAME} не раздаст
+файл, если найдёт похожее на секрет. Где лежит секрет — можно (ssh-алиас, glab профиля, {NAME} mcp, «спроси владельца»).
 
 ## <сервис>
 - адрес: …
-- как войти: (ssh-алиас / glab / браузер владельца / nest mcp …)
+- как войти: (ssh-алиас / glab / браузер владельца / {NAME} mcp …)
 - права: …
 - кто выдал, когда: …
 -->
-";
+") }
 
 pub fn file(profile: &str) -> PathBuf {
     crate::rules::conf_dir().join("access").join(format!("{profile}.md"))
@@ -75,7 +76,7 @@ fn secret_kind(line: &str) -> Option<&'static str> {
 fn report(profile: &str, bad: &[(usize, &str)]) -> String {
     let lines: Vec<String> = bad.iter().map(|(n, k)| format!("строка {n} — {k}")).collect();
     format!("{}: похоже на секрет ({}). Агентам не раздаю; убери значение (оставь, где оно лежит: ssh-алиас, glab, \
-nest mcp, «спроси владельца») — nest profile access {profile}", tilde(&file(profile)), lines.join("; "))
+{NAME} mcp, «спроси владельца») — {NAME} profile access {profile}", tilde(&file(profile)), lines.join("; "))
 }
 
 /// Раздать копию агентам профиля, если источник есть и изменился. Секреты — Err (и один раз — «Нужно тебе»).
@@ -89,7 +90,7 @@ pub fn sync(profile: &str) -> Result<bool, String> {
         if fs::read_to_string(&mark).ok().as_deref() != Some(msg.as_str()) {
             let _ = fs::create_dir_all(crate::util::state_dir());
             let _ = fs::write(&mark, &msg);
-            crate::inbox::add("nest-access", "каталог доступов: похоже на секрет", &msg);
+            crate::inbox::add(&format!("{NAME}-access"), "каталог доступов: похоже на секрет", &msg);
         }
         return Err(msg);
     }
@@ -104,16 +105,16 @@ pub fn sync(profile: &str) -> Result<bool, String> {
 
 /// `nest profile access <п>` — черновик (если файла нет), редактор, проверка, раздача.
 pub fn cli(profile: &str) -> i32 {
-    if !crate::profile::exists(profile) { eprintln!("nest: нет профиля «{profile}»"); return 1; }
+    if !crate::profile::exists(profile) { eprintln!("{NAME}: нет профиля «{profile}»"); return 1; }
     let f = file(profile);
     if !f.exists() {
         if let Some(d) = f.parent() { let _ = fs::create_dir_all(d); }
-        let _ = fs::write(&f, DRAFT);
+        let _ = fs::write(&f, draft());
     }
     if crate::rules::edit(&f) != 0 { return 1; }
     match sync(profile) {
         Ok(_) => { println!("{} — агенты профиля получат копию при запуске ({})", tilde(&f), tilde(&target(profile))); 0 }
-        Err(e) => { eprintln!("nest: {e}"); 1 }
+        Err(e) => { eprintln!("{NAME}: {e}"); 1 }
     }
 }
 
@@ -134,7 +135,7 @@ mod tests {
 
     #[test]
     fn plain_text_passes() {
-        assert!(secrets(DRAFT).is_empty(), "черновик");
+        assert!(secrets(&draft()).is_empty(), "черновик");
         let ok = "## staging\n- адрес: https://staging.example.com/admin/dashboard/settings\n\
                   - как войти: ssh-алиас `stage`, glab профиля, браузер владельца\n- пароль: у владельца, спроси\n\
                   - токен: в nest mcp (переменная $GITLAB_TOKEN)\n- права: только чтение (task-runner, ask-me)\n\

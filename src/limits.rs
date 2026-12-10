@@ -8,6 +8,7 @@
 // «профиль⇥аккаунт⇥агент⇥окно⇥процент⇥сброс⇥обновлено»: его читает дашборд (conky/Lua), поэтому
 // формат простой, без JSON. Строки прежнего вида «агент⇥окно⇥…» (до профилей) заменяются при
 // первом обновлении стандартного аккаунта.
+use crate::util::NAME;
 use crate::util::{now, state_dir};
 use serde_json::Value;
 use std::fs;
@@ -207,7 +208,7 @@ pub fn alert(account: &str, ws: Option<&str>, why: &str) {
         None => crate::inbox::append(ws, task, &format!("лимит {account} исчерпан (агент: {}; сброс ≈ {when}); других аккаунтов {} с запасом у профиля нет",
             crate::util::quote(why, 120), kind.title())),
     }
-    crate::util::notify(&crate::util::Note { title: &format!("{ws}: лимит {account} исчерпан"), body: "nest → «Нужно тебе»", urg: Some(crate::util::Urg::Normal), icon: Some("mail-unread"), tag: None });
+    crate::util::notify(&crate::util::Note { title: &format!("{ws}: лимит {account} исчерпан"), body: &format!("{NAME} → «Нужно тебе»"), urg: Some(crate::util::Urg::Normal), icon: Some("mail-unread"), tag: None });
     crate::hook::bar_refresh();
 }
 
@@ -240,7 +241,7 @@ pub fn warn(account: &str, ws: Option<&str>) {
     }
     let _ = fs::create_dir_all(mark.parent().unwrap());
     let _ = fs::write(&mark, keep.join("\n") + "\n");
-    let text = format!("лимит {account}: {} — экономь (nest usage — кто тратит)", text.join(", "));
+    let text = format!("лимит {account}: {} — экономь ({NAME} usage — кто тратит)", text.join(", "));
     crate::inbox::append(ws.unwrap_or(account), "лимит 80%", &text);
     crate::util::notify(&crate::util::Note { title: &format!("лимит {account} ≥ 80%"), body: &text, urg: Some(crate::util::Urg::Normal), icon: None, tag: None });
     crate::hook::bar_refresh();

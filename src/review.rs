@@ -1,6 +1,8 @@
 // Ревью изменений пространства (`d` в экране): git diff прямо в nest, замечание к любой строке
 // (`c`), все замечания одним сообщением уходят агенту (`s`) — как «Annotate AI Diff» в Orca.
 
+use crate::util::NAME;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum K {
     File, // diff --git … / новый файл
@@ -122,7 +124,7 @@ impl Review {
             let code: String = l.text.chars().skip(1).collect::<String>().trim().chars().take(80).collect();
             format!("({}) {place} `{code}` — {}", i + 1, n.text.trim())
         }).collect();
-        format!("Ревью твоих изменений (из nest), замечания: {} Исправь, пожалуйста, и коротко ответь по каждому пункту.",
+        format!("Ревью твоих изменений (из {NAME}), замечания: {} Исправь, пожалуйста, и коротко ответь по каждому пункту.",
             parts.join("; "))
     }
 }

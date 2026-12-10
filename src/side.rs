@@ -16,6 +16,7 @@
 // джобы, «Нужно тебе», лимиты, файлы MCP) и перечитывает данные, только если что-то поменялось (и раз
 // в 30 с — на всякий случай). Время следующего запуска джоб — один `systemctl --user show` не чаще
 // раза в 60 с. Агентов, сети и tmux на каждом шаге не зовёт.
+use crate::util::NAME;
 use crate::reg::{self, Ws};
 use crate::state::{self, St};
 use crate::style;
@@ -74,8 +75,8 @@ pub fn cli(rest: &[&str]) -> i32 {
 }
 
 fn usage() -> i32 {
-    eprintln!("nest side [--left] <бот>                        панель (их ставит tmux в окне бота)\n\
-               nest side on|off|toggle [--left|--right] <бот>  панели в окне бота: включить / выключить\n\
+    eprintln!("{NAME} side [--left] <бот>                        панель (их ставит tmux в окне бота)\n\
+               {NAME} side on|off|toggle [--left|--right] <бот>  панели в окне бота: включить / выключить\n\
                                                                (без флага — обе)");
     2
 }
@@ -83,7 +84,7 @@ fn usage() -> i32 {
 fn report(r: std::io::Result<()>) -> i32 {
     match r {
         Ok(()) => 0,
-        Err(e) => { eprintln!("nest: {e}"); 1 }
+        Err(e) => { eprintln!("{NAME}: {e}"); 1 }
     }
 }
 
@@ -106,11 +107,11 @@ pub fn set_shown(name: &str, left: bool, on: bool) {
 /// и сразу поправить открытое окно.
 fn switch(name: &str, left: bool, right: bool, on: Option<bool>) -> i32 {
     let Some(w) = reg::load(name) else {
-        eprintln!("nest: нет пространства «{name}»");
+        eprintln!("{NAME}: нет пространства «{name}»");
         return 1;
     };
     if !is_bot(&w) {
-        eprintln!("nest: «{name}» — не бот, панелей у него нет");
+        eprintln!("{NAME}: «{name}» — не бот, панелей у него нет");
         return 1;
     }
     let any = (left && shown(&w, true)) || (right && shown(&w, false));
@@ -417,7 +418,7 @@ pub fn job_report(bot: &str, n: u32) -> String {
     };
     let mut s = format!("{bot} · задача {n} · {}\n{task}\n\n", human_spec(&spec));
     match crate::bots::last(bot, n) {
-        None => s.push_str("ещё не запускалась (r в панели бота или nest run — запустить сейчас)\n"),
+        None => s.push_str(&format!("ещё не запускалась (r в панели бота или {NAME} run — запустить сейчас)\n")),
         Some((ts, st, answer)) => {
             let word = match st.as_str() {
                 "quiet" => "тихо — сказать нечего",
@@ -598,7 +599,7 @@ fn draw(f: &mut Frame, app: &mut App) {
     app.hits.clear();
     let d = &app.data;
     if d.missing {
-        f.render_widget(Paragraph::new(Line::styled(format!(" бота «{}» нет в nest", app.bot), muted)), area);
+        f.render_widget(Paragraph::new(Line::styled(format!(" бота «{}» нет в {NAME}", app.bot), muted)), area);
         return;
     }
     // низ: аккаунт, лимиты, MCP, Docker, подсказка
@@ -661,7 +662,7 @@ fn draw(f: &mut Frame, app: &mut App) {
     body.push((Line::raw(""), None));
     if d.items.is_empty() {
         body.push((Line::styled(" пока нет — бот заводит их", muted), None));
-        body.push((Line::styled(" командой nest new <имя> -- задача", muted), None));
+        body.push((Line::styled(format!(" командой {NAME} new <имя> -- задача"), muted), None));
     }
     for (i, it) in d.items.iter().enumerate() {
         let on = i == app.sel;
@@ -695,7 +696,7 @@ fn draw(f: &mut Frame, app: &mut App) {
     body.push((Line::raw(""), None));
     if d.jobs.is_empty() {
         body.push((Line::styled(" нет — бот ставит их сам:", muted), None));
-        body.push((Line::styled(" nest bot every <бот> «когда» …", muted), None));
+        body.push((Line::styled(format!(" {NAME} bot every <бот> «когда» …"), muted), None));
     }
     for (k, j) in d.jobs.iter().enumerate() {
         let i = d.items.len() + k;

@@ -22,7 +22,7 @@
 use nest::*;
 use serde_json::{json, Value};
 use state::St;
-use util::{age, clip, home, Colors};
+use util::{age, clip, home, Colors, NAME};
 
 // Codex: те же имена событий, но без Notification (уведомление о разрешении шлём сами)
 const CODEX_EVENTS: [&str; 6] =
@@ -50,13 +50,13 @@ fn main() {
         Some(&("daemon" | "paste-image" | "pty-hold" | "pty-screen" | "serve")) => {}
         Some(&("hook" | "statusline" | "bar" | "dash")) =>
             if let schema::Check::TooNew(_) = schema::check(&util::data_dir()) { std::process::exit(0) },
-        _ => if let Err(e) = schema::ensure(&util::data_dir()) { eprintln!("nest: {e}"); std::process::exit(3) },
+        _ => if let Err(e) = schema::ensure(&util::data_dir()) { eprintln!("{NAME}: {e}"); std::process::exit(3) },
     }
     let code = match a.as_slice() {
         // сборка без DelyOS (без --features delyos): команды DelyOS — коротким отказом
         #[cfg(not(feature = "delyos"))]
         [cmd @ ("daemon" | "host" | "hosts" | "atlas" | "docker" | "migrate" | "mobile" | "api" | "sync"), ..] => {
-            eprintln!("nest: {cmd} есть только в сборке DelyOS");
+            eprintln!("{NAME}: {cmd} есть только в сборке DelyOS");
             1
         }
         // команда агента профиля с другой машины (ssh её nest'а владельца) — первой, до всего остального
@@ -64,7 +64,7 @@ fn main() {
         ["--as-agent", p, rest @ ..] => iso::from_remote(p, &rest.iter().map(|s| s.to_string()).collect::<Vec<_>>()),
         [] => match tui::run() {
             Ok(()) => 0,
-            Err(e) => { eprintln!("nest: {e}"); 1 }
+            Err(e) => { eprintln!("{NAME}: {e}"); 1 }
         },
         ["hook"] => { hook::run("claude", ""); 0 }
         ["hook", kind] => { hook::run(kind, ""); 0 }
@@ -87,7 +87,7 @@ fn main() {
         [cmd @ ("send" | "wait" | "last" | "open" | "kill" | "sleep" | "wake"), name, rest @ ..] if remote::split(name).is_some() => {
             let (n, h) = remote::split(name).unwrap();
             if *cmd == "open" {
-                match remote::open(h, n) { Ok(()) => 0, Err(e) => { eprintln!("nest: {e}"); 1 } }
+                match remote::open(h, n) { Ok(()) => 0, Err(e) => { eprintln!("{NAME}: {e}"); 1 } }
             } else {
                 let mut a = vec![*cmd, n];
                 a.extend_from_slice(rest);
@@ -142,9 +142,9 @@ fn main() {
         ["setup", "--remove"] => setup(true),
         ["open", name] => {
             if pty::alive(name) || reg::load(name).is_some() { ws::open(name); 0 }
-            else { eprintln!("nest: нет пространства «{name}»"); 1 }
+            else { eprintln!("{NAME}: нет пространства «{name}»"); 1 }
         }
-        ["wake", name] => match ws::wake(name) { Ok(()) => 0, Err(e) => { eprintln!("nest: {e}"); 1 } },
+        ["wake", name] => match ws::wake(name) { Ok(()) => 0, Err(e) => { eprintln!("{NAME}: {e}"); 1 } },
         ["sleep", name] => { ws::sleep(name); hook::bar_refresh(); 0 }
         ["kill", name] => { ws::forget(name); hook::bar_refresh(); 0 }
         ["new", name, rest @ ..] => new(name, rest),
@@ -157,7 +157,7 @@ fn main() {
         ["profile", "env", name, rest @ ..] => {
             // окружение, с которым nest запустит агента профиля (как при запуске: заодно соберёт правила
             // в папку аккаунта). Аккаунт — --account, иначе первый Claude-аккаунт профиля.
-            if !profile::exists(name) { eprintln!("nest: нет профиля «{name}»"); 1 }
+            if !profile::exists(name) { eprintln!("{NAME}: нет профиля «{name}»"); 1 }
             else {
                 let o = Opts::parse(rest);
                 let acc = profile::account(&o.account).filter(|a| a.profile == *name)
@@ -170,7 +170,7 @@ fn main() {
         ["profile", "set", name, rest @ ..] => profile_set(name, rest, false),
         ["profile", "rm", name] => match profile::remove(name) {
             Ok(m) => { println!("{m}"); 0 }
-            Err(e) => { eprintln!("nest: {e}"); 1 }
+            Err(e) => { eprintln!("{NAME}: {e}"); 1 }
         },
         ["account", "list"] | ["accounts"] => { account_list(); 0 }
         ["account", "add", name, rest @ ..] => account_add(name, rest),
@@ -186,7 +186,7 @@ fn main() {
             std::thread::sleep(std::time::Duration::from_secs(2)); // агент дописывает свой Stop
             if let Some(r) = ws::apply_pending(ws_name) {
                 let m = r.unwrap_or_else(|e| format!("«{ws_name}»: аккаунт не сменён — {e}"));
-                util::notify(&util::Note { title: "nest: аккаунт воркера", body: &m, urg: None, icon: None, tag: None });
+                util::notify(&util::Note { title: &format!("{NAME}: аккаунт воркера"), body: &m, urg: None, icon: None, tag: None });
                 hook::bar_refresh();
             }
             0
@@ -197,7 +197,7 @@ fn main() {
             for acc in profile::accounts() {
                 match profile::share_history(&acc) {
                     Ok(notes) => for n in notes { println!("{n}"); },
-                    Err(e) => { eprintln!("nest: {e}"); code = 1; }
+                    Err(e) => { eprintln!("{NAME}: {e}"); code = 1; }
                 }
             }
             code
@@ -220,13 +220,13 @@ fn main() {
                 }
             }
             if ok { dialog::cli_answer(name, fp, ans, &text, &from) }
-            else { eprintln!("nest answer <пр-во> <отпечаток> <yes|no|N> [--text …] [--from …]"); 1 }
+            else { eprintln!("{NAME} answer <пр-во> <отпечаток> <yes|no|N> [--text …] [--from …]"); 1 }
         }
         // боты
         ["bot", "new", name, rest @ ..] => bot_new(name, rest),
         ["bot", "every", bot, when, task @ ..] if !task.is_empty() => match bots::every(bot, when, &task.join(" ")) {
             Ok(m) => { println!("{m}"); 0 }
-            Err(e) => { eprintln!("nest: {e}"); 1 }
+            Err(e) => { eprintln!("{NAME}: {e}"); 1 }
         },
         ["bot", "jobs", bot] => {
             let j = bots::jobs(bot);
@@ -240,22 +240,22 @@ fn main() {
         }
         ["bot", "last", bot, n] => match n.parse::<u32>() {
             Ok(n) => { print!("{}", side::job_report(bot, n)); 0 }
-            Err(_) => { eprintln!("nest: номер задачи — число"); 2 }
+            Err(_) => { eprintln!("{NAME}: номер задачи — число"); 2 }
         },
         ["bot", "off", bot, n] => match n.parse().map_err(|_| "номер задачи — число".to_string()).and_then(|n| bots::off(bot, n)) {
             Ok(()) => { println!("задача {n} бота «{bot}» убрана"); 0 }
-            Err(e) => { eprintln!("nest: {e}"); 1 }
+            Err(e) => { eprintln!("{NAME}: {e}"); 1 }
         },
         // уборка памяти бота (bots.rs): --all — таймер nest-memtidy (только выше порога), --fg — сама уборка
         ["bot", "tidy", "--all"] => { bots::tidy_all(); 0 }
         ["bot", "tidy", bot, "--fg"] => match bots::tidy(bot, true) {
             Ok(Some(st)) => { println!("уборка памяти бота «{bot}»: {st}"); 0 }
             Ok(None) => { println!("уборка памяти бота «{bot}» уже идёт"); 0 }
-            Err(e) => { eprintln!("nest: {e}"); 1 }
+            Err(e) => { eprintln!("{NAME}: {e}"); 1 }
         },
         ["bot", "tidy", bot] => match bots::tidy_bg(bot) {
             Ok(()) => { println!("уборка памяти бота «{bot}» запущена — итог в его журнале (и в «Нужно тебе», если есть вопросы)"); 0 }
-            Err(e) => { eprintln!("nest: {e}"); 1 }
+            Err(e) => { eprintln!("{NAME}: {e}"); 1 }
         },
         ["bot", "list"] | ["bots"] => {
             for w in reg::all().into_iter().filter(|w| w.bot && iso::shown(&w.profile_name())) {
@@ -266,7 +266,7 @@ fn main() {
         }
         ["run", bot, job @ ..] if !job.is_empty() => match bots::run(bot, &job.join(" ")) {
             Ok(()) => 0,
-            Err(e) => { eprintln!("nest: {e}"); 1 }
+            Err(e) => { eprintln!("{NAME}: {e}"); 1 }
         },
         ["inbox"] => {
             for i in inbox::all() { println!("[{}] {} · {}
@@ -281,35 +281,35 @@ fn main() {
 }
 
 fn help() {
-    println!("nest — агенты и рабочие пространства (tmux + Claude Code)
+    println!("{NAME} — агенты и рабочие пространства (tmux + Claude Code)
 
-  nest                              экран: список, превью, управление
-  nest toggle                       Win+O: показать экран / спрятать, если он уже в фокусе
-  nest quick [--agent codex] [--profile П] [папка]
-                                    Win+C: агент сразу пространством nest, имя по времени
-  nest new <имя> [папка] [--wt] [--agent claude|codex|«команда»] [--profile П] [--account А] [--model М] [--on машина] [-- задача]
+  {NAME}                              экран: список, превью, управление
+  {NAME} toggle                       Win+O: показать экран / спрятать, если он уже в фокусе
+  {NAME} quick [--agent codex] [--profile П] [папка]
+                                    Win+C: агент сразу пространством {NAME}, имя по времени
+  {NAME} new <имя> [папка] [--wt] [--agent claude|codex|«команда»] [--profile П] [--account А] [--model М] [--on машина] [-- задача]
                                     новое пространство: агент в tmux-сессии (по умолчанию Claude);
                                     --model — Claude: opus|sonnet|haiku|fable|claude-…, Codex: gpt-… (и при пробуждении);
-                                    --wt — в отдельном git worktree (ветка nest/<имя>);
+                                    --wt — в отдельном git worktree (ветка {NAME}/<имя>);
                                     папка по умолчанию — папка проектов профиля;
                                     --on — запустить на другой машине (живёт и тратит ресурсы там)
-  nest open <имя>                   окно пространства (спящее — поднять и продолжить разговор)
-  nest wake <имя>                   поднять спящее в фоне, не открывая окно
-  nest sleep <имя>                  усыпить: агент закрыт, память свободна, разговор сохранён
-  nest kill <имя>                   удалить из списка (папка и worktree остаются)
-  nest gc [--profile П] [--dry-run] [--only <имя>]
+  {NAME} open <имя>                   окно пространства (спящее — поднять и продолжить разговор)
+  {NAME} wake <имя>                   поднять спящее в фоне, не открывая окно
+  {NAME} sleep <имя>                  усыпить: агент закрыт, память свободна, разговор сохранён
+  {NAME} kill <имя>                   удалить из списка (папка и worktree остаются)
+  {NAME} gc [--profile П] [--dry-run] [--only <имя>]
                                     убрать отработавшие worktree: агент не занят, всё закоммичено и
                                     отправлено, ветка влита (или её MR слит); остальное — «осталось: причина»
-  nest ls [--json] [--on машина]    список и статусы (--json — для других машин; --on — той машины)
-  nest usage [--profile П] [--bot Б | --ws имя] [--days N] [--by bot|ws|repo|day|model]
+  {NAME} ls [--json] [--on машина]    список и статусы (--json — для других машин; --on — той машины)
+  {NAME} usage [--profile П] [--bot Б | --ws имя] [--days N] [--by bot|ws|repo|day|model]
                                     расход токенов из журналов агентов: ответы, кэш, input/output, контекст,
                                     оценка по ценам API (у подписки — эквивалент); по умолчанию 7 дней, по пространству
-  nest daemon                       служба владельца для изолированных профилей (агенты — ag-<профиль>)
-  nest setup [--remove]             подключить/убрать хуки статуса (у каждого аккаунта Claude и Codex)
+  {NAME} daemon                       служба владельца для изолированных профилей (агенты — ag-<профиль>)
+  {NAME} setup [--remove]             подключить/убрать хуки статуса (у каждого аккаунта Claude и Codex)
 
 профили (свои боты, проекты, пространства и git; работают все сразу) и аккаунты (логин агента):
-  nest profile list
-  nest profile new <имя> [--color green] [--projects папка] [--bots папка]
+  {NAME} profile list
+  {NAME} profile new <имя> [--color green] [--projects папка] [--bots папка]
                          [--git-name «Имя»] [--git-email почта] [--ssh-key ~/.ssh/ключ]
                          [--ssh-config ~/profiles/<имя>/.ssh/config]  ssh агентов и git профиля
                                           (пусто — <папка профиля>/.ssh/config, если есть; не у deellay)
@@ -319,99 +319,99 @@ fn help() {
                                           ~/profiles/<имя>/boards у других; вернуть — default)
                          [--docker-mem 6G]  лимит памяти Docker профиля (dockerd + контейнеры;
                                           по умолчанию 4G/5G, вернуть — default)
-  nest profile set <имя> …                те же ключи — поменять (git профиля: GIT_CONFIG_GLOBAL у
-                                          агентов nest, includeIf по папке проектов в ~/.gitconfig)
-  nest profile glab <имя> [хост]          вход glab профиля (свой токен: GLAB_CONFIG_DIR у агентов профиля);
+  {NAME} profile set <имя> …                те же ключи — поменять (git профиля: GIT_CONFIG_GLOBAL у
+                                          агентов {NAME}, includeIf по папке проектов в ~/.gitconfig)
+  {NAME} profile glab <имя> [хост]          вход glab профиля (свой токен: GLAB_CONFIG_DIR у агентов профиля);
                                           хост — по умолчанию из «пуш только в»
-  nest profile access <имя>               каталог доступов профиля БЕЗ СЕКРЕТОВ (адрес, как войти, права) — в $EDITOR;
+  {NAME} profile access <имя>               каталог доступов профиля БЕЗ СЕКРЕТОВ (адрес, как войти, права) — в $EDITOR;
                                           агентам — копия при запуске (путь в NEST_ACCESS), с похожим на секрет — нет
-  nest profile env <имя> [--account А]    окружение агентов профиля (PATH с ssh профиля, GIT_CONFIG_GLOBAL,
+  {NAME} profile env <имя> [--account А]    окружение агентов профиля (PATH с ssh профиля, GIT_CONFIG_GLOBAL,
                                           DOCKER_HOST — свой rootless Docker у каждого профиля)
-  nest migrate <профиль> [--dry-run] [--yes] | --undo <профиль>
+  {NAME} migrate <профиль> [--dry-run] [--yes] | --undo <профиль>
                                           перенос профиля к ag-<профиль> (изоляция) и обратно
-  nest git [аргументы git]                git в текущей папке: в репозитории изолированного агента — от его имени
-  nest docker [--profile П]               Docker профилей: работает/спит, контейнеры (состояние, код выхода,
+  {NAME} git [аргументы git]                git в текущей папке: в репозитории изолированного агента — от его имени
+  {NAME} docker [--profile П]               Docker профилей: работает/спит, контейнеры (состояние, код выхода,
                                           время, порты, compose-проект, память, CPU), всего против лимита
-  nest board [бот/]имя [--profile П]     доски профиля и ботов (Excalidraw локально, окно Chrome; W в nest,
-                                          w в панели бота): list · new · mv · dir [бот] (nest board help)
-  nest sync [--profile П]                 профиль между машинами (приватный git): собрать → слить → разложить → push
-  nest sync on|off [--profile П]          sync выключен по умолчанию (решение 7 декабря); on — вернуть, клон не удалялся
-  nest sync setup <url>                   первая машина (пустой репозиторий), напр. git@gitlab.com:deellaydev/nest-deellay.git
-  nest sync clone <url>                   новая машина: клон и раскладка;  nest sync status [--short] [--no-fetch]
-  nest rules [--profile П]                правила агентов: общие (все профили) или профиля — в $EDITOR,
+  {NAME} board [бот/]имя [--profile П]     доски профиля и ботов (Excalidraw локально, окно Chrome; W в {NAME},
+                                          w в панели бота): list · new · mv · dir [бот] ({NAME} board help)
+  {NAME} sync [--profile П]                 профиль между машинами (приватный git): собрать → слить → разложить → push
+  {NAME} sync on|off [--profile П]          sync выключен по умолчанию (решение 7 декабря); on — вернуть, клон не удалялся
+  {NAME} sync setup <url>                   первая машина (пустой репозиторий), напр. git@gitlab.com:deellaydev/nest-deellay.git
+  {NAME} sync clone <url>                   новая машина: клон и раскладка;  {NAME} sync status [--short] [--no-fetch]
+  {NAME} rules [--profile П]                правила агентов: общие (все профили) или профиля — в $EDITOR,
                                           потом собрать в CLAUDE.md / AGENTS.md каждого аккаунта
-  nest rules show [--profile П]           что получат агенты профиля;  nest rules sync — только собрать
-  nest skills                             скиллы Claude для всех аккаунтов: общие и профилей, что где подключено
-  nest skills add <git-url|owner/repo> <путь-в-репо|имя> [--profile П] [--ref ветка] [-y]
-                                          клон в ~/.cache/nest, ПРОВЕРКА (скрипты, сеть, пакеты, хуки) и вопрос,
-                                          копия в ~/.config/nest/skills[-П]/<имя> (+ <имя>.source), ссылки в аккаунты
-  nest skills update [имя] [--profile П]  свежий коммит: что изменилось + проверка, потом вопрос
-  nest skills rm <имя> [--profile П]      убрать;  nest skills check <папка> — только проверка;  sync — ссылки
-  nest plugins [add|rm <плагин@маркетплейс> [--source owner/repo] [--profile П] | sync]
+  {NAME} rules show [--profile П]           что получат агенты профиля;  {NAME} rules sync — только собрать
+  {NAME} skills                             скиллы Claude для всех аккаунтов: общие и профилей, что где подключено
+  {NAME} skills add <git-url|owner/repo> <путь-в-репо|имя> [--profile П] [--ref ветка] [-y]
+                                          клон в ~/.cache/{NAME}, ПРОВЕРКА (скрипты, сеть, пакеты, хуки) и вопрос,
+                                          копия в ~/.config/{NAME}/skills[-П]/<имя> (+ <имя>.source), ссылки в аккаунты
+  {NAME} skills update [имя] [--profile П]  свежий коммит: что изменилось + проверка, потом вопрос
+  {NAME} skills rm <имя> [--profile П]      убрать;  {NAME} skills check <папка> — только проверка;  sync — ссылки
+  {NAME} plugins [add|rm <плагин@маркетплейс> [--source owner/repo] [--profile П] | sync]
                                           плагины Claude для всех аккаунтов (claude plugin install в каждом);
                                           каталог и плагин закреплены на коммите, автообновление выключено
-  nest plugins update <плагин@маркетплейс> [-y]  разница с закреплённым (коммиты, файлы, хуки и скрипты целиком),
+  {NAME} plugins update <плагин@маркетплейс> [-y]  разница с закреплённым (коммиты, файлы, хуки и скрипты целиком),
                                           после «да» — обновить и закрепить новое
-  nest profile rm <имя>                   удалить пустой профиль (папки и данные Docker на диске остаются)
-  (всё это и в экране nest: u — профили)
-  nest account add <имя> [--agent codex] [--profile П] [--device]   папка аккаунта + хуки, затем вход
-  nest account login <имя> [--device]     войти заново (агент в папке аккаунта; Claude — /login;
+  {NAME} profile rm <имя>                   удалить пустой профиль (папки и данные Docker на диске остаются)
+  (всё это и в экране {NAME}: u — профили)
+  {NAME} account add <имя> [--agent codex] [--profile П] [--device]   папка аккаунта + хуки, затем вход
+  {NAME} account login <имя> [--device]     войти заново (агент в папке аккаунта; Claude — /login;
                                           --device — Codex по коду на другом устройстве: codex login --device-auth)
-  nest account list                       почта, тариф, вход (срок токена), лимиты 5ч/неделя
-  nest account token <имя> [--rm]         вход Claude на второй машине: токен `claude setup-token` (скрытый ввод)
-                                          → файл 600 в папке аккаунта, ccs/nest run отдают его claude
-  nest account use <пространство> <аккаунт> [--with-workers]
+  {NAME} account list                       почта, тариф, вход (срок токена), лимиты 5ч/неделя
+  {NAME} account token <имя> [--rm]         вход Claude на второй машине: токен `claude setup-token` (скрытый ввод)
+                                          → файл 600 в папке аккаунта, ccs/{NAME} run отдают его claude
+  {NAME} account use <пространство> <аккаунт> [--with-workers]
                                           сменить аккаунт (тот же профиль и агент): агент
                                           засыпает и поднимается с тем же разговором;
                                           у бота --with-workers — и его воркеров того же агента
                                           (работающего — после его хода, ждущего тебя — нет;
                                           без флага в терминале спросит, без терминала — только бот)
-  nest account history                    общая история разговоров у аккаунтов профиля (делает и nest setup)
+  {NAME} account history                    общая история разговоров у аккаунтов профиля (делает и {NAME} setup)
   (профиль по умолчанию — {def}: ~/projects, ~/bots, аккаунты claude = ~/.claude, codex = ~/.codex)
 
 оркестрация (агент может раздавать задачи другим агентам):
-  nest send <имя> <текст>           написать агенту пространства (как будто набрал в его окне)
-  nest wait <имя> [--timeout сек]   дождаться, пока он закончит ход, и вывести его ответ;
+  {NAME} send <имя> <текст>           написать агенту пространства (как будто набрал в его окне)
+  {NAME} wait <имя> [--timeout сек]   дождаться, пока он закончит ход, и вывести его ответ;
                                     код 0 — готово, 2 — ждёт разрешения/ответа, 1 — таймаут
-  nest last <имя>                   последний ответ агента
+  {NAME} last <имя>                   последний ответ агента
   (имя@машина — агент другой машины: send/wait/last/open/kill/sleep/wake идут туда через ssh)
 
 другие машины (Tailscale SSH: на той машине `sudo tailscale up --ssh`; openssh-server не нужен):
-  nest host add <имя> [<имя в tailnet или 100.x>]   машина в ~/.config/nest/hosts.json (переносит nest sync)
-  nest host rm <имя> · nest host list · nest host check <имя>
-                                    агенты машин видны в экране nest как имя@машина (Enter — окно там;
+  {NAME} host add <имя> [<имя в tailnet или 100.x>]   машина в ~/.config/{NAME}/hosts.json (переносит {NAME} sync)
+  {NAME} host rm <имя> · {NAME} host list · {NAME} host check <имя>
+                                    агенты машин видны в экране {NAME} как имя@машина (Enter — окно там;
                                     Ctrl+Enter или @ — выбрать, где запустить спящее или новое)
 
 боты (папка ~/bots/<имя>: роль SOUL.md, память MEMORY.md, журнал, расписание):
-  nest bot new <имя> [--agent codex] [--profile П] [--account А]
+  {NAME} bot new <имя> [--agent codex] [--profile П] [--account А]
                                           новый бот; в первом разговоре он спросит, чем заниматься
-  nest bot every <бот> «когда» <задача>   по расписанию: «будни 09:00», «ежедневно 21:00», «каждый час»
-  nest bot jobs <бот> · nest bot off <бот> <номер> · nest bot list
-  nest bot tidy <бот>                     уборка памяти сейчас (ночью — сама, если MEMORY.md больше nest config memory-tidy)
-  nest bot last <бот> <номер>              итог последнего запуска задачи (тихо / ответ / упал) и ответ
-  nest run <бот> <номер|задача>            запустить сейчас без окна (ответ — в журнал и «Нужно тебе»)
-  nest serve [status [--json]|watch]      служба расписания и событий (nestd): задачи ботов и служебные без
-                                          таймеров systemd, если nest config scheduler nestd (иначе — таймеры)
-  nest inbox                               сообщения ботов («Нужно тебе»)
-  nest ci                                  упавший CI и замечания к MR — воркерам (таймер раз в 5 мин;
-                                          nest config ci-feedback on|off)
-  nest side on|off|toggle [--left|--right] <бот>
+  {NAME} bot every <бот> «когда» <задача>   по расписанию: «будни 09:00», «ежедневно 21:00», «каждый час»
+  {NAME} bot jobs <бот> · {NAME} bot off <бот> <номер> · {NAME} bot list
+  {NAME} bot tidy <бот>                     уборка памяти сейчас (ночью — сама, если MEMORY.md больше {NAME} config memory-tidy)
+  {NAME} bot last <бот> <номер>              итог последнего запуска задачи (тихо / ответ / упал) и ответ
+  {NAME} run <бот> <номер|задача>            запустить сейчас без окна (ответ — в журнал и «Нужно тебе»)
+  {NAME} serve [status [--json]|watch]      служба расписания и событий (nestd): задачи ботов и служебные без
+                                          таймеров systemd, если {NAME} config scheduler nestd (иначе — таймеры)
+  {NAME} inbox                               сообщения ботов («Нужно тебе»)
+  {NAME} ci                                  упавший CI и замечания к MR — воркерам (таймер раз в 5 мин;
+                                          {NAME} config ci-feedback on|off)
+  {NAME} side on|off|toggle [--left|--right] <бот>
                                           панели в окне бота (без флага — обе): слева боты и агенты
                                           профиля, справа воркеры, джобы и аккаунт бота. В окне —
                                           Ctrl+B B (левая), Ctrl+B S (правая), q в панели; Ctrl+B ←→ —
                                           между панелями. Узкое окно: <150 колонок — без левой, <100 — без обеих
 
-MCP (общие — nest раскладывает во все аккаунты; свои бота/проекта — claude mcp add -s project в его папке):
-  nest mcp [--profile П]                   у кого какие MCP: общие и профиля, аккаунты (user), боты и проекты
+MCP (общие — {NAME} раскладывает во все аккаунты; свои бота/проекта — claude mcp add -s project в его папке):
+  {NAME} mcp [--profile П]                   у кого какие MCP: общие и профиля, аккаунты (user), боты и проекты
                                           (.mcp.json, local); только имена, тип и имена ключей
-  nest mcp add <имя> [--profile П] [--env KEY[=secret|=${{VAR}}|=${{file:~/путь}}]…] [-y] -- <команда> <аргументы…>
-  nest mcp add <имя> [--profile П] --url <url> [--type http|sse] [--header Имя=secret|=${{VAR}}…] [-y]
+  {NAME} mcp add <имя> [--profile П] [--env KEY[=secret|=${{VAR}}|=${{file:~/путь}}]…] [-y] -- <команда> <аргументы…>
+  {NAME} mcp add <имя> [--profile П] --url <url> [--type http|sse] [--header Имя=secret|=${{VAR}}…] [-y]
                                           ПРОВЕРКА (команда, закреплена ли версия у npx/uvx, сеть, секреты) и вопрос,
-                                          ~/.config/nest/mcp[-П]/<имя>.json, потом во все аккаунты (Claude — -s user,
+                                          ~/.config/{NAME}/mcp[-П]/<имя>.json, потом во все аккаунты (Claude — -s user,
                                           Codex — [mcp_servers] в config.toml); свои MCP аккаунта не трогает
-  nest mcp rm <имя> [--profile П]  ·  nest mcp sync
-  nest mcp secret KEY [--profile П] [--rm]  секрет профиля для ${{secret:KEY}} (вводит владелец, без эха; файл 600);
-                                          в конфиг аккаунта не попадает — сервер запускает nest mcp run", def = profile::DEFAULT);
+  {NAME} mcp rm <имя> [--profile П]  ·  {NAME} mcp sync
+  {NAME} mcp secret KEY [--profile П] [--rm]  секрет профиля для ${{secret:KEY}} (вводит владелец, без эха; файл 600);
+                                          в конфиг аккаунта не попадает — сервер запускает {NAME} mcp run", def = profile::DEFAULT);
 }
 
 /// Win+C: агент сразу как пространство nest (переживёт перезагрузку, есть история и ревью).
@@ -433,15 +433,15 @@ fn quick(rest: &[&str]) -> i32 {
     }
     match ws::create(&name, &dir, false, "", &kind, &o.profile, &o.account, "", "") {
         Ok(_) => { ws::open(&name); 0 }
-        Err(e) => { util::notify(&util::Note { title: "nest", body: &e, urg: None, icon: None, tag: None }); eprintln!("nest: {e}"); 1 }
+        Err(e) => { util::notify(&util::Note { title: NAME, body: &e, urg: None, icon: None, tag: None }); eprintln!("{NAME}: {e}"); 1 }
     }
 }
 
 fn bot_new(name: &str, rest: &[&str]) -> i32 {
     let o = Opts::parse(rest);
     match bots::create(name, &agents::Kind::parse(&o.agent), &o.profile, &o.account) {
-        Ok(dir) => { println!("бот «{name}» создан: {}\nпоговорить: nest open {name}", dir.display()); 0 }
-        Err(e) => { eprintln!("nest: {e}"); 1 }
+        Ok(dir) => { println!("бот «{name}» создан: {}\nпоговорить: {NAME} open {name}", dir.display()); 0 }
+        Err(e) => { eprintln!("{NAME}: {e}"); 1 }
     }
 }
 
@@ -451,7 +451,7 @@ fn agent_of(name: &str) -> Option<state::Agent> {
 
 fn send(name: &str, text: &str) -> i32 {
     if !pty::alive(name) {
-        eprintln!("nest: пространство «{name}» не запущено (nest wake {name})");
+        eprintln!("{NAME}: пространство «{name}» не запущено ({NAME} wake {name})");
         return 1;
     }
     // время — в секундах: прошлое «готово» этой же секунды wait принял бы за ответ на новое поручение
@@ -464,7 +464,7 @@ fn send(name: &str, text: &str) -> i32 {
         // от агента (или от службы — от агента её профиля): его текст — только цитатой (аудит 2, Н1)
         let from = std::env::var(util::WS_VAR).ok().filter(|w| !w.is_empty() && w != name)
             .or_else(|| iso::forced().map(|p| format!("агента профиля {p}")));
-        watch::keep(name, &match &from { Some(f) => format!("[nest] сообщение от {f}: {}", util::quote(text, 2000)), None => text.to_string() });
+        watch::keep(name, &match &from { Some(f) => format!("[{NAME}] сообщение от {f}: {}", util::quote(text, 2000)), None => text.to_string() });
         let title = match &from { Some(f) => format!("{name}: сообщение от {f}"), None => format!("{name}: сообщение") };
         let note = "агент получит с твоим следующим сообщением";
         util::notify(&util::Note { title: &title, body: &format!("{text}\n{note}"), urg: Some(util::Urg::Normal), icon: Some("utilities-terminal"), tag: None });
@@ -480,7 +480,7 @@ fn send(name: &str, text: &str) -> i32 {
 /// раньше, чем его начали ждать, — тогда ответ отдаём сразу.
 fn wait(name: &str, timeout: u64) -> i32 {
     if !pty::alive(name) {
-        eprintln!("nest: пространство «{name}» не запущено");
+        eprintln!("{NAME}: пространство «{name}» не запущено");
         return 1;
     }
     let start = util::now();
@@ -495,7 +495,7 @@ fn wait(name: &str, timeout: u64) -> i32 {
             }
         }
         if util::now().saturating_sub(start) >= timeout {
-            eprintln!("nest: «{name}» не закончил за {timeout} с");
+            eprintln!("{NAME}: «{name}» не закончил за {timeout} с");
             return 1;
         }
         std::thread::sleep(std::time::Duration::from_secs(2));
@@ -505,7 +505,7 @@ fn wait(name: &str, timeout: u64) -> i32 {
 fn last(name: &str) -> i32 {
     match agent_of(name) {
         Some(a) => { println!("{}", util::safe_text(&a.msg, true)); 0 }
-        None => { eprintln!("nest: у «{name}» нет данных об агенте"); 1 }
+        None => { eprintln!("{NAME}: у «{name}» нет данных об агенте"); 1 }
     }
 }
 
@@ -554,17 +554,17 @@ fn new(name: &str, rest: &[&str]) -> i32 {
         Ok((path, inc)) => {
             if !parent.is_empty() { ci::kick(); } // воркер бота — следить за CI/MR его ветки
             if !inc.is_empty() { println!("{inc}"); }
-            println!("«{name}» создано: {path}\nоткрыть: nest open {name}"); 0
+            println!("«{name}» создано: {path}\nоткрыть: {NAME} open {name}"); 0
         }
-        Err(e) => { eprintln!("nest: {e}"); 1 }
+        Err(e) => { eprintln!("{NAME}: {e}"); 1 }
     }
 }
 
 /// Не exec: после detach (Ctrl+B D) в терминале может остаться оболочка — фон терминала вернуть (OSC 111).
 fn attach(name: &str) -> i32 {
     if !pty::alive(name) {
-        if reg::load(name).is_none() { eprintln!("nest: нет пространства «{name}»"); return 1; }
-        if let Err(e) = ws::wake(name) { eprintln!("nest: {e}"); return 1; }
+        if reg::load(name).is_none() { eprintln!("{NAME}: нет пространства «{name}»"); return 1; }
+        if let Err(e) = ws::wake(name) { eprintln!("{NAME}: {e}"); return 1; }
     }
     // агент в держателе (holder.rs): подключиться к нему напрямую, tmux не нужен
     if holder::alive(name) { return holder::attach(name); }
@@ -574,7 +574,7 @@ fn attach(name: &str) -> i32 {
     tty(tmux::osc_bg(true));
     let rc = match std::process::Command::new(&argv[0]).args(&argv[1..]).status() {
         Ok(s) => s.code().unwrap_or(1),
-        Err(e) => { eprintln!("nest: {e}"); 1 }
+        Err(e) => { eprintln!("{NAME}: {e}"); 1 }
     };
     tty(tmux::osc_bg(false));
     rc
@@ -682,7 +682,7 @@ fn setup(remove: bool) -> i32 {
         for p in profile::all() {
             match docker::enable(&p.name) {
                 Ok(notes) => for n in notes { println!("{n}"); },
-                Err(e) => eprintln!("nest: {e}"),
+                Err(e) => eprintln!("{NAME}: {e}"),
             }
         }
     }
@@ -696,7 +696,7 @@ fn setup_account(acc: &profile::Account, remove: bool) -> i32 {
     match rules::sync(acc, remove) {
         Ok(true) => println!("правила: {}", rules::target(acc).display()),
         Ok(false) => {}
-        Err(e) => eprintln!("nest: {e}"),
+        Err(e) => eprintln!("{NAME}: {e}"),
     }
     // общие скиллы (ссылки в <аккаунт>/skills) и плагины Claude; --remove убирает то, что ставил nest
     skills::sync_print(acc, remove);
@@ -709,7 +709,7 @@ fn setup_account(acc: &profile::Account, remove: bool) -> i32 {
     if !remove {
         match profile::share_history(acc) {
             Ok(notes) => for n in notes { println!("{n}"); },
-            Err(e) => eprintln!("nest: {e}"),
+            Err(e) => eprintln!("{NAME}: {e}"),
         }
     }
     let exe = crate::util::nest_bin();
@@ -791,13 +791,13 @@ fn glab_login_host(p: &profile::Profile, arg: Option<&str>) -> Option<String> {
 fn profile_glab(name: &str, rest: &[&str]) -> i32 {
     // основной до переноса — glab владельца; после (изолирован) у его агентов свой GLAB_CONFIG_DIR в доме агента
     if name == profile::DEFAULT && !profile::isolated(name) {
-        eprintln!("nest: у {} glab обычный (~/.config/glab-cli): glab auth login", profile::DEFAULT);
+        eprintln!("{NAME}: у {} glab обычный (~/.config/glab-cli): glab auth login", profile::DEFAULT);
         return 1;
     }
-    if !profile::exists(name) { eprintln!("nest: нет профиля «{name}»"); return 1; }
+    if !profile::exists(name) { eprintln!("{NAME}: нет профиля «{name}»"); return 1; }
     let p = profile::get(name);
     let Some(host) = glab_login_host(&p, rest.first().copied()) else {
-        eprintln!("nest: хост не знаю — nest profile glab {name} gitlab.example.com");
+        eprintln!("{NAME}: хост не знаю — {NAME} profile glab {name} gitlab.example.com");
         return 2;
     };
     let env = profile::env(name, None);
@@ -807,14 +807,14 @@ fn profile_glab(name: &str, rest: &[&str]) -> i32 {
     // от имени хозяина папки
     if gd.is_dir() {
         if let Err(e) = iso::sh(&gd, "find \"$1\" -type f ! -perm 600 -exec chmod 600 {} +", &[&gd], None) {
-            eprintln!("nest: права {}: {e}", util::tilde(&gd));
+            eprintln!("{NAME}: права {}: {e}", util::tilde(&gd));
         }
     }
     // изолирован — токен у агента: вход от его имени
     match iso::command_of(name, "glab", &env).args(["auth", "login", "--hostname", &host]).status() {
         Ok(s) if s.success() => 0,
         Ok(_) => 1,
-        Err(e) => { eprintln!("nest: glab: {e} (не установлен? он в packages.txt — sudo install.sh)"); 1 }
+        Err(e) => { eprintln!("{NAME}: glab: {e} (не установлен? он в packages.txt — sudo install.sh)"); 1 }
     }
 }
 
@@ -843,7 +843,7 @@ fn profile_set(name: &str, rest: &[&str], create: bool) -> i32 {
             "--boards" => {
                 let v = if v == "-" || v == "default" { String::new() } else { v };
                 if !(v.is_empty() || v.starts_with('/') || v.starts_with('~')) {
-                    eprintln!("nest: --boards: полный путь или ~/… (вернуть по умолчанию — default)");
+                    eprintln!("{NAME}: --boards: полный путь или ~/… (вернуть по умолчанию — default)");
                     return 2;
                 }
                 boards_dir = Some(v);
@@ -852,17 +852,17 @@ fn profile_set(name: &str, rest: &[&str], create: bool) -> i32 {
             "--docker-mem" => {
                 let v = if v == "-" || v == "default" { String::new() } else { v };
                 if !v.is_empty() && docker::parse_mem(&v).is_none() {
-                    eprintln!("nest: --docker-mem: например 6G или 1500M (не меньше 256M); вернуть общий — default");
+                    eprintln!("{NAME}: --docker-mem: например 6G или 1500M (не меньше 256M); вернуть общий — default");
                     return 2;
                 }
                 docker_mem = Some(v);
             }
-            k => { eprintln!("nest: не знаю ключ {k}"); return 2; }
+            k => { eprintln!("{NAME}: не знаю ключ {k}"); return 2; }
         }
         i += 2;
     }
     if i < rest.len() {
-        eprintln!("nest: у {} нет значения", rest[i]);
+        eprintln!("{NAME}: у {} нет значения", rest[i]);
         return 2;
     }
     match profile::store(&p, create) {
@@ -870,7 +870,7 @@ fn profile_set(name: &str, rest: &[&str], create: bool) -> i32 {
             for w in warn { println!("внимание: {w}"); }
             println!("профиль «{name}»: проекты {}, боты {}", p.projects, p.bots);
             if let Some(b) = boards_dir {
-                if let Err(e) = profile::set_field(name, "boards", &b) { eprintln!("nest: {e}"); return 1; }
+                if let Err(e) = profile::set_field(name, "boards", &b) { eprintln!("{NAME}: {e}"); return 1; }
                 println!("доски: {}", boards::dir_spec(name));
             }
             #[cfg(feature = "delyos")]
@@ -878,7 +878,7 @@ fn profile_set(name: &str, rest: &[&str], create: bool) -> i32 {
                 let r = profile::set_field(name, "docker_mem", &m).and_then(|_| docker::apply_mem(name));
                 match r {
                     Ok(_) => println!("Docker: лимит памяти {} (dockerd и все контейнеры профиля)", if m.is_empty() { "по умолчанию (4G/5G)".into() } else { m }),
-                    Err(e) => { eprintln!("nest: {e}"); return 1; }
+                    Err(e) => { eprintln!("{NAME}: {e}"); return 1; }
                 }
             }
             #[cfg(feature = "delyos")]
@@ -887,13 +887,13 @@ fn profile_set(name: &str, rest: &[&str], create: bool) -> i32 {
             }
             if create { profile::ensure_agent_user(name); }
             if create && profile::accounts().iter().all(|a| a.profile != name) {
-                println!("аккаунта у него пока нет: nest account add {name}-claude --profile {name}");
+                println!("аккаунта у него пока нет: {NAME} account add {name}-claude --profile {name}");
             }
             0
         }
         Err(e) => {
-            eprintln!("nest: {e}");
-            if create && profile::exists(name) { eprintln!("поменять: nest profile set {name} …"); }
+            eprintln!("{NAME}: {e}");
+            if create && profile::exists(name) { eprintln!("поменять: {NAME} profile set {name} …"); }
             1
         }
     }
@@ -915,27 +915,27 @@ fn account_list() {
 /// другую) — файлом 600 в папку аккаунта; claude-auth (ccs, nest run) отдаёт его claude как CLAUDE_CODE_OAUTH_TOKEN.
 /// Ввод — только с терминала, без эха; токен не печатается и никуда, кроме этого файла, не пишется.
 fn account_token(name: &str, rm: bool) -> i32 {
-    let Some(acc) = profile::account(name) else { eprintln!("nest: нет аккаунта «{name}»"); return 1; };
-    if acc.agent != "claude" { eprintln!("nest: «{name}» — не Claude: токен setup-token только у Claude-аккаунтов"); return 1; }
+    let Some(acc) = profile::account(name) else { eprintln!("{NAME}: нет аккаунта «{name}»"); return 1; };
+    if acc.agent != "claude" { eprintln!("{NAME}: «{name}» — не Claude: токен setup-token только у Claude-аккаунтов"); return 1; }
     let f = acc.config_dir().join(accinfo::TOKEN_FILE);
     let shown = f.to_string_lossy().replace(&home().to_string_lossy().to_string(), "~");
     if rm {
         return match iso::remove(&f) {
             Ok(()) => { println!("токен аккаунта «{name}» удалён ({shown}); вход — снова по /login"); 0 }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => { println!("у «{name}» токена нет"); 0 }
-            Err(e) => { eprintln!("nest: {shown}: {e}"); 1 }
+            Err(e) => { eprintln!("{NAME}: {shown}: {e}"); 1 }
         };
     }
     let t = match mcpsync::read_secret_tty(&format!("токен claude setup-token для «{name}» (ввод не виден): ")) {
         Ok(t) => t,
-        Err(e) => { eprintln!("nest: {e}"); return 1; }
+        Err(e) => { eprintln!("{NAME}: {e}"); return 1; }
     };
-    if let Err(e) = check_token(t.trim()) { eprintln!("nest: {e} — не записал"); return 1; }
+    if let Err(e) = check_token(t.trim()) { eprintln!("{NAME}: {e} — не записал"); return 1; }
     // временный файл рядом (umask 077 — 600 с рождения), потом rename; в доме агента — от его имени
     let script = "umask 077; t=\"$1.nest-tmp\"; rm -f -- \"$t\" && cat > \"$t\" && chmod 600 -- \"$t\" && exec mv -f -- \"$t\" \"$1\"";
     match iso::sh(&f, script, &[&f], Some(format!("{}\n", t.trim()).as_bytes())) {
-        Ok(_) => { println!("токен записан: {shown} (600; значение не показываю). Новые запуски Claude этого аккаунта (ccs, nest run) войдут с ним; уже открытые — после перезапуска"); 0 }
-        Err(e) => { eprintln!("nest: {shown}: {e} (папки аккаунта нет? nest account add {name})"); 1 }
+        Ok(_) => { println!("токен записан: {shown} (600; значение не показываю). Новые запуски Claude этого аккаунта (ccs, {NAME} run) войдут с ним; уже открытые — после перезапуска"); 0 }
+        Err(e) => { eprintln!("{NAME}: {shown}: {e} (папки аккаунта нет? {NAME} account add {name})"); 1 }
     }
 }
 
@@ -979,7 +979,7 @@ fn account_add(name: &str, rest: &[&str]) -> i32 {
     let kind = agents::Kind::parse(&o.agent);
     let acc = match profile::add_account(name, &kind, &o.profile) {
         Ok(a) => a,
-        Err(e) => { eprintln!("nest: {e}"); return 1; }
+        Err(e) => { eprintln!("{NAME}: {e}"); return 1; }
     };
     setup_account(&acc, false);
     println!("аккаунт «{name}» ({}) профиля «{}»: {}", kind.title(), acc.profile, acc.config_dir().display());
@@ -1017,18 +1017,18 @@ fn account_use(ws_name: &str, acc: &str, mut with: bool) -> i32 {
         Ok(m) => {
             println!("{m}");
             if hint {
-                println!("воркеры «{ws_name}» остались на своих аккаунтах ({}) — вместе с ботом: nest account use {ws_name} {acc} --with-workers",
+                println!("воркеры «{ws_name}» остались на своих аккаунтах ({}) — вместе с ботом: {NAME} account use {ws_name} {acc} --with-workers",
                     workers.join(", "));
             }
             hook::bar_refresh();
             0
         }
-        Err(e) => { eprintln!("nest: {e}"); 1 }
+        Err(e) => { eprintln!("{NAME}: {e}"); 1 }
     }
 }
 
 fn account_login(name: &str, device: bool) -> i32 {
-    let Some(acc) = profile::account(name) else { eprintln!("nest: нет аккаунта «{name}»"); return 1; };
+    let Some(acc) = profile::account(name) else { eprintln!("{NAME}: нет аккаунта «{name}»"); return 1; };
     let (bin, args) = login_cmd(&acc.agent, device);
     if std::env::var_os("NEST_LOGIN_DRY").is_some() {
         // проверка разбора без настоящего входа
@@ -1050,7 +1050,7 @@ fn account_login(name: &str, device: bool) -> i32 {
     match st {
         Ok(s) if s.success() => 0,
         Ok(_) => 1,
-        Err(e) => { eprintln!("nest: {bin}: {e}"); 1 }
+        Err(e) => { eprintln!("{NAME}: {bin}: {e}"); 1 }
     }
 }
 
@@ -1062,7 +1062,7 @@ fn setup_file(path: &std::path::Path, events: &[&str], command: &str, timeout: u
     let text = iso::read(path).unwrap_or_else(|_| "{}".into());
     let mut v: Value = match serde_json::from_str(&text) {
         Ok(v) => v,
-        Err(e) => { eprintln!("nest: {} не разобрать ({e}) — ничего не меняю", path.display()); return 1; }
+        Err(e) => { eprintln!("{NAME}: {} не разобрать ({e}) — ничего не меняю", path.display()); return 1; }
     };
     let backup = path.with_extension("json.nest-bak");
     if path.exists() && !backup.exists() {
@@ -1096,6 +1096,6 @@ fn setup_file(path: &std::path::Path, events: &[&str], command: &str, timeout: u
             println!("{} хуки {}: {}", if remove { "убраны" } else { "подключены" }, util::NAME, path.display());
             0
         }
-        Err(e) => { eprintln!("nest: {e}"); 1 }
+        Err(e) => { eprintln!("{NAME}: {e}"); 1 }
     }
 }

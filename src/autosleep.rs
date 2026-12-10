@@ -9,6 +9,7 @@
 // Без опроса агентов: только файлы состояния; tmux зовём лишь для кандидатов.
 // Порог — `nest config sleep-after 30m` (~/.config/nest/config; 0 — выключено, по умолчанию 30m).
 // Своя команда (cmd:…) файлов состояния не пишет — её не усыпляем (сервер/наблюдатель «тих», но нужен).
+use crate::util::NAME;
 use crate::reg;
 use crate::state::{self, St};
 use crate::util::now;
@@ -67,8 +68,8 @@ pub fn config_cli(args: &[&str]) -> i32 {
     match args {
         [] | ["sleep-after"] => { println!("sleep-after = {}", human(after())); 0 }
         ["sleep-after", v] => {
-            let Some(s) = parse(v) else { eprintln!("nest: sleep-after — 30m, 1h, 90s, 0 (выкл)"); return 2 };
-            if let Err(e) = set("sleep-after", &human(s).replace("выключено", "0")) { eprintln!("nest: {e}"); return 1; }
+            let Some(s) = parse(v) else { eprintln!("{NAME}: sleep-after — 30m, 1h, 90s, 0 (выкл)"); return 2 };
+            if let Err(e) = set("sleep-after", &human(s).replace("выключено", "0")) { eprintln!("{NAME}: {e}"); return 1; }
             println!("sleep-after = {}", human(s));
             0
         }
@@ -76,9 +77,9 @@ pub fn config_cli(args: &[&str]) -> i32 {
         [k @ ("mobile-login" | "mobile-host")] => { println!("{k} = {}", get(k).unwrap_or_else(|| "auto".into())); 0 }
         [k @ ("mobile-login" | "mobile-host"), v] => {
             if v.is_empty() || v.contains(|c: char| c.is_whitespace() || c.is_control() || c == '=') {
-                eprintln!("nest: {k} — одно слово (или auto)"); return 2;
+                eprintln!("{NAME}: {k} — одно слово (или auto)"); return 2;
             }
-            if let Err(e) = set(k, if *v == "auto" { "" } else { v }) { eprintln!("nest: {e}"); return 1; }
+            if let Err(e) = set(k, if *v == "auto" { "" } else { v }) { eprintln!("{NAME}: {e}"); return 1; }
             println!("{k} = {v}");
             0
         }
@@ -89,25 +90,25 @@ pub fn config_cli(args: &[&str]) -> i32 {
             0
         }
         [k @ ("compact-bot" | "compact-worker"), v] => {
-            let Some(n) = crate::agents::parse_compact(v) else { eprintln!("nest: {k} — токены ≥ 100000 (200000, 200k) или off"); return 2 };
+            let Some(n) = crate::agents::parse_compact(v) else { eprintln!("{NAME}: {k} — токены ≥ 100000 (200000, 200k) или off"); return 2 };
             let val = if n == 0 { "off".to_string() } else { n.to_string() };
-            if let Err(e) = set(k, &val) { eprintln!("nest: {e}"); return 1; }
+            if let Err(e) = set(k, &val) { eprintln!("{NAME}: {e}"); return 1; }
             println!("{k} = {val} (со следующего запуска или пробуждения агента)");
             0
         }
         // ночная уборка памяти ботов (bots::tidy_all): порог в символах MEMORY.md
         ["memory-tidy"] => { let n = crate::bots::tidy_limit(); println!("memory-tidy = {}", if n == 0 { "off".into() } else { n.to_string() }); 0 }
         ["memory-tidy", v] => {
-            let Some(n) = crate::bots::parse_tidy(v) else { eprintln!("nest: memory-tidy — символы MEMORY.md (4000, 4k) или off"); return 2 };
+            let Some(n) = crate::bots::parse_tidy(v) else { eprintln!("{NAME}: memory-tidy — символы MEMORY.md (4000, 4k) или off"); return 2 };
             let val = if n == 0 { "off".to_string() } else { n.to_string() };
-            if let Err(e) = set("memory-tidy", &val) { eprintln!("nest: {e}"); return 1; }
+            if let Err(e) = set("memory-tidy", &val) { eprintln!("{NAME}: {e}"); return 1; }
             println!("memory-tidy = {val}");
             0
         }
         // упавший CI и замечания к MR — сразу воркеру (ci.rs)
         ["ci-feedback"] => { println!("ci-feedback = {}", if crate::ci::enabled() { "on" } else { "off" }); 0 }
         ["ci-feedback", v @ ("on" | "off")] => {
-            if let Err(e) = set("ci-feedback", if *v == "on" { "" } else { "off" }) { eprintln!("nest: {e}"); return 1; }
+            if let Err(e) = set("ci-feedback", if *v == "on" { "" } else { "off" }) { eprintln!("{NAME}: {e}"); return 1; }
             crate::ci::kick(); // on — снова следить (off таймер остановит сам)
             println!("ci-feedback = {v}");
             0
@@ -115,7 +116,7 @@ pub fn config_cli(args: &[&str]) -> i32 {
         // где живут новые воркеры (pty.rs): holder — свой держатель (holder.rs, переживает tmux и обновление nest), tmux — как раньше
         ["pty"] => { println!("pty = {}", if crate::pty::holder_on() { "holder" } else { "tmux" }); 0 }
         ["pty", v @ ("holder" | "tmux")] => {
-            if let Err(e) = set("pty", if *v == "holder" { "holder" } else { "" }) { eprintln!("nest: {e}"); return 1; }
+            if let Err(e) = set("pty", if *v == "holder" { "holder" } else { "" }) { eprintln!("{NAME}: {e}"); return 1; }
             println!("pty = {v} (для новых и разбуженных воркеров; боты — в tmux)");
             0
         }
@@ -133,7 +134,7 @@ pub fn config_cli(args: &[&str]) -> i32 {
             println!("scheduler = {v}");
             0
         }
-        _ => { eprintln!("nest config [sleep-after <30m|1h|0>] · [mobile-login|mobile-host <значение|auto>] · [compact-bot|compact-worker <200k|off>] · [memory-tidy <4000|off>] · [ci-feedback on|off] · [pty holder|tmux] · [scheduler systemd|nestd]"); 2 }
+        _ => { eprintln!("{NAME} config [sleep-after <30m|1h|0>] · [mobile-login|mobile-host <значение|auto>] · [compact-bot|compact-worker <200k|off>] · [memory-tidy <4000|off>] · [ci-feedback on|off] · [pty holder|tmux] · [scheduler systemd|nestd]"); 2 }
     }
 }
 
@@ -162,9 +163,9 @@ fn blocked(w: &reg::Ws, agents: &[state::Agent], limit: u64, t: u64) -> Option<S
 pub fn cli(args: &[&str]) -> i32 {
     let dry = args.iter().any(|a| matches!(*a, "--dry-run" | "-n"));
     let now_ = args.contains(&"--now");
-    if args.iter().any(|a| !matches!(*a, "--dry-run" | "-n" | "--now")) { eprintln!("nest autosleep [--now] [--dry-run]"); return 2; }
+    if args.iter().any(|a| !matches!(*a, "--dry-run" | "-n" | "--now")) { eprintln!("{NAME} autosleep [--now] [--dry-run]"); return 2; }
     let limit = if now_ { 1 } else { after() };
-    if limit == 0 { if dry { println!("автосон выключен (nest config sleep-after 30m)"); } return 0; }
+    if limit == 0 { if dry { println!("автосон выключен ({NAME} config sleep-after 30m)"); } return 0; }
     let agents = state::all();
     let t = now();
     // кандидаты — по файлам состояния: пространства, где хоть один агент готово/свободен дольше порога
@@ -189,7 +190,7 @@ pub fn cli(args: &[&str]) -> i32 {
     if !slept.is_empty() {
         let msg = if now_ { format!("усыпил: {}", slept.join(", ")) }
             else { format!("усыпил: {} (простой {}+ мин)", slept.join(", "), limit / 60) };
-        crate::util::notify(&crate::util::Note { title: "nest", body: &msg, urg: Some(crate::util::Urg::Low), icon: Some("utilities-terminal"), tag: None });
+        crate::util::notify(&crate::util::Note { title: NAME, body: &msg, urg: Some(crate::util::Urg::Low), icon: Some("utilities-terminal"), tag: None });
         crate::hook::bar_refresh();
         println!("{msg}");
     }
