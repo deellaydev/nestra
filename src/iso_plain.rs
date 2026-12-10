@@ -1,4 +1,4 @@
-// iso без DelyOS (сборка --no-default-features, «для людей»): пользователей ag-* и службы нет — те же
+// iso без DelyOS (сборка без --features delyos, «для людей»): пользователей ag-* и службы нет — те же
 // сигнатуры, что у iso.rs, с его поведением для владельца без изолированных профилей: обычные файлы и Command.
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};

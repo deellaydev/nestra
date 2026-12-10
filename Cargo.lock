@@ -251,7 +251,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "nest"
+name = "nestra"
 version = "0.1.0"
 dependencies = [
  "ratatui",

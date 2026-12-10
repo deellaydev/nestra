@@ -28,8 +28,9 @@ use std::io::{BufRead, IsTerminal, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-const BEGIN: &str = "# nest:mcp begin";
-const END: &str = "# nest:mcp end";
+// у nestra свой блок в config.toml Codex (~/.codex делят обе сборки)
+const BEGIN: &str = if cfg!(feature = "delyos") { "# nest:mcp begin" } else { "# nestra:mcp begin" };
+const END: &str = if cfg!(feature = "delyos") { "# nest:mcp end" } else { "# nestra:mcp end" };
 
 // ───────────────────────── хранилище ─────────────────────────
 

@@ -190,7 +190,7 @@ fn list(roots: &[(PathBuf, bool)]) -> Vec<File> {
 
 fn cache_path(profile: &str) -> PathBuf {
     let base = std::env::var("XDG_CACHE_HOME").map(PathBuf::from).unwrap_or_else(|_| crate::util::home().join(".cache"));
-    base.join("nest").join(format!("usage-{profile}.json"))
+    base.join(crate::util::NAME).join(format!("usage-{profile}.json"))
 }
 
 /// Разобранные журналы профиля: из кэша, если файл не менялся; файлы, не менявшиеся с since, не читаем.

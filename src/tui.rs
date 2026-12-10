@@ -285,7 +285,8 @@ fn nest_window(title: &str, args: &[&str]) {
     use std::os::unix::process::CommandExt;
     let exe = crate::util::nest_bin();
     let script = "\"$0\" \"$@\"; echo; printf '  Enter — закрыть окно '; read _";
-    let mut a: Vec<String> = ["-f", "alacritty", "--class", "nest-ws", "--title", title, "-e", "sh", "-c", script, &exe]
+    let class = format!("{}-ws", crate::util::NAME);
+    let mut a: Vec<String> = ["-f", "alacritty", "--class", &class, "--title", title, "-e", "sh", "-c", script, &exe]
         .iter().map(|s| s.to_string()).collect();
     a.extend(args.iter().map(|s| s.to_string()));
     let _ = std::process::Command::new("setsid").args(&a)
@@ -314,7 +315,7 @@ fn step(i: &mut usize, n: usize, fwd: bool) {
 
 /// Быстрые поручения (`p`). Свои — в ~/.config/nest/actions: строки «Название | текст поручения».
 fn actions() -> Vec<(String, String)> {
-    let custom = std::fs::read_to_string(crate::util::home().join(".config/nest/actions")).unwrap_or_default();
+    let custom = std::fs::read_to_string(crate::util::home().join(".config").join(crate::util::NAME).join("actions")).unwrap_or_default();
     let mine: Vec<(String, String)> = custom.lines()
         .filter(|l| !l.trim_start().starts_with('#'))
         .filter_map(|l| l.split_once('|').map(|(a, b)| (a.trim().to_string(), b.trim().to_string())))

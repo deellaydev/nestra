@@ -49,7 +49,7 @@ fn main() {
         _ => if let Err(e) = schema::ensure(&util::data_dir()) { eprintln!("nest: {e}"); std::process::exit(3) },
     }
     let code = match a.as_slice() {
-        // сборка без DelyOS (--no-default-features): команды DelyOS — коротким отказом
+        // сборка без DelyOS (без --features delyos): команды DelyOS — коротким отказом
         #[cfg(not(feature = "delyos"))]
         [cmd @ ("daemon" | "host" | "hosts" | "atlas" | "docker" | "migrate" | "mobile" | "api" | "sync"), ..] => {
             eprintln!("nest: {cmd} есть только в сборке DelyOS");
@@ -439,7 +439,7 @@ fn send(name: &str, text: &str) -> i32 {
     if tmux::attached(name) {
         // окно открыто — владелец может набирать текст, печать смешала бы его с нашим
         // от агента (или от службы — от агента её профиля): его текст — только цитатой (аудит 2, Н1)
-        let from = std::env::var("NEST_WS").ok().filter(|w| !w.is_empty() && w != name)
+        let from = std::env::var(util::WS_VAR).ok().filter(|w| !w.is_empty() && w != name)
             .or_else(|| iso::forced().map(|p| format!("агента профиля {p}")));
         watch::keep(name, &match &from { Some(f) => format!("[nest] сообщение от {f}: {}", util::quote(text, 2000)), None => text.to_string() });
         let title = match &from { Some(f) => format!("{name}: сообщение от {f}"), None => format!("{name}: сообщение") };
@@ -489,7 +489,7 @@ fn last(name: &str) -> i32 {
 /// Win+O: экран nest в фокусе — спрятать (закрыть, он открывается мгновенно);
 /// открыт, но не в фокусе — перейти к нему; нет — открыть.
 fn toggle() {
-    toggle_window("nest", &[]);
+    toggle_window(util::NAME, &[]); // класс окна: у nestra свой — окно nest ей чужое
 }
 
 /// Общие ключи команд: папка, --wt, --agent, --profile, --account, -- задача.
@@ -526,7 +526,7 @@ fn new(name: &str, rest: &[&str]) -> i32 {
     }
     // из сессии бота (NEST_WS = бот) — это его агент: полноценное пространство, но в списке под ботом,
     // и бот узнаёт о смене его статуса (watch.rs)
-    let parent = std::env::var("NEST_WS").ok().filter(|w| reg::load(w).map(|r| r.bot).unwrap_or(false)).unwrap_or_default();
+    let parent = std::env::var(util::WS_VAR).ok().filter(|w| reg::load(w).map(|r| r.bot).unwrap_or(false)).unwrap_or_default();
     match ws::create(name, &o.dir, o.wt, &o.prompt, &agents::Kind::parse(&o.agent), &o.profile, &o.account, &parent, &o.model) {
         Ok((path, inc)) => {
             if !parent.is_empty() { ci::kick(); } // воркер бота — следить за CI/MR его ветки
@@ -724,7 +724,7 @@ fn setup_account(acc: &profile::Account, remove: bool) -> i32 {
 fn claude_statusline(path: &std::path::Path, command: &str, remove: bool) {
     let Ok(text) = iso::read(path) else { return };
     let Ok(mut v) = serde_json::from_str::<Value>(&text) else { return };
-    let ours = v["statusLine"]["command"].as_str().map(|c| c.contains("nest statusline")).unwrap_or(false);
+    let ours = v["statusLine"]["command"].as_str().map(|c| c.contains(&format!("{} statusline", util::NAME))).unwrap_or(false);
     let free = v.get("statusLine").map(Value::is_null).unwrap_or(true);
     if remove {
         if ours { if let Some(o) = v.as_object_mut() { o.remove("statusLine"); } } else { return; }
@@ -1055,7 +1055,8 @@ fn setup_file(path: &std::path::Path, events: &[&str], command: &str, timeout: u
         let _ = iso::write(&backup, &text);
     }
     let ours = |g: &Value| g["hooks"].as_array().map(|hs| hs.iter().any(|h| {
-        h["command"].as_str().map(|c| c.contains("nest hook")).unwrap_or(false)
+        // «nest hook» не входит в «nestra hook» и наоборот: записи другой сборки — чужие
+        h["command"].as_str().map(|c| c.contains(&format!("{} hook", util::NAME))).unwrap_or(false)
     })).unwrap_or(false);
 
     if !v.is_object() { v = json!({}); }
@@ -1078,7 +1079,7 @@ fn setup_file(path: &std::path::Path, events: &[&str], command: &str, timeout: u
     let _ = iso::mkdir(path.parent().unwrap());
     match iso::write(path, serde_json::to_string_pretty(&v).unwrap() + "\n") {
         Ok(()) => {
-            println!("{} хуки nest: {}", if remove { "убраны" } else { "подключены" }, path.display());
+            println!("{} хуки {}: {}", if remove { "убраны" } else { "подключены" }, util::NAME, path.display());
             0
         }
         Err(e) => { eprintln!("nest: {e}"); 1 }

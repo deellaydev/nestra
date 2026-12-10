@@ -34,7 +34,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-pub const PORT: u16 = 41733;
+// у nestra свой порт: на одной машине с nest сервер nest досок ей чужой
+pub const PORT: u16 = if cfg!(feature = "delyos") { 41733 } else { 41743 };
 const EXT: &str = "excalidraw";
 const MAX_BODY: usize = 64 << 20; // доска с вставленными картинками бывает большой
 const MAX_HEAD: usize = 32 << 10;
@@ -47,7 +48,7 @@ pub fn port() -> u16 {
 pub fn dir_spec(prof: &str) -> String {
     let f = profile::field(prof, "boards");
     if !f.is_empty() { f }
-    else if prof == profile::DEFAULT { "~/boards".into() }
+    else if prof == profile::DEFAULT { profile::DEFAULT_BOARDS.into() }
     else { format!("~/profiles/{prof}/boards") }
 }
 
@@ -228,7 +229,7 @@ pub fn rename(pl: &Place, from: &str, to: &str) -> Result<(), String> {
 fn runtime() -> PathBuf {
     std::env::var("XDG_RUNTIME_DIR").map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(format!("/run/user/{}", unsafe { getuid() })))
-        .join("nest-boards")
+        .join(format!("{}-boards", crate::util::NAME))
 }
 
 extern "C" {
@@ -357,7 +358,7 @@ fn listening() -> bool {
 fn ensure_server() -> Result<(), String> {
     if listening() { return Ok(()); }
     if port() == PORT {
-        let _ = std::process::Command::new("systemctl").args(["--user", "start", "nest-boards.socket"])
+        let _ = std::process::Command::new("systemctl").args(["--user", "start", &format!("{}-boards.socket", crate::util::NAME)])
             .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
         if listening() { return Ok(()); }
     }
@@ -644,7 +645,7 @@ pub(crate) fn ct_eq(a: &str, b: &str) -> bool {
 }
 
 /// Cookie входа профиля: nest_board_<порт>_<профиль> (cookie_name("") — общее начало).
-fn cookie_name(prof: &str) -> String { format!("nest_board_{}_{prof}", port()) }
+fn cookie_name(prof: &str) -> String { format!("{}_board_{}_{prof}", crate::util::NAME, port()) }
 
 fn web_dir() -> PathBuf {
     if let Ok(d) = std::env::var("NEST_BOARDS_WEB") { return PathBuf::from(d); }

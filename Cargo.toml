@@ -1,21 +1,25 @@
 [package]
-name = "nest"
+name = "nestra"
 version = "0.1.0"
 edition = "2021"
-description = "Агенты, рабочие пространства и боты DelyOS: TUI поверх tmux и Claude Code"
+description = "Терминальный менеджер агентов Claude Code и Codex: TUI поверх tmux"
 
 [dependencies]
 ratatui = "0.29"
 serde_json = "1"
 
+[lib]
+name = "nest" # имя библиотеки внутри крейта (use nest::…); программа — nestra
+
 [features]
-# DelyOS (по умолчанию; install.sh собирает так): изоляция ag-*, Docker профилей, телефон, другие машины, sync,
-# atlas, буфер ag-*. Без неё (--no-default-features) — сборка «для людей»: iso заменяется на iso_plain.rs.
-default = ["delyos"]
+# По умолчанию — сборка «для людей» (cargo install --git …): программа nestra, свои папки ~/.config/nestra и т.п.
+# DelyOS (install.sh собирает с --features delyos): изоляция ag-*, Docker профилей, телефон, другие машины, sync,
+# atlas, буфер ag-*; имя в путях, сокете tmux, юнитах и хуках — прежнее «nest» (util::NAME).
+default = []
 delyos = []
 # Только для тестов песочницы от пользователя агента (ag-*): без клиентского режима службы — nest работает от этого
 # uid с его файлами (прав это не даёт: их даёт uid). install.sh собирает без неё.
-sandbox = []
+sandbox = ["delyos"]
 
 [profile.release]
 opt-level = "s"

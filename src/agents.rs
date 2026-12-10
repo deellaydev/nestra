@@ -110,8 +110,8 @@ impl Kind {
             if prompt.trim().is_empty() { format!("{bin}{flags}") } else { format!("{bin}{flags} {}", sh_quote(prompt.trim())) }
         };
         match self {
-            Kind::Claude => with("ccs"),
-            Kind::Codex => with("cxs"),
+            Kind::Claude => with(CCS),
+            Kind::Codex => with(CXS),
             Kind::Cmd(c) => c.clone(),
         }
     }
@@ -121,9 +121,9 @@ impl Kind {
         let safe = !session.is_empty() && session.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
         let flags = self.flags(auto, dir, compact, model);
         match self {
-            Kind::Claude if safe => Some(format!("ccs{flags} --resume {session}")),
+            Kind::Claude if safe => Some(format!("{CCS}{flags} --resume {session}")),
             // cxs resume … → codex resume --no-daemon …: флаги — после resume
-            Kind::Codex if safe => Some(format!("cxs resume{flags} {session}")),
+            Kind::Codex if safe => Some(format!("{CXS} resume{flags} {session}")),
             _ => None,
         }
     }
@@ -160,6 +160,11 @@ pub fn parse_compact(v: &str) -> Option<u64> {
 }
 
 /// Строка для sh в одинарных кавычках.
+/// Запуск агента: на DelyOS — ccs/cxs (лимит памяти, вход setup-token, Codex без фонового сервера), у людей —
+/// сами claude/codex. shortcut: без лимита памяти у людей; свой лимит — когда nestd станет запускать агентов сам.
+pub const CCS: &str = if cfg!(feature = "delyos") { "ccs" } else { "claude" };
+pub const CXS: &str = if cfg!(feature = "delyos") { "cxs" } else { "codex" };
+
 pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
@@ -167,17 +172,22 @@ pub fn sh_quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::Kind;
+    /// Команда как на DelyOS (ccs/cxs) — ожидания в тестах написаны так.
+    fn as_delyos(c: String) -> String {
+        if let Some(r) = c.strip_prefix(super::CCS) { return format!("ccs{r}"); }
+        c.strip_prefix(super::CXS).map(|r| format!("cxs{r}")).unwrap_or(c)
+    }
     #[test]
     fn codex_trust_and_auto() {
         let d = "/nonexistent/a.wt/x\"y";
-        let s = Kind::Codex.start("", false, d, 0, "");
+        let s = as_delyos(Kind::Codex.start("", false, d, 0, ""));
         assert_eq!(s, r#"cxs -c 'projects={"/nonexistent/a.wt/x\"y"={trust_level="trusted"}}'"#);
-        let r = Kind::Codex.resume("abc-1", true, "/p", 0, "").unwrap();
+        let r = as_delyos(Kind::Codex.resume("abc-1", true, "/p", 0, "").unwrap());
         assert_eq!(r, "cxs resume -c 'projects={\"/p\"={trust_level=\"trusted\"}}' --sandbox workspace-write \
                        --ask-for-approval on-request -c approvals_reviewer=auto_review abc-1");
         // Claude: доверие — util::trust, флагов без auto нет
-        assert_eq!(Kind::Claude.start("", false, "/p", 0, ""), "ccs");
-        assert_eq!(Kind::Claude.resume("a", true, "/p", 0, "").unwrap(), "ccs --permission-mode auto --resume a");
+        assert_eq!(as_delyos(Kind::Claude.start("", false, "/p", 0, "")), "ccs");
+        assert_eq!(as_delyos(Kind::Claude.resume("a", true, "/p", 0, "").unwrap()), "ccs --permission-mode auto --resume a");
         for f in ["bypass", "dangerously", "yolo", "never", "danger-full-access"] {
             assert!(!r.contains(f));
         }
@@ -187,12 +197,12 @@ mod tests {
     fn model_flags() {
         use super::valid_model;
         // Claude: --model перед задачей и перед --resume; Codex: после resume, перед id
-        assert_eq!(Kind::Claude.start("hi", true, "/p", 0, "opus"), "ccs --permission-mode auto --model 'opus' 'hi'");
-        assert_eq!(Kind::Claude.resume("a", false, "/p", 0, "claude-sonnet-5-5").unwrap(), "ccs --model 'claude-sonnet-5-5' --resume a");
-        assert!(Kind::Codex.resume("b", false, "/p", 0, "gpt-6.2-sol").unwrap().ends_with(" --model 'gpt-6.2-sol' b"));
+        assert_eq!(as_delyos(Kind::Claude.start("hi", true, "/p", 0, "opus")), "ccs --permission-mode auto --model 'opus' 'hi'");
+        assert_eq!(as_delyos(Kind::Claude.resume("a", false, "/p", 0, "claude-sonnet-5-5").unwrap()), "ccs --model 'claude-sonnet-5-5' --resume a");
+        assert!(as_delyos(Kind::Codex.resume("b", false, "/p", 0, "gpt-6.2-sol").unwrap()).ends_with(" --model 'gpt-6.2-sol' b"));
         assert_eq!(Kind::Cmd("htop".into()).start("", false, "/p", 0, "opus"), "htop");
         // вместе со сжатием бота: оба флага
-        assert_eq!(Kind::Claude.resume("a", false, "/p", 200_000, "sonnet").unwrap(), "ccs --autocompact 200000 --model 'sonnet' --resume a");
+        assert_eq!(as_delyos(Kind::Claude.resume("a", false, "/p", 200_000, "sonnet").unwrap()), "ccs --autocompact 200000 --model 'sonnet' --resume a");
         for ok in ["opus", "sonnet", "haiku", "fable", "claude-opus-5-5", "claude-haiku-4-5-20251001"] {
             assert!(valid_model(ok, Some(&Kind::Claude)) && valid_model(ok, None), "{ok}");
         }
@@ -207,12 +217,12 @@ mod tests {
     #[test]
     fn compact_window() {
         // бот: окно и при запуске, и при --resume; воркер (0) — без флага
-        assert_eq!(Kind::Claude.start("привет", false, "/p", 200_000, ""), "ccs --autocompact 200000 'привет'");
-        assert_eq!(Kind::Claude.resume("a", false, "/p", 200_000, "").unwrap(), "ccs --autocompact 200000 --resume a");
-        assert_eq!(Kind::Claude.resume("a", true, "/p", 0, "").unwrap(), "ccs --permission-mode auto --resume a");
-        let r = Kind::Codex.resume("b", false, "/p", 150_000, "").unwrap();
+        assert_eq!(as_delyos(Kind::Claude.start("привет", false, "/p", 200_000, "")), "ccs --autocompact 200000 'привет'");
+        assert_eq!(as_delyos(Kind::Claude.resume("a", false, "/p", 200_000, "").unwrap()), "ccs --autocompact 200000 --resume a");
+        assert_eq!(as_delyos(Kind::Claude.resume("a", true, "/p", 0, "").unwrap()), "ccs --permission-mode auto --resume a");
+        let r = as_delyos(Kind::Codex.resume("b", false, "/p", 150_000, "").unwrap());
         assert!(r.starts_with("cxs resume ") && r.ends_with(" -c model_auto_compact_token_limit=150000 b"), "{r}");
-        assert!(!Kind::Codex.start("", true, "/p", 0, "").contains("compact"));
+        assert!(!as_delyos(Kind::Codex.start("", true, "/p", 0, "")).contains("compact"));
         assert_eq!(Kind::Cmd("htop".into()).start("", false, "/p", 200_000, ""), "htop");
         assert_eq!(super::parse_compact("200k"), Some(200_000));
         assert_eq!(super::parse_compact("1M"), Some(1_000_000));

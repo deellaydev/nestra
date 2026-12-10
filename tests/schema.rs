@@ -20,7 +20,7 @@ fn client_mode() -> bool {
 fn sandbox(name: &str) -> (PathBuf, PathBuf) {
     let t = std::env::temp_dir().join(format!("nest-schema-bin-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&t);
-    let data = t.join("share/nest");
+    let data = t.join("share").join(nest::util::NAME);
     fs::create_dir_all(data.join("workspaces")).unwrap();
     fs::write(data.join("workspaces/x.json"), r#"{"name":"x","dir":"/var/tmp"}"#).unwrap();
     fs::write(data.join("version"), format!("{}\n", nest::schema::SCHEMA + 1)).unwrap();
@@ -31,11 +31,11 @@ fn sandbox(name: &str) -> (PathBuf, PathBuf) {
 }
 
 fn nest(t: &Path, args: &[&str], stdin: &str) -> Output {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_nest"));
+    let mut c = Command::new(env!("CARGO_BIN_EXE_nestra"));
     c.args(args).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", t)
         .env("XDG_DATA_HOME", t.join("share")).env("XDG_STATE_HOME", t.join("state")).env("XDG_CONFIG_HOME", t.join("config"))
         .env("XDG_CACHE_HOME", t.join("cache")).env("XDG_RUNTIME_DIR", t.join("run"))
-        .env("NEST_TMUX", format!("nestschema{}", std::process::id())).env("NEST_BIN", env!("CARGO_BIN_EXE_nest"))
+        .env("NEST_TMUX", format!("nestschema{}", std::process::id())).env("NEST_BIN", env!("CARGO_BIN_EXE_nestra"))
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut ch = c.spawn().unwrap();
     let _ = ch.stdin.take().unwrap().write_all(stdin.as_bytes());
@@ -60,7 +60,7 @@ fn hook_quiet_on_too_new() {
     assert_eq!(o.status.code(), Some(0));
     assert!(o.stdout.is_empty() && o.stderr.is_empty(), "{o:?}");
     assert_eq!(snap(&data), before);
-    assert!(!t.join("state/nest/agents").exists(), "хук не записал состояние");
+    assert!(!t.join("state").join(nest::util::NAME).join("agents").exists(), "хук не записал состояние");
     let _ = fs::remove_dir_all(&t);
 }
 

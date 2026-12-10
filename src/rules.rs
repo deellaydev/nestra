@@ -14,20 +14,21 @@
 // Общие правила раньше жили целиком в ~/.config/nest/rules.md (ездили между машинами через nest sync); sync выключен
 // (решение владельца 7 декабря) — теперь они в delyos, а локальный файл — только дополнения.
 use crate::profile::{self, Account, Profile};
-use crate::util::{home, tilde};
+use crate::util::{tilde, NAME};
 use std::fs;
 use std::path::PathBuf;
 
-const BEGIN: &str = "<!-- nest:rules begin";
-const END: &str = "<!-- nest:rules end -->";
+// у nestra свой блок: глобальную память аккаунта (~/.claude/CLAUDE.md) делят обе сборки
+const BEGIN: &str = if cfg!(feature = "delyos") { "<!-- nest:rules begin" } else { "<!-- nestra:rules begin" };
+const END: &str = if cfg!(feature = "delyos") { "<!-- nest:rules end -->" } else { "<!-- nestra:rules end -->" };
 
-pub fn conf_dir() -> PathBuf {
-    std::env::var("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|_| home().join(".config")).join("nest")
-}
+pub use crate::util::conf_dir;
 
 /// Общие правила из delyos (root 644). NEST_RULES_SYSTEM — подмена для проверок.
 pub fn system_file() -> PathBuf {
-    std::env::var_os("NEST_RULES_SYSTEM").map(PathBuf::from).unwrap_or_else(|| "/usr/share/delyos/nest/rules.md".into())
+    // у сборки для людей системных правил нет (на DelyOS они — для nest)
+    let sys = if cfg!(feature = "delyos") { "/usr/share/delyos/nest/rules.md" } else { "" };
+    std::env::var_os("NEST_RULES_SYSTEM").map(PathBuf::from).unwrap_or_else(|| sys.into())
 }
 
 /// Заголовок системных общих правил; локальный файл, начинающийся с него, — старая копия (см. common).
@@ -147,8 +148,8 @@ fn strip(text: &str) -> String {
 }
 
 fn block(acc: &Account, body: &str) -> String {
-    format!("{BEGIN} — собирает nest (аккаунт {}, профиль {}); правь: nest rules [--profile {}]. \
-Текст вне блока — твой, nest его не трогает. -->\n{body}{END}\n\n", acc.name, acc.profile, acc.profile)
+    format!("{BEGIN} — собирает {NAME} (аккаунт {}, профиль {}); правь: {NAME} rules [--profile {}]. \
+Текст вне блока — твой, {NAME} его не трогает. -->\n{body}{END}\n\n", acc.name, acc.profile, acc.profile)
 }
 
 /// Записать блок правил в папку аккаунта (remove — только убрать). Ok(true) — файл изменился.
@@ -277,6 +278,7 @@ mod tests {
         assert_eq!(common("", " \n"), (String::new(), false));
     }
     #[test]
+    #[cfg(feature = "delyos")] // files/nest/rules.md — в delyos
     fn repo_rules_head() {
         // files/nest/rules.md начинается с HEAD — иначе по нему не узнать старую копию
         assert!(include_str!("../../../files/nest/rules.md").starts_with(HEAD));

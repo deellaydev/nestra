@@ -1,4 +1,4 @@
-// remote без DelyOS (сборка --no-default-features): других машин нет — пустые списки, команды туда — отказ.
+// remote без DelyOS (сборка без --features delyos): других машин нет — пустые списки, команды туда — отказ.
 // Те же сигнатуры, что у remote.rs, для общих модулей (tui, nav) и main (--on, имя@машина).
 pub use crate::lsjson::{key_of, Item, MARKS};
 use std::path::PathBuf;

@@ -47,7 +47,7 @@ pub fn branch(dir: &str) -> Option<String> {
 }
 
 pub fn cache_dir() -> PathBuf {
-    std::env::var("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|_| crate::util::state_dir()).join("nest-mr")
+    crate::util::runtime_dir().join(format!("{}-mr", crate::util::NAME))
 }
 
 /// Файл кэша — и для панели: по его времени изменения она перечитывает данные.

@@ -12,7 +12,7 @@ const CONF: &str = include_str!("tmux.conf");
 /// Имя сокета: nest; NEST_TMUX=<имя> — свой сервер для проверок (не трогать сессии владельца).
 pub fn socket() -> String {
     std::env::var("NEST_TMUX").ok().filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
-        .unwrap_or_else(|| "nest".into())
+        .unwrap_or_else(|| crate::util::NAME.into())
 }
 
 /// Конфиг вшит в бинарник (@NEST@ — путь к nest, @SOCK@ — сокет: их зовут хуки tmux); пишем в
@@ -141,7 +141,7 @@ pub fn attached(name: &str) -> bool {
 /// env — окружение профиля и аккаунта (CLAUDE_CONFIG_DIR / CODEX_HOME, GIT_CONFIG_GLOBAL…).
 pub fn new_session(name: &str, dir: &str, cmd: &str, env: &[(String, String)]) -> Result<(), String> {
     let mut args: Vec<String> = ["new-session", "-d", "-s", name, "-c", dir, "-e"].map(String::from).to_vec();
-    args.push(format!("NEST_WS={name}"));
+    args.push(format!("{}={name}", crate::util::WS_VAR));
     for (k, v) in env {
         args.push("-e".into());
         args.push(format!("{k}={v}"));

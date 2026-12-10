@@ -7,6 +7,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Имя программы во всём, что видно снаружи: папки данных/конфига/кэша, файлы в XDG_RUNTIME_DIR, сокет tmux,
+/// юниты systemd, метки хуков и блоков. Сборка DelyOS — «nest» (пути владельца прежние), для людей — «nestra»:
+/// обе живут на одной машине, не видя друг друга.
+pub const NAME: &str = if cfg!(feature = "delyos") { "nest" } else { "nestra" };
+/// Переменная пространства в окружении агента (по ней хук узнаёт своего).
+pub const WS_VAR: &str = if cfg!(feature = "delyos") { "NEST_WS" } else { "NESTRA_WS" };
+/// Та же переменная другой сборки: агент с ней — чужой, хук его не трогает.
+pub const FOREIGN_WS_VAR: &str = if cfg!(feature = "delyos") { "NESTRA_WS" } else { "NEST_WS" };
+
 pub fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
 }
@@ -16,13 +25,28 @@ pub fn state_dir() -> PathBuf {
     let base = std::env::var("XDG_STATE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|_| home().join(".local/state"));
-    base.join("nest")
+    base.join(NAME)
 }
 
 /// ~/.local/share/nest — реестр пространств, «Нужно тебе», профили, аккаунты
 pub fn data_dir() -> PathBuf {
     let base = std::env::var("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|_| home().join(".local/share"));
-    base.join("nest")
+    base.join(NAME)
+}
+
+/// ~/.config/nest — то, что пишет владелец (правила, скиллы, MCP, настройки, config).
+pub fn conf_dir() -> PathBuf {
+    std::env::var("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|_| home().join(".config")).join(NAME)
+}
+
+/// ~/.cache/nest
+pub fn cache_dir() -> PathBuf {
+    std::env::var("XDG_CACHE_HOME").map(PathBuf::from).unwrap_or_else(|_| home().join(".cache")).join(NAME)
+}
+
+/// $XDG_RUNTIME_DIR (нет — папка состояния): файлы до перезагрузки.
+pub fn runtime_dir() -> PathBuf {
+    std::env::var("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|_| state_dir())
 }
 
 pub fn agents_dir() -> PathBuf {
@@ -75,11 +99,13 @@ pub fn log(file: &str, line: &str) {
 /// «…/nest (deleted)» и «returned 127».
 pub fn nest_bin() -> String {
     if let Some(p) = std::env::var("NEST_BIN").ok().filter(|p| !p.is_empty()) { return p; }
+    // /usr/local/bin/nest ставит только delyos-install; сборке для людей он чужой (cargo install кладёт свою
+    // в ~/.cargo/bin и заменяет на месте — путь не «(deleted)»)
     const INSTALLED: &str = "/usr/local/bin/nest";
-    if std::path::Path::new(INSTALLED).is_file() { return INSTALLED.into(); }
+    if cfg!(feature = "delyos") && std::path::Path::new(INSTALLED).is_file() { return INSTALLED.into(); }
     std::env::args().next().filter(|p| p.starts_with('/'))
         .or_else(|| std::env::current_exe().ok().map(|p| p.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| "nest".into())
+        .unwrap_or_else(|| NAME.into())
 }
 
 /// Запустить и не ждать вывода; ошибки не важны (уведомления, polybar).
@@ -136,7 +162,7 @@ pub struct Colors(HashMap<String, (u8, u8, u8)>);
 impl Colors {
     pub fn load() -> Colors {
         let mut map = HashMap::new();
-        let text = fs::read_to_string(home().join(".config/nest/colors")).unwrap_or_default();
+        let text = fs::read_to_string(home().join(".config").join(NAME).join("colors")).unwrap_or_default();
         for line in text.lines() {
             if let Some((k, v)) = line.split_once('=') {
                 if let Some(rgb) = parse_hex(v.trim()) {
@@ -252,7 +278,7 @@ fn notify_args(args: &[&str]) -> Vec<String> {
 /// Не больше 12 уведомлений nest за минуту (агент не завалит экран — аудит 2, Н1): общий счётчик в
 /// $XDG_RUNTIME_DIR (хук — каждый раз новый процесс).
 fn notify_ok() -> bool {
-    let f = std::env::var("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|_| state_dir()).join("nest-notify-rate");
+    let f = std::env::var("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|_| state_dir()).join(format!("{NAME}-notify-rate"));
     let now = now();
     let mut ts: Vec<u64> = fs::read_to_string(&f).unwrap_or_default().split_whitespace()
         .filter_map(|t| t.parse().ok()).filter(|t| now.saturating_sub(*t) < 60).collect();
@@ -269,7 +295,7 @@ pub struct Note<'a> { pub title: &'a str, pub body: &'a str, pub urg: Option<Urg
 
 /// Аргументы notify-send для Note (уже очищенные, `-a nest` — первые).
 fn note_args(n: &Note) -> Vec<String> {
-    let mut a = vec!["-a", "nest"];
+    let mut a = vec!["-a", NAME];
     if let Some(i) = n.icon { a.extend(["-i", i]); }
     if let Some(u) = &n.urg { a.extend(["-u", match u { Urg::Low => "low", Urg::Normal => "normal", Urg::Critical => "critical" }]); }
     if let Some(t) = n.tag { a.extend(["-h", t]); }
@@ -426,9 +452,9 @@ mod tests {
     }
     #[test] fn note_args_match_old() {
         let n = Note { title: "t", body: "b", urg: Some(Urg::Critical), icon: Some("utilities-terminal"), tag: Some("x:y") };
-        assert_eq!(note_args(&n), ["-a","nest","-i","utilities-terminal","-u","critical","-h","x:y","t","b"]);
+        assert_eq!(note_args(&n), ["-a",NAME,"-i","utilities-terminal","-u","critical","-h","x:y","t","b"]);
         let m = Note { title: "t", body: "b", urg: None, icon: None, tag: None };
-        assert_eq!(note_args(&m), ["-a","nest","t","b"]);
+        assert_eq!(note_args(&m), ["-a",NAME,"t","b"]);
     }
     #[test]
     fn nest_bin_order() {
@@ -437,7 +463,7 @@ mod tests {
         assert_eq!(super::nest_bin(), "/x/nest");
         std::env::remove_var("NEST_BIN");
         let p = super::nest_bin();
-        if std::path::Path::new("/usr/local/bin/nest").is_file() { assert_eq!(p, "/usr/local/bin/nest") } else { assert!(!p.ends_with("(deleted)")) }
+        if cfg!(feature = "delyos") && std::path::Path::new("/usr/local/bin/nest").is_file() { assert_eq!(p, "/usr/local/bin/nest") } else { assert!(!p.ends_with("(deleted)")) }
     }
 
     #[test]

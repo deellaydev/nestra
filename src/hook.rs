@@ -113,7 +113,11 @@ pub fn run(kind_arg: &str, account: &str) {
     // (унаследован демоном от того, кто его запустил) — пространство узнаём по цепочке continued-in
     // (chain.rs): его разговор — продолжение разговора пространства под новым id.
     let bg = claude && std::env::var("CLAUDE_CODE_SESSION_KIND").map(|k| k == "bg").unwrap_or(false);
-    let mut env_ws = std::env::var("NEST_WS").ok().filter(|w| !w.is_empty());
+    // агент другой сборки (nest ↔ nestra, хуки обеих стоят в одном ~/.claude): не наш — ничего не пишем
+    if std::env::var_os(crate::util::FOREIGN_WS_VAR).is_some_and(|w| !w.is_empty()) {
+        return;
+    }
+    let mut env_ws = std::env::var(crate::util::WS_VAR).ok().filter(|w| !w.is_empty());
     // NEST_WS унаследован вложенным агентом (его запустил агент пространства) — это не агент
     // пространства: молча пропускаем все его события (и в stdout ничего)
     let mut skip = false;
@@ -339,6 +343,8 @@ pub(crate) fn describe(input: &Value) -> String {
 /// Обновить модуль nest на панели (polybar ipc) и значки рабочих столов (autodash слушает
 /// i3-событие tick «nest»), без опроса.
 pub fn bar_refresh() {
+    // панель и значки — рабочий стол DelyOS, они показывают nest
+    if !cfg!(feature = "delyos") { return; }
     fire("polybar-msg", &["action", "#nest.hook.0"]);
     crate::util::i3_tick("nest");
 }

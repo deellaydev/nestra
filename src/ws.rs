@@ -28,7 +28,7 @@ fn worktree(dir: &str, name: &str) -> Result<(String, String), String> {
     if std::path::Path::new(&path).exists() {
         return Ok((root, path)); // уже есть — продолжаем в нём
     }
-    let branch = format!("nest/{name}");
+    let branch = format!("{}/{name}", crate::util::NAME);
     let has_branch = git(&root, &["rev-parse", "--verify", "--quiet", &branch]).is_ok();
     if has_branch {
         git(&root, &["worktree", "add", &path, &branch])?;
@@ -350,14 +350,14 @@ pub fn open(name: &str) {
 /// Окно класса nest-ws с этим заголовком: есть — перейти к нему, нет — alacritty с argv.
 /// (И для агентов других машин: remote::open — argv там ssh.)
 pub fn window(title: &str, argv: Vec<String>) {
-    let crit = format!("[class=\"^nest-ws$\" title=\"^{title}$\"] focus");
+    let crit = format!("[class=\"^{}-ws$\" title=\"^{title}$\"] focus", crate::util::NAME);
     let focused = Command::new("i3-msg").arg("-q").arg(&crit)
         .stdout(Stdio::null()).stderr(Stdio::null()) // «No window matches» не сыпать в экран nest
         .status().map(|s| s.success()).unwrap_or(false);
     if focused {
         return;
     }
-    let mut args: Vec<String> = vec!["-f".into(), "alacritty".into(), "--class".into(), "nest-ws".into(),
+    let mut args: Vec<String> = vec!["-f".into(), "alacritty".into(), "--class".into(), format!("{}-ws", crate::util::NAME),
         "--title".into(), title.to_string(), "-e".into()];
     args.extend(argv);
     // Своя группа процессов с первой же секунды. Экран nest закрывается сразу после Enter, его

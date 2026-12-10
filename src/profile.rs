@@ -19,6 +19,9 @@ use std::fs;
 use std::path::PathBuf;
 
 pub const DEFAULT: &str = "deellay";
+/// Папки ботов и досок основного профиля по умолчанию: у nestra свои — ~/bots и ~/boards на DelyOS заняты nest.
+pub const DEFAULT_BOTS: &str = if cfg!(feature = "delyos") { "~/bots" } else { "~/nestra/bots" };
+pub const DEFAULT_BOARDS: &str = if cfg!(feature = "delyos") { "~/boards" } else { "~/nestra/boards" };
 /// Цвета плашек профилей — ключи темы (~/.config/nest/colors), по кругу.
 pub const COLORS: [&str; 6] = ["accent", "green", "magenta", "yellow", "cyan", "red"];
 
@@ -61,7 +64,7 @@ pub fn get(name: &str) -> Profile {
     let v = read_json(&profiles_dir().join(format!("{name}.json"))).unwrap_or(Value::Null);
     let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let (projects, bots) = if name == DEFAULT {
-        ("~/projects".to_string(), "~/bots".to_string())
+        ("~/projects".to_string(), DEFAULT_BOTS.to_string())
     } else {
         (format!("~/profiles/{name}/projects"), format!("~/profiles/{name}/bots"))
     };

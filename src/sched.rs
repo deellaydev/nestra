@@ -9,12 +9,12 @@ use crate::util::home;
 
 /// Имя юнита (без .timer/.service) задачи n бота.
 pub fn unit_name(bot: &str, n: u32) -> String {
-    format!("nest-bot-{bot}-{n}")
+    format!("{}-bot-{bot}-{n}", crate::util::NAME)
 }
 
 /// Начало имён всех юнитов бота (для поиска таймеров в units_dir).
 pub fn unit_prefix(bot: &str) -> String {
-    format!("nest-bot-{bot}-")
+    format!("{}-bot-{bot}-", crate::util::NAME)
 }
 
 pub fn units_dir() -> PathBuf {
@@ -109,9 +109,10 @@ mod tests {
 
     #[test]
     fn names_and_next() {
-        assert_eq!(unit_name("DelyOS", 2), "nest-bot-DelyOS-2");
-        let t = "Id=nest-bot-b-1.timer\nNextElapseUSecRealtime=@1796410800\n\nId=nest-bot-b-2.timer\nNextElapseUSecRealtime=\n";
-        let m = parse_next("b", t);
+        assert_eq!(unit_name("DelyOS", 2), format!("{}-bot-DelyOS-2", crate::util::NAME));
+        let t = "Id=nest-bot-b-1.timer\nNextElapseUSecRealtime=@1796410800\n\nId=nest-bot-b-2.timer\nNextElapseUSecRealtime=\n"
+            .replace("nest-", &format!("{}-", crate::util::NAME));
+        let m = parse_next("b", &t);
         assert_eq!(m.get(&1), Some(&1796410800));
         assert_eq!(m.get(&2), None);
     }

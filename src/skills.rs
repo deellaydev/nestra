@@ -44,12 +44,14 @@ fn plugins_file(profile: Option<&str>) -> PathBuf {
 
 /// Системные скиллы из delyos (root 644). NEST_SKILLS_SYSTEM — подмена для проверок.
 pub fn system_store() -> PathBuf {
-    std::env::var_os("NEST_SKILLS_SYSTEM").map(PathBuf::from).unwrap_or_else(|| "/usr/share/delyos/nest/skills".into())
+    // у сборки для людей системных скиллов нет (на DelyOS они — для nest)
+    let sys = if cfg!(feature = "delyos") { "/usr/share/delyos/nest/skills" } else { "" };
+    std::env::var_os("NEST_SKILLS_SYSTEM").map(PathBuf::from).unwrap_or_else(|| sys.into())
 }
 
 /// Клоны репозиториев скиллов (только читаем оттуда; можно удалить — склонируется заново).
 fn cache_dir() -> PathBuf {
-    std::env::var("XDG_CACHE_HOME").map(PathBuf::from).unwrap_or_else(|_| home().join(".cache")).join("nest/skills-src")
+    crate::util::cache_dir().join("skills-src")
 }
 
 fn level(profile: Option<&str>) -> String {
@@ -1276,6 +1278,8 @@ pub fn summary(profile: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // системный скилл лежит в delyos (files/nest/skills) — в клоне nestra его нет
+    #[cfg(feature = "delyos")]
     const OPTIMIZE: &str = include_str!("../../../files/nest/skills/optimize-agent-files/SKILL.md");
 
     #[test]
@@ -1284,7 +1288,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("nest-skills-test-{}", std::process::id()));
         let (sys, acc_dir) = (tmp.join("sys"), tmp.join("acc"));
         fs::create_dir_all(sys.join("optimize-agent-files")).unwrap();
-        fs::write(sys.join("optimize-agent-files/SKILL.md"), OPTIMIZE).unwrap();
+        fs::write(sys.join("optimize-agent-files/SKILL.md"), "---\nname: optimize-agent-files\ndescription: t\n---\n").unwrap();
         fs::create_dir_all(&acc_dir).unwrap();
         std::env::set_var("NEST_SKILLS_SYSTEM", &sys);
         let acc = Account { name: "t".into(), agent: "claude".into(), profile: "nest-test-none".into(), dir: Some(acc_dir.clone()) };
@@ -1299,6 +1303,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "delyos")]
     fn optimize_skill_front() {
         let field = |k: &str| OPTIMIZE.lines().find_map(|l| l.strip_prefix(k)).map(str::trim).unwrap_or_default();
         assert!(OPTIMIZE.starts_with("---\n"));

@@ -8,7 +8,7 @@ fn append_drops_switch_action_keeps_unknown() {
     std::env::set_var("XDG_DATA_HOME", base.join("data"));
     inbox::add_switch("ws1", "лимит", "лимит на A, есть B", "B");
     assert_eq!(inbox::all()[0].switch, Some(("ws1".into(), "B".into())));
-    let f = std::fs::read_dir(base.join("data/nest/inbox")).unwrap().next().unwrap().unwrap().path();
+    let f = std::fs::read_dir(nest::util::data_dir().join("inbox")).unwrap().next().unwrap().unwrap().path();
     let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
     v["future"] = serde_json::json!(7);
     std::fs::write(&f, v.to_string()).unwrap();
