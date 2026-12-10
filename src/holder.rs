@@ -97,6 +97,111 @@ pub fn list() -> Vec<String> {
     out
 }
 
+#[derive(Debug, PartialEq)]
+pub enum Relay {
+    Detached,         // Ctrl+\ или конец ввода — агент живёт
+    Exit(Option<i32>), // агент закрылся
+    Lost,             // держатель пропал
+}
+
+/// Ctrl+\ — отключиться: байт 0x1c, а в режиме клавиатуры kitty (его включает Claude Code) — CSI 92;5u.
+fn detach_at(b: &[u8]) -> Option<usize> {
+    const KITTY: &[u8] = b"\x1b[92;5u";
+    let a = b.iter().position(|&c| c == 0x1c);
+    let k = b.windows(KITTY.len()).position(|w| w == KITTY);
+    a.into_iter().chain(k).min()
+}
+
+/// Подключить ввод/вывод к агенту: снимок экрана, потом поток. size() — размер терминала (cols, rows): при старте
+/// и при изменении (опрос раз в 250 мс) уходит держателю. Вынесено из attach, чтобы проверять без терминала.
+pub fn relay(ws: &str, mut input: impl Read + Send + 'static, out: &mut impl Write,
+             size: impl Fn() -> Option<(u16, u16)> + Send + 'static) -> Relay {
+    let Some(mut s) = connect(ws) else { return Relay::Lost };
+    if hp::write_frame(&mut s, Kind::Attach, b"").is_err() || s.set_read_timeout(None).is_err() { return Relay::Lost; }
+    let Ok(w) = s.try_clone() else { return Relay::Lost };
+    let w = Arc::new(Mutex::new(w));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // первый кадр — снимок экрана; до него ввод не читаем: конец ввода не должен его опередить
+    match hp::read_frame(&mut s) {
+        Ok((k, p)) if k == Kind::Output as u8 => { let _ = out.write_all(&p).and_then(|_| out.flush()); }
+        _ => return Relay::Lost,
+    }
+    let (w2, d2) = (w.clone(), done.clone());
+    std::thread::spawn(move || {
+        let mut last = None;
+        while !d2.load(std::sync::atomic::Ordering::Relaxed) {
+            let now = size();
+            if now.is_some() && now != last {
+                let (cols, rows) = now.unwrap();
+                let v = json!({ "cols": cols, "rows": rows }).to_string();
+                if hp::write_frame(&mut *lk(&w2), Kind::Resize, v.as_bytes()).is_err() { break; }
+                last = now;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    });
+    let (w3, d3) = (w.clone(), done.clone());
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = match input.read(&mut buf) {
+                Ok(0) | Err(_) => 0,
+                Ok(n) => n,
+            };
+            let cut = detach_at(&buf[..n]);
+            let send = &buf[..cut.unwrap_or(n)];
+            if !send.is_empty() && hp::write_frame(&mut *lk(&w3), Kind::Input, send).is_err() { break; }
+            if n == 0 || cut.is_some() {
+                d3.store(true, std::sync::atomic::Ordering::Relaxed);
+                let _ = lk(&w3).shutdown(std::net::Shutdown::Both); // разбудить чтение ниже
+                break;
+            }
+        }
+    });
+    let r = loop {
+        match hp::read_frame(&mut s) {
+            Ok((k, p)) if k == Kind::Output as u8 => { let _ = out.write_all(&p).and_then(|_| out.flush()); }
+            Ok((k, p)) if k == Kind::Exit as u8 => {
+                let v: Value = serde_json::from_slice(&p).unwrap_or_default();
+                break Relay::Exit(v["code"].as_i64().map(|c| c as i32));
+            }
+            Ok(_) => {}
+            Err(_) if done.load(std::sync::atomic::Ordering::Relaxed) => break Relay::Detached,
+            Err(_) => break Relay::Lost,
+        }
+    };
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    r
+}
+
+/// Режимы, которые агент мог включить в терминале (мышь, вставка, kitty-клавиатура, альтернативный экран), —
+/// вернуть при отключении, иначе оболочка после attach получала бы мусор вместо клавиш.
+const RESET: &str = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1004l\x1b[<u\x1b[?1049l\x1b[?25h\x1b[0m";
+
+/// `nest attach <ws>` к держателю: терминал в raw-режиме, Ctrl+\ — отключиться (агент живёт).
+pub fn attach(ws: &str) -> i32 {
+    use ratatui::crossterm::terminal;
+    struct Raw;
+    impl Drop for Raw {
+        fn drop(&mut self) { let _ = terminal::disable_raw_mode(); }
+    }
+    if let Err(e) = terminal::enable_raw_mode() {
+        eprintln!("{}: attach: {e}", crate::util::NAME);
+        return 1;
+    }
+    let raw = Raw;
+    let r = relay(ws, std::io::stdin(), &mut std::io::stdout(), || terminal::size().ok());
+    drop(raw);
+    let (msg, code) = match r {
+        Relay::Detached => ("отключено — агент работает", 0),
+        Relay::Exit(_) => ("агент закрылся", 0),
+        Relay::Lost => ("держатель не отвечает", 1),
+    };
+    print!("{RESET}\r\n{}: {msg}\r\n", crate::util::NAME);
+    let _ = std::io::stdout().flush();
+    code
+}
+
 /// Запустить держателя отдельным процессом: своя сессия (setsid -f), под systemd — свой scope, чтобы
 /// остановка юнита запустившего (таймер бота, служба досок) не убила агента (как ws::spawn_pending).
 /// Окружение — наше + env + WS_VAR; ждёт до 3 с живого сокета. Размер — 200×50, как у tmux-сессий.

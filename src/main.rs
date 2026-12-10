@@ -543,6 +543,8 @@ fn new(name: &str, rest: &[&str]) -> i32 {
 
 /// Не exec: после detach (Ctrl+B D) в терминале может остаться оболочка — фон терминала вернуть (OSC 111).
 fn attach(name: &str) -> i32 {
+    // агент в держателе (holder.rs): подключиться к нему напрямую, tmux не нужен
+    if holder::alive(name) { return holder::attach(name); }
     if !tmux::exists(name) {
         if reg::load(name).is_none() { eprintln!("nest: нет пространства «{name}»"); return 1; }
         if let Err(e) = ws::wake(name) { eprintln!("nest: {e}"); return 1; }

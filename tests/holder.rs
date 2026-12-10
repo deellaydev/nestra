@@ -148,3 +148,71 @@ fn survives_launcher_group_kill() {
     assert!(holder::alive("t9"));
     holder::kill("t9");
 }
+
+fn relay_out(ws: &str, input: &'static [u8]) -> (holder::Relay, String) {
+    let mut out = vec![];
+    let r = holder::relay(ws, input, &mut out, || None);
+    (r, String::from_utf8_lossy(&out).into_owned())
+}
+
+#[test]
+fn attach_replays_screen() {
+    start("a1", "echo before; cat");
+    assert!(screen_has("a1", "before", 3));
+    let (r, out) = relay_out("a1", b"");
+    assert_eq!(r, holder::Relay::Detached);
+    assert!(out.contains("before"), "{out:?}");
+    holder::kill("a1");
+}
+
+/// Клиент оборвался (ssh упал, kill -9): держатель и агент живут, следующий attach видит экран.
+#[test]
+fn client_drop_keeps_agent() {
+    use nest::holdproto::{read_frame, sock_path, write_frame, Kind};
+    start("a2", "echo before; cat");
+    assert!(screen_has("a2", "before", 3));
+    {
+        let mut s = std::os::unix::net::UnixStream::connect(sock_path("a2")).unwrap();
+        write_frame(&mut s, Kind::Hello, b"{\"v\":1}").unwrap();
+        read_frame(&mut s).unwrap();
+        write_frame(&mut s, Kind::Attach, b"").unwrap();
+        assert_eq!(read_frame(&mut s).unwrap().0, Kind::Output as u8);
+    } // соединение закрыто без Kill
+    holder::input("a2", b"x\r").unwrap(); // вывод пойдёт и в закрытый сокет — держатель не должен упасть
+    assert!(holder::alive("a2"));
+    let (_, out) = relay_out("a2", b"");
+    assert!(out.contains("before"), "{out:?}");
+    holder::kill("a2");
+}
+
+#[test]
+fn detach_key() {
+    start("a3", "cat");
+    let (r, _) = relay_out("a3", b"abc\x1c");
+    assert_eq!(r, holder::Relay::Detached);
+    assert!(holder::alive("a3"));
+    assert!(screen_has("a3", "abc", 3), "{:?}", holder::screen("a3"));
+    // то же в режиме клавиатуры kitty (Claude Code его включает): Ctrl+\ = CSI 92;5u
+    let (r, _) = relay_out("a3", b"\x1b[92;5u");
+    assert_eq!(r, holder::Relay::Detached);
+    assert!(holder::alive("a3"));
+    holder::kill("a3");
+}
+
+#[test]
+fn attach_sees_exit() {
+    start("a4", "sleep 1");
+    let mut out = vec![];
+    // ввод не кончается — выйти может только по Exit от держателя
+    let r = holder::relay("a4", Forever, &mut out, || Some((80, 24)));
+    assert_eq!(r, holder::Relay::Exit(Some(0)));
+}
+
+use std::io::Read;
+struct Forever;
+impl Read for Forever {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        std::thread::sleep(Duration::from_secs(3600));
+        Ok(0)
+    }
+}
