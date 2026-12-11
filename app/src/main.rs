@@ -132,8 +132,12 @@ fn start_opts() -> serde_json::Value {
     let theme = std::env::var("NESTRA_APP_THEME").ok().filter(|t| t == "dark" || t == "glass");
     let var = |k: &str| std::env::var(k).ok();
     let missing = (std::env::var_os("NEST_BIN").as_deref() == Some(std::ffi::OsStr::new("nestra"))).then_some(NO_NESTRA);
-    serde_json::json!({"theme": theme, "select": var("NESTRA_APP_SELECT"), "tab": var("NESTRA_APP_TAB"), "missing": missing})
+    serde_json::json!({"theme": theme, "select": var("NESTRA_APP_SELECT"), "tab": var("NESTRA_APP_TAB"), "missing": missing,
+                       "note": MEM_NOTE.get()})
 }
+
+/// Предел памяти задан, но не поставился — подсказка в шапку окна (start_opts).
+static MEM_NOTE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 const NO_NESTRA: &str = "не найдена программа nestra — поставь её: cargo install --git https://github.com/deellaydev/nestra nestra";
 
@@ -156,19 +160,30 @@ fn scope_args(mb: u64, exe: &str, args: &[String]) -> Vec<String> {
 }
 
 /// Задан предел памяти — перезапустить себя под systemd-run (метка в окружении — без второго перезапуска);
-/// без systemd окно работает без предела.
+/// без systemd или systemd-run не смог — окно работает без предела, подсказка в stderr и в окне.
 fn memory_limit() {
     use std::os::unix::process::CommandExt;
     if std::env::var_os("NESTRA_APP_SCOPED").is_some() { return; }
     let Some(mb) = nest::autosleep::app_memory() else { return };
-    if !nest::nestd::under_systemd() {
-        eprintln!("nestra-app: ограничение памяти недоступно (нет systemd), окно — без предела");
-        return;
+    let no = |why: String| {
+        let m = format!("ограничение памяти недоступно ({why}), окно — без предела");
+        eprintln!("nestra-app: {m}");
+        let _ = MEM_NOTE.set(m);
+    };
+    if !nest::nestd::under_systemd() { return no("нет systemd".into()); }
+    // пробный scope: если systemd-run упадёт уже после exec, окна не будет вовсе
+    match std::process::Command::new("systemd-run").args(scope_args(mb, "true", &[])).stdin(std::process::Stdio::null()).output() {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr);
+            return no(format!("systemd-run: {}", err.lines().next().filter(|l| !l.is_empty()).unwrap_or("ошибка")));
+        }
+        Err(e) => return no(format!("systemd-run: {e}")),
     }
     let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "nestra-app".into());
     let args: Vec<String> = std::env::args().skip(1).collect();
     let e = std::process::Command::new("systemd-run").args(scope_args(mb, &exe, &args)).env("NESTRA_APP_SCOPED", "1").exec();
-    eprintln!("nestra-app: ограничение памяти недоступно ({e}), окно — без предела");
+    no(e.to_string());
 }
 
 fn main() {
@@ -211,6 +226,14 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    /// Предел памяти не поставился — подсказка уходит в окно (start_opts), а не только в stderr.
+    #[test]
+    fn memory_note_in_window() {
+        assert_eq!(super::start_opts()["note"], serde_json::Value::Null);
+        super::MEM_NOTE.set("предела нет".into()).unwrap();
+        assert_eq!(super::start_opts()["note"], "предела нет");
+    }
+
     #[test]
     fn scope_args() {
         assert_eq!(super::scope_args(600, "/usr/bin/nestra-app", &["x".into()]),
