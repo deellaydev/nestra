@@ -108,16 +108,31 @@ fn cost(config_dir: &std::path::Path, session: &str) -> Option<f64> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Src { Sub, Poll }
 
-/// Источник списка агентов: подписка на службу; её нет или связь оборвалась — опрос раз в `poll` (только изменения),
-/// раз в `retry` — снова попытка подписаться. `emit` вернул false — конец.
+/// Источник списка агентов: подписка на службу; её нет, связь оборвалась или служба зависла — опрос раз в `poll`
+/// (только изменения), раз в `retry` — снова попытка подписаться. `emit` вернул false — конец.
+/// Зависла: первое событие (снимок) не пришло за `retry`, или потом за `retry` тишины служба не ответила на `status`
+/// (события идут только при изменениях — тишина сама по себе не сбой).
 pub fn feed(poll: Duration, retry: Duration, emit: &mut dyn FnMut(Value, Src) -> bool) {
     let mut last: Option<Value> = None;
     loop {
         if let Ok(c) = UnixStream::connect(nestd::sock_path()) {
+            let _ = c.set_read_timeout(Some(retry));
+            let _ = c.set_write_timeout(Some(retry));
             if (&c).write_all(format!("{}\n", json!({"v": 1, "cmd": "subscribe"})).as_bytes()).is_ok() {
-                for l in BufReader::new(&c).lines().map_while(Result::ok) {
+                let (mut r, mut l, mut got) = (BufReader::new(&c), String::new(), false);
+                loop {
+                    l.clear();
+                    match r.read_line(&mut l) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        // shortcut: недочитанная строка при таймауте теряется — служба пишет строку целиком за раз
+                        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+                            && got && answers(retry) => continue,
+                        Err(_) => break,
+                    }
                     let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
                     if v["ev"] != "agents" { continue; }
+                    got = true;
                     last = Some(v["list"].clone());
                     if !emit(v["list"].clone(), Src::Sub) { return; }
                 }
@@ -133,6 +148,16 @@ pub fn feed(poll: Duration, retry: Duration, emit: &mut dyn FnMut(Value, Src) ->
             std::thread::sleep(poll);
         }
     }
+}
+
+/// Служба отвечает на `status` за `t`.
+fn answers(t: Duration) -> bool {
+    let Ok(c) = UnixStream::connect(nestd::sock_path()) else { return false };
+    let _ = c.set_read_timeout(Some(t));
+    let _ = c.set_write_timeout(Some(t));
+    let mut l = String::new();
+    (&c).write_all(format!("{}\n", json!({"v": 1, "cmd": "status"})).as_bytes()).is_ok()
+        && BufReader::new(&c).read_line(&mut l).is_ok_and(|n| n > 0)
 }
 
 #[cfg(test)]
@@ -207,6 +232,33 @@ pub mod tests {
         std::fs::write(&f, t).unwrap();
         assert_eq!(cost(&acc, "s1"), Some(48.0), "дописанный журнал — новая цена");
         assert_eq!(cost(&acc, "нет"), None);
+    }
+
+    /// Служба зависла (сокет принимает, ответа нет — сразу или после первого события): список не замирает, а
+    /// переходит на опрос.
+    #[test]
+    fn feed_hung_service() {
+        let _s = sandbox();
+        let l = std::os::unix::net::UnixListener::bind(nestd::sock_path()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || feed(Duration::from_millis(30), Duration::from_millis(150),
+                                        &mut |v, s| tx.send((v, s)).is_ok()));
+        let next = || rx.recv_timeout(Duration::from_secs(5)).expect("событие: список замер на зависшей службе");
+        // приняла подписку и молчит
+        let (c1, _) = l.accept().unwrap();
+        assert_eq!(next(), (json!([]), Src::Poll));
+        // снова подписка (через retry): первое событие пришло, дальше служба молчит и не отвечает на проверку
+        let (c2, _) = l.accept().unwrap();
+        (&c2).write_all(b"{\"v\":1,\"ev\":\"agents\",\"list\":[{\"name\":\"x\"}]}\n").unwrap();
+        assert_eq!(next(), (json!([{"name": "x"}]), Src::Sub));
+        assert_eq!(next(), (json!([]), Src::Poll));
+        // остановить feed до уборки песочницы (как в feed_falls_back)
+        drop((c1, c2, l, rx));
+        let _ = std::fs::remove_file(nestd::sock_path());
+        let d = nest::util::data_dir().join("workspaces");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("stop.json"), r#"{"name":"stop","dir":"/tmp","agent":"claude"}"#).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
     }
 
     #[test]
