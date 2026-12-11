@@ -1871,7 +1871,7 @@ fn draw_pform(f: &mut Frame, app: &App, pf: &PForm, title: Style) {
                     spans.push(Span::styled("  нет файла", Style::new().fg(app.col("yellow"))));
                 }
             }
-            8 => spans.extend(val(&pf.remotes, "gitlab.com:deellaydev/*, … — пусто: куда угодно".into())),
+            8 => spans.extend(val(&pf.remotes, if cfg!(feature = "delyos") { "gitlab.com:deellaydev/*, … — пусто: куда угодно" } else { "gitlab.com:me/*, … — пусто: куда угодно" }.into())),
             _ => {
                 spans.extend(val(&pf.ssh_key, "~/.ssh/<ключ> — только путь".into()));
                 if !pf.ssh_key.trim().is_empty() && !crate::util::expand(pf.ssh_key.trim()).is_file() {
@@ -1944,10 +1944,12 @@ fn draw_help(f: &mut Frame, app: &App, title: Style) {
         ("", "Win+O — показать / спрятать nest."),
         ("", "Все клавиши системы — Win+/."),
     ];
-    let area = centered(f.area(), 84, KEYS.len() as u16 + 4);
+    // Win-клавиши (две последние строки) — только в DelyOS
+    let keys = if cfg!(feature = "delyos") { KEYS } else { &KEYS[..KEYS.len() - 2] };
+    let area = centered(f.area(), 84, keys.len() as u16 + 4);
     f.render_widget(Clear, area);
     let b = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(app.col("accent"))).title(Span::styled(format!(" клавиши {NAME} "), title));
-    let l: Vec<Line> = std::iter::once(Line::raw("")).chain(KEYS.iter().map(|(k, v)| Line::from(vec![
+    let l: Vec<Line> = std::iter::once(Line::raw("")).chain(keys.iter().map(|(k, v)| Line::from(vec![
         Span::styled(format!(" {:>10}  ", k), Style::new().fg(app.col("accent")).add_modifier(Modifier::BOLD)),
         Span::raw(v.replace("nest", NAME)), // KEYS — const: имя программы подставляется при выводе
     ]))).collect();

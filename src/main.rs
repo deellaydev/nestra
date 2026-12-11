@@ -59,6 +59,9 @@ fn main() {
             eprintln!("{NAME}: {cmd} есть только в сборке DelyOS");
             1
         }
+        // «nestra <команда> --help» — справка (а не, например, пространство с именем «--help»); nest — как было
+        #[cfg(not(feature = "delyos"))]
+        [_, "--help" | "-h"] => { help(); 0 }
         // команда агента профиля с другой машины (ssh её nest'а владельца) — первой, до всего остального
         #[cfg(feature = "delyos")]
         ["--as-agent", p, rest @ ..] => iso::from_remote(p, &rest.iter().map(|s| s.to_string()).collect::<Vec<_>>()),
@@ -281,7 +284,7 @@ fn main() {
 }
 
 fn help() {
-    println!("{NAME} — агенты и рабочие пространства (tmux + Claude Code)
+    let t = format!("{NAME} — агенты и рабочие пространства (tmux + Claude Code)
 
   {NAME}                              экран: список, превью, управление
   {NAME} toggle                       Win+O: показать экран / спрятать, если он уже в фокусе
@@ -412,6 +415,46 @@ MCP (общие — {NAME} раскладывает во все аккаунты
   {NAME} mcp rm <имя> [--profile П]  ·  {NAME} mcp sync
   {NAME} mcp secret KEY [--profile П] [--rm]  секрет профиля для ${{secret:KEY}} (вводит владелец, без эха; файл 600);
                                           в конфиг аккаунта не попадает — сервер запускает {NAME} mcp run", def = profile::DEFAULT);
+    #[cfg(not(feature = "delyos"))]
+    let t = plain_help(&t);
+    println!("{t}");
+}
+
+/// Справка сборки для людей: без команд, которых в ней нет или которые без DelyOS не работают, и без примет DelyOS.
+/// Текст nest не меняется (выводится как был), nestra — он же с вычеркнутым; проверка — tests/nestra-side.sh.
+#[cfg(not(feature = "delyos"))]
+fn plain_help(t: &str) -> String {
+    // строка, начинающаяся так, выпадает вместе со своим продолжением (строки с отступом ≥ 20, не ключ «[--…»)
+    const DROP: [&str; 14] = ["nestra daemon", "nestra migrate", "nestra git ", "nestra docker", "nestra board", "nestra sync",
+        "nestra account token", "nestra host", "[--remotes", "[--boards", "[--docker-mem", "--on —", "DOCKER_HOST —", "(имя@машина"];
+    let (mut out, mut skip, mut hosts) = (Vec::new(), false, false);
+    for l in t.lines() {
+        let s = l.trim_start();
+        hosts |= l.starts_with("другие машины"); // раздел целиком, до пустой строки
+        if hosts { hosts = !l.is_empty(); continue; }
+        if DROP.iter().any(|d| s.starts_with(d)) { skip = true; continue; }
+        if skip && l.len() - s.len() >= 20 && !s.starts_with('[') { continue; }
+        skip = false;
+        out.push(l);
+    }
+    let mut t = out.join("\n");
+    for (a, b) in [
+        ("Win+O: показать", "показать".to_string()),
+        ("Win+C: агент", "агент".into()),
+        (" [--on машина] [-- задача]", " [-- задача]".into()),
+        ("[--json] [--on машина]    список и статусы (--json — для других машин; --on — той машины)",
+         "[--json]                  список и статусы (--json — для программ)".into()),
+        ("[--ssh-config ~/profiles/<имя>/.ssh/config]", "[--ssh-config ~/путь/config]".into()),
+        ("если есть; не у deellay)", "если есть; не у основного)".into()),
+        ("ssh профиля, GIT_CONFIG_GLOBAL,", "ssh профиля, GIT_CONFIG_GLOBAL)".into()),
+        ("(таймер раз в 5 мин;", "(раз в 5 мин;".into()),
+        ("папка по умолчанию — папка проектов профиля;", "папка по умолчанию — папка проектов профиля".into()),
+        ("хост — по умолчанию из «пуш только в»", "хост — например gitlab.com".into()),
+        ("(папки и данные Docker на диске остаются)", "(папки на диске остаются)".into()),
+        (&format!("профиль по умолчанию — {}: ~/projects, ~/bots,", profile::DEFAULT), format!("основной профиль: ~/projects, {},", profile::DEFAULT_BOTS)),
+        ("боты (папка ~/bots/<имя>:", format!("боты (папка {}/<имя>:", profile::DEFAULT_BOTS)),
+    ] { t = t.replace(a, &b); }
+    t
 }
 
 /// Win+C: агент сразу как пространство nest (переживёт перезагрузку, есть история и ревью).
@@ -814,7 +857,7 @@ fn profile_glab(name: &str, rest: &[&str]) -> i32 {
     match iso::command_of(name, "glab", &env).args(["auth", "login", "--hostname", &host]).status() {
         Ok(s) if s.success() => 0,
         Ok(_) => 1,
-        Err(e) => { eprintln!("{NAME}: glab: {e} (не установлен? он в packages.txt — sudo install.sh)"); 1 }
+        Err(e) => { eprintln!("{NAME}: glab: {e} (не установлен?{})", if cfg!(feature = "delyos") { " он в packages.txt — sudo install.sh" } else { "" }); 1 }
     }
 }
 
