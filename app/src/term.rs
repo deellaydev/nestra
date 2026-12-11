@@ -3,6 +3,7 @@
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 
 pub const CLOSED: &[u8] = "\r\n[агент закрыт]\r\n".as_bytes();
@@ -10,7 +11,8 @@ pub const CLOSED: &[u8] = "\r\n[агент закрыт]\r\n".as_bytes();
 struct Term {
     id: u64,
     child: Box<dyn Child + Send + Sync>,
-    writer: Box<dyn Write + Send>,
+    // ввод — своему потоку: запись в PTY, который никто не читает, ждала бы вечно (под замком — и главный поток окна)
+    input: Sender<Vec<u8>>,
     master: Box<dyn MasterPty + Send>,
 }
 
@@ -33,9 +35,15 @@ impl Terms {
         let child = pair.slave.spawn_command(cmd).map_err(|e| format!("не запустился терминал: {e}"))?;
         drop(pair.slave); // иначе конца вывода не будет: слейв держали бы и мы
         let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
-        let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+        let mut writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+        let (input, rx) = channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            for b in rx {
+                if writer.write_all(&b).and_then(|_| writer.flush()).is_err() { break; }
+            }
+        });
         let id = self.next.fetch_add(1, Ordering::SeqCst);
-        *self.cur.lock().unwrap_or_else(|e| e.into_inner()) = Some(Term { id, child, writer, master: pair.master });
+        *self.cur.lock().unwrap_or_else(|e| e.into_inner()) = Some(Term { id, child, input, master: pair.master });
         let cur = self.cur.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 16384];
@@ -58,9 +66,9 @@ impl Terms {
     }
 
     pub fn input(&self, data: &[u8]) -> Result<(), String> {
-        let mut g = self.cur.lock().unwrap_or_else(|e| e.into_inner());
-        let t = g.as_mut().ok_or("терминал не открыт")?;
-        t.writer.write_all(data).and_then(|_| t.writer.flush()).map_err(|e| e.to_string())
+        let g = self.cur.lock().unwrap_or_else(|e| e.into_inner());
+        let t = g.as_ref().ok_or("терминал не открыт")?;
+        t.input.send(data.to_vec()).map_err(|_| "терминал закрыт".to_string())
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
@@ -68,10 +76,13 @@ impl Terms {
         g.as_ref().map(|t| t.master.resize(size(cols, rows)).map_err(|e| e.to_string())).unwrap_or(Ok(()))
     }
 
-    /// SIGHUP (через 250 мс — SIGKILL) и wait; закрытый мастер PTY шлёт SIGHUP и потомкам на этом терминале (tmux attach).
+    /// SIGHUP всей группе терминала (tmux attach и прочие потомки), процессу — SIGHUP, через 250 мс SIGKILL, и wait.
+    /// Группе — сами: поток ввода, застрявший в записи, держит мастер PTY открытым, и SIGHUP от его закрытия не пришёл бы.
     pub fn close(&self) {
         let t = self.cur.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(mut t) = t {
+            // процесс терминала — лидер своей сессии и группы (portable-pty: setsid)
+            if let Some(pid) = t.child.process_id().filter(|p| *p > 1) { unsafe { libc::kill(-(pid as i32), libc::SIGHUP); } }
             let _ = t.child.kill();
             let _ = t.child.wait();
         }
@@ -173,6 +184,26 @@ mod tests {
         let got = until(&rx, CLOSED);
         let want = b"\xff\xfe\x1b[31mX";
         assert!(got.windows(want.len()).any(|w| w == want), "{got:?}");
+    }
+
+    /// `nestra attach` перестал читать (буфер PTY полон): ввод и размер не ждут его — главный поток окна живёт.
+    #[test]
+    fn input_never_blocks() {
+        let _one = one();
+        let t = Terms::default();
+        let (rx, _e) = open(&t, "stty raw -echo; echo ready; exec sleep 3003.5");
+        until(&rx, b"ready");
+        let (done, waited) = channel();
+        let t2 = t.clone();
+        std::thread::spawn(move || {
+            for _ in 0..64 { let _ = t2.input(&[b'x'; 16384]); } // 1 МБ — больше любого буфера PTY
+            let _ = t2.resize(100, 30);
+            let _ = done.send(());
+        });
+        assert!(waited.recv_timeout(Duration::from_secs(3)).is_ok(), "ввод в нечитающий терминал завис");
+        t.close();
+        assert_eq!(procs("sleep\u{0}3003.5"), 0);
+        assert_eq!(zombies(), 0);
     }
 
     #[test]

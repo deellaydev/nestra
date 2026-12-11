@@ -2170,6 +2170,7 @@ dependencies = [
 name = "nestra-app"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "nestra",
  "portable-pty",
  "serde",
