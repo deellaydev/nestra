@@ -32,10 +32,10 @@ impl Terms {
                 exited: impl FnOnce() + Send + 'static) -> Result<(), String> {
         self.close();
         let pair = native_pty_system().openpty(size(cols, rows)).map_err(|e| e.to_string())?;
-        let child = pair.slave.spawn_command(cmd).map_err(|e| format!("не запустился терминал: {e}"))?;
+        let mut child = pair.slave.spawn_command(cmd).map_err(|e| format!("не запустился терминал: {e}"))?;
         drop(pair.slave); // иначе конца вывода не будет: слейв держали бы и мы
-        let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
-        let mut writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+        let mut reader = or_kill(&mut child, pair.master.try_clone_reader())?;
+        let mut writer = or_kill(&mut child, pair.master.take_writer())?;
         let (input, rx) = channel::<Vec<u8>>();
         std::thread::spawn(move || {
             for b in rx {
@@ -87,6 +87,11 @@ impl Terms {
             let _ = t.child.wait();
         }
     }
+}
+
+/// Процесс уже запущен, а терминал не подготовился: процесс убить и дождаться (иначе — живой attach без окна и зомби).
+fn or_kill<T, E: std::fmt::Display>(child: &mut Box<dyn Child + Send + Sync>, r: Result<T, E>) -> Result<T, String> {
+    r.map_err(|e| { let _ = child.kill(); let _ = child.wait(); e.to_string() })
 }
 
 /// `nestra attach <ws>`: держатель или tmux — путь один (pty.rs).
@@ -204,6 +209,20 @@ mod tests {
         t.close();
         assert_eq!(procs("sleep\u{0}3003.5"), 0);
         assert_eq!(zombies(), 0);
+    }
+
+    /// Процесс запущен, а терминал не подготовился (reader/writer): процесс убит и дождан — без зомби.
+    #[test]
+    fn failed_prepare_kills() {
+        let _one = one();
+        let pair = native_pty_system().openpty(size(80, 24)).unwrap();
+        let mut child = pair.slave.spawn_command(sh("sleep 3004.5")).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(procs("sleep\u{0}3004.5"), 1);
+        let r: Result<(), String> = or_kill(&mut child, Err("нет PTY"));
+        assert_eq!(r, Err("нет PTY".to_string()));
+        assert_eq!(procs("sleep\u{0}3004.5"), 0, "процесс убит");
+        assert_eq!(zombies(), 0, "и дождан");
     }
 
     #[test]
