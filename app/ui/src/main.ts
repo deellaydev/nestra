@@ -121,12 +121,11 @@ async function start() {
   }
   if (opts.tab && ["term", "diff", "notes"].includes(opts.tab)) tab = opts.tab;
   setTheme(opts.theme || localStorage.getItem("theme") || "dark");
-  state.groups = await invoke("agents");
-  await refreshNeeds();
-  footer();
   term.init($("term"));
-  if (opts.select && agent(opts.select)) select(opts.select);
+  // подписка — до первой загрузки: изменение между ними иначе потерялось бы; событие новее загрузки — она не нужна
+  let fresh = false;
   await listen<Group[]>("agents", (e) => {
+    fresh = true;
     const before = agent(state.sel)?.st;
     state.groups = e.payload;
     redraw();
@@ -136,5 +135,10 @@ async function start() {
     if (state.sel) footer();
     refreshNeeds(); // «Нужно тебе» меняется вместе со статусами агентов
   });
+  const groups: Group[] = await invoke("agents");
+  if (!fresh) state.groups = groups;
+  await refreshNeeds();
+  footer();
+  if (opts.select && agent(opts.select)) select(opts.select);
 }
 start();
