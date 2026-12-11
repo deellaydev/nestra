@@ -35,13 +35,13 @@ async fn footer(ws: Option<String>) -> data::Footer {
     data::footer(ws.as_deref())
 }
 
-/// Подключить терминал агента (прошлый закрывается): байты PTY → `out` как есть; агент закрылся → событие term_closed.
+/// Подключить терминал агента (прошлый закрывается): байты PTY → `out` как есть; итог — id открытия; агент закрылся →
+/// событие term_closed с этим id (по имени нельзя: агента могли уже открыть заново).
 #[tauri::command]
-fn term_open(app: tauri::AppHandle, terms: State<term::Terms>, ws: String, cols: u16, rows: u16, out: Channel<InvokeResponseBody>) -> R<()> {
+fn term_open(app: tauri::AppHandle, terms: State<term::Terms>, ws: String, cols: u16, rows: u16, out: Channel<InvokeResponseBody>) -> R<u64> {
     if !nest::ws::valid_name(&ws) { return Err("плохое имя агента".into()); }
-    let name = ws.clone();
     terms.open(term::attach_cmd(&ws), cols, rows, move |b| { let _ = out.send(InvokeResponseBody::Raw(b)); },
-               move || { let _ = app.emit("term_closed", serde_json::json!({"ws": name})); })
+               move |id| { let _ = app.emit("term_closed", serde_json::json!({"id": id})); })
 }
 
 #[tauri::command]

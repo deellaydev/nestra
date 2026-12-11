@@ -27,9 +27,10 @@ fn size(cols: u16, rows: u16) -> PtySize {
 }
 
 impl Terms {
-    /// Закрыть прошлый и запустить `cmd` в новом PTY. Вывод → `out`; процесс кончился сам → `out(CLOSED)` и `exited()`.
+    /// Закрыть прошлый и запустить `cmd` в новом PTY; итог — id открытия. Вывод → `out`; процесс кончился сам →
+    /// `out(CLOSED)` и `exited(id)`.
     pub fn open(&self, cmd: CommandBuilder, cols: u16, rows: u16, out: impl Fn(Vec<u8>) + Send + 'static,
-                exited: impl FnOnce() + Send + 'static) -> Result<(), String> {
+                exited: impl FnOnce(u64) + Send + 'static) -> Result<u64, String> {
         self.close();
         let pair = native_pty_system().openpty(size(cols, rows)).map_err(|e| e.to_string())?;
         let mut child = pair.slave.spawn_command(cmd).map_err(|e| format!("не запустился терминал: {e}"))?;
@@ -59,10 +60,10 @@ impl Terms {
             if let Some(mut t) = mine {
                 let _ = t.child.wait(); // без зомби
                 out(CLOSED.to_vec());
-                exited();
+                exited(id);
             }
         });
-        Ok(())
+        Ok(id)
     }
 
     pub fn input(&self, data: &[u8]) -> Result<(), String> {
@@ -125,7 +126,7 @@ mod tests {
     fn open(t: &Terms, script: &str) -> (Receiver<Vec<u8>>, Receiver<()>) {
         let (tx, rx) = channel();
         let (etx, erx) = channel();
-        t.open(sh(script), 80, 24, move |b| { let _ = tx.send(b); }, move || { let _ = etx.send(()); }).unwrap();
+        t.open(sh(script), 80, 24, move |b| { let _ = tx.send(b); }, move |_| { let _ = etx.send(()); }).unwrap();
         (rx, erx)
     }
 
@@ -179,6 +180,21 @@ mod tests {
         assert!(got.ends_with(CLOSED));
         erx.recv_timeout(Duration::from_secs(5)).expect("событие «закрыт»");
         assert!(t.input(b"x").is_err(), "закрытый терминал ввод не принимает");
+    }
+
+    /// «Агент закрыт» — с id своего открытия: окно сверяет его, а не имя (агента могли уже открыть заново).
+    #[test]
+    fn exit_event_carries_id() {
+        let _one = one();
+        let t = Terms::default();
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let (etx, erx) = channel();
+            let id = t.open(sh("exit 0"), 80, 24, |_| {}, move |id| { let _ = etx.send(id); }).unwrap();
+            assert_eq!(erx.recv_timeout(Duration::from_secs(5)).expect("событие «закрыт»"), id);
+            ids.push(id);
+        }
+        assert_ne!(ids[0], ids[1], "у каждого открытия свой id");
     }
 
     #[test]
