@@ -3,6 +3,7 @@ name = "nestra-app"
 version = "0.1.0"
 edition = "2021"
 description = "Окно Nestra: агенты, их терминалы, изменения и заметки"
+license = "MIT"
 publish = false
 
 [[bin]]

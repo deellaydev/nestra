@@ -3,6 +3,7 @@ name = "nestra"
 version = "0.1.0"
 edition = "2021"
 description = "Терминальный менеджер агентов Claude Code и Codex: TUI поверх tmux"
+license = "MIT"
 
 [dependencies]
 jiff = "1.1.1"
