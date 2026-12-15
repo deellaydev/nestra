@@ -53,7 +53,20 @@ systemd` — задачи ботов на таймерах systemd, служба
 Окну нужна программа `nestra` (ищет рядом с собой, в PATH и в `~/.cargo/bin`): терминал — это `nestra attach`,
 данные и служба — те же, что у экрана в терминале.
 
-Сборка (пакеты системы: `libwebkit2gtk-4.1-dev libxdo-dev libssl-dev librsvg2-dev build-essential`, и Node.js):
+Установка — готовые файлы со страницы [Releases](https://github.com/deellaydev/nestra/releases) (amd64):
+
+```sh
+sudo apt install ./nestra-app_<версия>_amd64.deb   # окно + nestra в /usr/bin, tmux — зависимостью
+nestra setup
+```
+
+Или AppImage без установки: `chmod +x nestra-app_<версия>_amd64.AppImage && ./nestra-app_<версия>_amd64.AppImage`
+(nestra внутри; чтобы она была и в терминале, возьми `nestra-linux-x86_64` из того же релиза в `~/.local/bin/nestra`).
+
+Выпуск: версия в `app/tauri.conf.json`, `Cargo.toml`, `app/Cargo.toml` → коммит → `git tag vX.Y.Z && git push origin vX.Y.Z`
+(`.github/workflows/release.yml` проверит, что тег совпадает с версией, соберёт и выложит релиз).
+
+Сборка из исходников (пакеты системы: `libwebkit2gtk-4.1-dev libxdo-dev libssl-dev librsvg2-dev build-essential`, и Node.js):
 
 ```sh
 cd app/ui && npm ci && cd ..

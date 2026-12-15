@@ -1,0 +1,80 @@
+# Релиз окна: тег vX.Y.Z → .deb, .AppImage и бинарник nestra в GitHub Releases.
+# workflow_dispatch — пробная сборка без релиза (файлы — в artifacts запуска).
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04 # старая glibc — пакеты встают и на системы новее
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Версия
+        id: ver
+        run: |
+          v=$(jq -r .version app/tauri.conf.json)
+          for f in Cargo.toml app/Cargo.toml; do
+            c=$(sed -n 's/^version = "\(.*\)"/\1/p' "$f" | head -1)
+            [ "$c" = "$v" ] || { echo "::error::версия в $f ($c) не совпадает с app/tauri.conf.json ($v)"; exit 1; }
+          done
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$v" ]; then
+            echo "::error::тег $GITHUB_REF_NAME не совпадает с версией $v (ожидался v$v): поправь version в app/tauri.conf.json, Cargo.toml, app/Cargo.toml или тег"
+            exit 1
+          fi
+          echo "v=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Пакеты сборки
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev librsvg2-dev build-essential
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: app/ui/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: nestra
+        run: |
+          cargo build --release --locked
+          mkdir -p app/binaries
+          cp target/release/nestra app/binaries/nestra-x86_64-unknown-linux-gnu
+
+      - name: Окно
+        working-directory: app
+        run: |
+          (cd ui && npm ci)
+          # externalBin кладёт nestra рядом с nestra-app (/usr/bin в .deb, usr/bin в AppImage) — окно найдёт её там
+          ui/node_modules/.bin/tauri build --bundles deb,appimage \
+            --config '{"bundle":{"externalBin":["binaries/nestra"],"linux":{"deb":{"depends":["tmux"]}}}}'
+
+      - name: Файлы релиза
+        run: |
+          v=${{ steps.ver.outputs.v }}
+          mkdir out
+          cp target/release/bundle/deb/*.deb "out/nestra-app_${v}_amd64.deb"
+          cp target/release/bundle/appimage/*.AppImage "out/nestra-app_${v}_amd64.AppImage"
+          cp target/release/nestra "out/nestra-linux-x86_64"
+          ls -l out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nestra-${{ steps.ver.outputs.v }}
+          path: out/*
+
+      - name: Релиз
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" out/* --title "$GITHUB_REF_NAME" --generate-notes
